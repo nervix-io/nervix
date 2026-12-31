@@ -421,7 +421,7 @@ async fn a_clean_close_revert_that_fails_reports_its_cause_and_leaves_the_transa
     let transaction = ReplicatedTransaction::open(
         id.clone(),
         DomainName::parse("default").assured("the test domain name is valid"),
-        subscriptions.user.clone(),
+        subscriptions.account_id,
         activity,
     );
     service
@@ -495,7 +495,7 @@ async fn attaching_an_overdue_transaction_atomically_expires_it() {
     let transaction = ReplicatedTransaction::open(
         id.clone(),
         DomainName::parse("default").assured("the test domain is an accepted literal"),
-        subscriptions.user.clone(),
+        subscriptions.account_id,
         activity,
     );
     service
@@ -773,7 +773,7 @@ async fn process_command_queues_transaction_across_requests_and_reverts() {
     let replayed = service
         .revert_identified_transaction(
             reverted_status.transaction_id().to_string(),
-            subscriptions.user.clone(),
+            subscriptions.account_id,
             service.transaction_activity(),
         )
         .await;

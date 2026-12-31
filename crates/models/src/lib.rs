@@ -668,8 +668,11 @@ pub use unit_placement::{
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
 pub use user_access::{
-    RestoreUserEntryAction, RestoreUsersSafety, SetUserAccess, UserAccessDecision,
-    decide_restore_users_safety, decide_user_access_change, restore_user_entry_action,
+    DeleteUser, RestoreUserEntryAction, RestoreUsersSafety, SetUserAccess, UserAccessDecision,
+    UserAccountId, UserAccountIdExhausted, UserDeletionDecision, UserDirectoryBootstrap,
+    UserPasswordChangeDecision, decide_restore_users_safety, decide_user_access_change,
+    decide_user_bootstrap, decide_user_deletion, decide_user_password_change,
+    restore_user_entry_action,
 };
 pub use user_inspection::{
     CurrentUserInspection, DescribeUser, REDACTED_USER_PASSWORD_MARKER, ShowCreateUser,

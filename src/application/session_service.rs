@@ -1749,19 +1749,29 @@ impl SessionServiceImpl {
             }
         };
 
-        if client_statements.len() != 1
-            && client_statements.iter().any(|parsed| {
+        if client_statements.len() != 1 {
+            if client_statements.iter().any(|parsed| {
                 matches!(
                     parsed.statement,
                     ClientStatement::Server(
                         Statement::SetUserPassword(_) | Statement::SetUserAccess(_)
                     )
                 )
-            })
-        {
-            return Ok(CommandResponse::executed(command_error(
-                "submit ALTER USER as a separate command".to_owned(),
-            )));
+            }) {
+                return Ok(CommandResponse::executed(command_error(
+                    "submit ALTER USER as a separate command".to_owned(),
+                )));
+            }
+            if client_statements.iter().any(|parsed| {
+                matches!(
+                    parsed.statement,
+                    ClientStatement::Server(Statement::DeleteUser(_))
+                )
+            }) {
+                return Ok(CommandResponse::executed(command_error(
+                    "submit DELETE USER as a separate command".to_owned(),
+                )));
+            }
         }
 
         let observes_cluster = client_statements.iter().all(|parsed| {
@@ -1880,7 +1890,7 @@ impl SessionServiceImpl {
                 };
                 let expected_position = expected_transaction_position.map(TransactionPosition::new);
                 if let Some(conflict) = execution.request_conflict(
-                    &subscriptions.user,
+                    subscriptions.account_id,
                     req.domain.as_ref(),
                     expected_position,
                     digest,
@@ -2030,7 +2040,7 @@ impl SessionServiceImpl {
             let admitted = self
                 .admit_persistent_command(
                     execution_reference.clone(),
-                    subscriptions.user.clone(),
+                    subscriptions.account_id,
                     request,
                     authenticated_at,
                 )

@@ -44,7 +44,7 @@ fn publish_timeout(state: &mut StateMachineData, seconds: u64) {
     .assured("one positive timeout assignment satisfies the update rules");
     let execution = CommandExecution::applying(
         reference.clone(),
-        UserName::parse("operator").assured("operator is an identifier-shaped literal"),
+        nervix_models::UserAccountId::FIRST,
         None,
         [3; 32],
         at,

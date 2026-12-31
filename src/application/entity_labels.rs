@@ -113,7 +113,7 @@ impl SessionServiceImpl {
             .consensus
             .entity_label_transaction(domain, id)
             .change_context(LabelInspectionError::Read)?;
-        if snapshot.transaction.owner != *session.user
+        if snapshot.transaction.owner != session.owner
             || !matches!(snapshot.transaction.state, TransactionState::Open(_))
         {
             return Err(Report::new(LabelInspectionError::TransactionNotOpen));

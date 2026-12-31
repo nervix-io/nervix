@@ -96,6 +96,7 @@ impl SessionUnderTest {
         let task = nervix_primitives::task::spawn(async move {
             service
                 .run_session(
+                    nervix_models::UserAccountId::FIRST,
                     named::<UserName>("default"),
                     SessionTransport::Grpc,
                     limits,
@@ -494,7 +495,10 @@ async fn registration_refuses_a_duplicate_and_every_request_beyond_the_limit() {
         CancellationToken::new(),
         &nervix_models::SessionCapabilities::default(),
     );
-    let subscriptions = SessionSubscriptions::for_user(named::<UserName>("default"));
+    let subscriptions = SessionSubscriptions::for_user(
+        nervix_models::UserAccountId::FIRST,
+        named::<UserName>("default"),
+    );
     let (selection, _) = nervix_primitives::sync::watch::channel(None);
     let shared = SessionShared {
         service: service.clone(),
@@ -1388,7 +1392,10 @@ async fn no_part_of_a_record_follows_the_reply_that_cancels_its_command() {
         .assured("the fixture configures eight frames for each lane");
     let (outbound, mut frames) = outbound::channel(CancellationToken::new(), &capabilities);
     let limits = small_limits(1 << 20);
-    let subscriptions = SessionSubscriptions::for_user(named::<UserName>("default"));
+    let subscriptions = SessionSubscriptions::for_user(
+        nervix_models::UserAccountId::FIRST,
+        named::<UserName>("default"),
+    );
     let (selection, _) = nervix_primitives::sync::watch::channel(None);
     let shared = SessionShared {
         service: service.clone(),
@@ -1510,7 +1517,10 @@ async fn a_request_that_asked_for_progress_is_reported_until_its_terminal_reply(
         CancellationToken::new(),
         &nervix_models::SessionCapabilities::default(),
     );
-    let subscriptions = SessionSubscriptions::for_user(named::<UserName>("default"));
+    let subscriptions = SessionSubscriptions::for_user(
+        nervix_models::UserAccountId::FIRST,
+        named::<UserName>("default"),
+    );
     let (selection, _) = nervix_primitives::sync::watch::channel(None);
     let shared = nervix_primitives::sync::Arc::new(SessionShared {
         service: service.clone(),

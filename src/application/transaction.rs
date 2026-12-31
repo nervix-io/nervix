@@ -32,7 +32,7 @@ use nervix_models::{
     ExecutionStepImpactReport, ImpactPlanningBasis, MemoryWarnings, Model, ModelIndex, ResourceId,
     ResourceName, ResourceUploads, ScheduledDomain, StateChangeOperation, Statement, Timestamp,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
-    TransactionPreviewIdentity, TransactionStatus, UserName,
+    TransactionPreviewIdentity, TransactionStatus, UserAccountId,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
@@ -743,6 +743,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::CreateUser(_) => "CREATE USER",
         Statement::SetUserPassword(_) => "ALTER USER SET PASSWORD",
         Statement::SetUserAccess(change) => user_access_statement_label(change.status),
+        Statement::DeleteUser(_) => "DELETE USER",
         Statement::UploadResource(_) => "UPLOAD RESOURCE",
         Statement::Backup(_) => "BACKUP",
         Statement::Restore(_) => "RESTORE",
@@ -987,7 +988,7 @@ impl SessionServiceImpl {
                 .consensus
                 .revert_transaction(
                     id.clone(),
-                    subscriptions.user.clone(),
+                    subscriptions.account_id,
                     self.transaction_activity(),
                 )
                 .await
@@ -1024,7 +1025,7 @@ impl SessionServiceImpl {
                 "transaction '{transaction_id}' is unknown"
             ))));
         };
-        if transaction.owner != subscriptions.user {
+        if transaction.owner != subscriptions.account_id {
             return TransactionAttachment::Refused(Box::new(command_error(format!(
                 "transaction '{transaction_id}' belongs to another user"
             ))));
@@ -1046,7 +1047,7 @@ impl SessionServiceImpl {
             .consensus
             .touch_transaction(
                 transaction_id.clone(),
-                subscriptions.user.clone(),
+                subscriptions.account_id,
                 self.transaction_activity(),
             )
             .await
@@ -1130,7 +1131,7 @@ impl SessionServiceImpl {
         let result = self
             .queue_identified_transaction_statement(
                 id.to_string(),
-                subscriptions.user.clone(),
+                subscriptions.account_id,
                 domain,
                 queued,
                 self.transaction_activity(),
@@ -1540,7 +1541,7 @@ impl SessionServiceImpl {
     async fn fail_incomplete_transaction_commit(
         &self,
         transaction: &ReplicatedTransaction,
-        owner: &UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
         failure: &Report<TransactionCommitError>,
     ) -> Result<Option<ReplicatedTransaction>, Report<ConsensusTransactionError>> {
@@ -1605,7 +1606,7 @@ impl SessionServiceImpl {
             .consensus
             .fail_transaction_commit_admission(TransactionCommitAdmissionFailure {
                 id: transaction.id.clone(),
-                owner: owner.clone(),
+                owner,
                 activity,
                 expected_preview,
                 report,
@@ -1630,7 +1631,7 @@ impl SessionServiceImpl {
         let result = self
             .revert_identified_transaction(
                 id.clone(),
-                subscriptions.user.clone(),
+                subscriptions.account_id,
                 self.transaction_activity(),
             )
             .await;
@@ -1667,7 +1668,7 @@ impl SessionServiceImpl {
         let result = self
             .commit_identified_transaction(
                 id.clone(),
-                subscriptions.user.clone(),
+                subscriptions.account_id,
                 self.transaction_activity(),
                 expected_preview,
             )
@@ -1694,7 +1695,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn commit_identified_transaction(
         &self,
         id: String,
-        owner: UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
         expected_preview: Option<TransactionPreviewIdentity>,
     ) -> CommandResult {
@@ -1715,7 +1716,7 @@ impl SessionServiceImpl {
                         .consensus
                         .start_transaction_commit(
                             id.clone(),
-                            owner.clone(),
+                            owner,
                             activity,
                             fenced_preview,
                             prepared.report,
@@ -1736,7 +1737,7 @@ impl SessionServiceImpl {
                 Err(error) => {
                     let message = transaction_commit_error_message(&error);
                     match self
-                        .fail_incomplete_transaction_commit(&current, &owner, activity, &error)
+                        .fail_incomplete_transaction_commit(&current, owner, activity, &error)
                         .await
                     {
                         Ok(Some(transaction)) => transaction,
@@ -2595,7 +2596,7 @@ impl SessionServiceImpl {
                     self.inner.transaction_bindings.remove(&id);
                     info!(
                         transaction_id = id,
-                        owner = expired.owner.as_str(),
+                        owner = %expired.owner,
                         "expired inactive Plexus transaction"
                     );
                 }
@@ -2751,6 +2752,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn show_transactions(&self) -> CommandResult {
         let now = current_timestamp();
         let transactions = self.inner.consensus.current_transactions().await;
+        let accounts = self.inner.consensus.current_user_accounts().await;
         let message = if transactions.is_empty() {
             "no transactions".to_string()
         } else {
@@ -2767,11 +2769,15 @@ impl SessionServiceImpl {
                         .signed_duration_since(*transaction.last_activity_at().as_datetime())
                         .to_std()
                         .unwrap_or_default();
+                    let owner = match accounts.get(&transaction.owner) {
+                        Some(name) => name.to_string(),
+                        None => format!("deleted#{}", transaction.owner.get()),
+                    };
                     format!(
                         "id={} owner={} domain={} state={} pending={} progress={}/{} age={} \
                          idle={}",
                         transaction.id,
-                        transaction.owner.as_str(),
+                        owner,
                         transaction.domain.as_str(),
                         transaction.state.as_str(),
                         transaction.pending_statement_count(),

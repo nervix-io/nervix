@@ -95,7 +95,7 @@ async fn authentication(
             nervix_models::PasswordCredential::from_parts(1000, [1; 16], [1; 64])
                 .assured("the fixture credential uses the password work floor");
         consensus
-            .create_user(nervix_consensus::UserRecord {
+            .initialize_user_directory(nervix_consensus::UserRecord {
                 name: name.clone(),
                 password_credential,
                 labels: nervix_models::EntityLabels::default(),
@@ -104,12 +104,17 @@ async fn authentication(
             .await
             .assured("the fixture leader installs its user");
     }
-    let revision = consensus
+    let input = consensus
         .authentication_input(Some(&name))
-        .and_then(|input| input.revision())
+        .assured("the fixture has installed the console user");
+    let account_id = input
+        .account_id()
+        .assured("the fixture has installed the console user account");
+    let revision = input
+        .revision()
         .assured("the fixture has installed the console user");
     consensus
-        .authenticate_current_credential(name, revision)
+        .authenticate_current_credential(account_id, name, revision)
         .assured("the fixture has made no further authentication changes")
 }
 

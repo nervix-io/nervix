@@ -38,7 +38,8 @@ use nervix_models::{
     ClusterNodeIdentity, CommandExecutionReference, CreateDomain, CreateStatement,
     CredentialRevision, DomainName, DomainStartPoint, DomainState, DomainStatus, EntityLabelTarget,
     MutateEntityLabels, PasswordProfileError, Restore, RestoreArchive, SetUserPassword, Setting,
-    Statement, Timestamp, TransactionPosition, TransactionStatus, UserName, UserPassword,
+    Statement, Timestamp, TransactionPosition, TransactionStatus, UserAccountId, UserName,
+    UserPassword,
 };
 pub use nervix_models::{CommandExecutionCapacity, CommandRetryValidity};
 use nervix_plexus::client_statement::ClientStatement;
@@ -273,8 +274,24 @@ impl PersistentCommandRequest {
             } => {
                 info!(%actor, target_user = %change.name, status = %change.status, %reference, ?outcome, "cluster user access change");
             }
+            PersistentCommandRequestBody::Statement {
+                statement: Statement::DeleteUser(delete),
+                ..
+            } => {
+                info!(%actor, target_user = %delete.name, %reference, ?outcome, "cluster user deletion");
+            }
             _ => {}
         }
+    }
+
+    fn is_delete_user(&self) -> bool {
+        matches!(
+            &self.body,
+            PersistentCommandRequestBody::Statement {
+                statement: Statement::DeleteUser(_),
+                ..
+            }
+        )
     }
 
     fn password_argument(&self) -> Option<&str> {
@@ -682,8 +699,7 @@ impl SessionServiceImpl {
         }
         let owner = execution
             .owner()
-            .verified("the reconciliation index contains only applying executions")
-            .clone();
+            .verified("the reconciliation index contains only applying executions");
         let request_digest = execution
             .request_digest()
             .verified("the reconciliation index contains only applying executions");
@@ -696,7 +712,16 @@ impl SessionServiceImpl {
         } else {
             execution
         };
-        let mut subscriptions = SessionSubscriptions::for_user(owner.clone());
+        let user = self
+            .inner
+            .consensus
+            .user_name_for_account(owner)
+            .await
+            .unwrap_or_else(|| {
+                UserName::parse(&format!("deleted_{}", owner.get()))
+                    .assured("a recovery placeholder name is a valid user identifier")
+            });
+        let mut subscriptions = SessionSubscriptions::for_user(owner, user);
         let result = self
             .execute_persistent_command(&execution, &mut subscriptions)
             .await;
@@ -739,7 +764,7 @@ impl SessionServiceImpl {
     async fn validate_persistent_command_retry(
         &self,
         reference: &CommandExecutionReference,
-        owner: &UserName,
+        owner: UserAccountId,
         request: &PersistentCommandRequest,
         existing: &CommandExecution,
     ) -> Result<(), Box<CommandResult>> {
@@ -834,7 +859,7 @@ impl SessionServiceImpl {
     async fn recorded_persistent_command(
         &self,
         reference: &CommandExecutionReference,
-        owner: &UserName,
+        owner: UserAccountId,
         request: &PersistentCommandRequest,
     ) -> Result<Option<CommandExecution>, Box<CommandResult>> {
         let Some(existing) = self
@@ -848,6 +873,106 @@ impl SessionServiceImpl {
         self.validate_persistent_command_retry(reference, owner, request, &existing)
             .await?;
         Ok(Some(existing))
+    }
+
+    async fn prepare_user_creation(
+        &self,
+        create: &nervix_models::CreateStatement<nervix_models::CreateUser>,
+        authenticated_at: Option<CredentialRevision>,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        let Some(authenticated_at) = authenticated_at else {
+            return Err(Box::new(command_error(
+                "sign in to create a user".to_owned(),
+            )));
+        };
+        let password = UserPassword::try_from(create.body.password.clone()).map_err(|error| {
+            Box::new(command_error(format!(
+                "failed to create user '{}': {error:#}",
+                create.body.name.as_str()
+            )))
+        })?;
+        let user = prepare_user_record(
+            self.inner.runtime.executor(),
+            create.body.name.clone(),
+            password,
+            create.labels.clone(),
+            self.password_creation_cost(),
+        )
+        .await
+        .map_err(|error| Box::new(command_error(error.to_string())))?;
+        Ok(CommandExecutionEffect::CreateUser {
+            if_not_exists: create.if_not_exists,
+            name: user.name,
+            password_credential: user.password_credential,
+            labels: user.labels,
+            authenticated_at,
+        })
+    }
+
+    fn prepare_user_access_change(
+        &self,
+        change: &nervix_models::SetUserAccess,
+        authenticated_at: Option<CredentialRevision>,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        let Some(authenticated_at) = authenticated_at else {
+            return Err(Box::new(command_error(
+                "sign in to change user access".to_owned(),
+            )));
+        };
+        let expected_target = self.inner.consensus.user_account_id(&change.name);
+        Ok(CommandExecutionEffect::SetUserAccess {
+            name: change.name.clone(),
+            expected_target,
+            status: change.status,
+            authenticated_at,
+        })
+    }
+
+    fn prepare_user_deletion(
+        &self,
+        delete: &nervix_models::DeleteUser,
+        authenticated_at: Option<CredentialRevision>,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        let Some(authenticated_at) = authenticated_at else {
+            return Err(Box::new(command_error(
+                "sign in to delete a user".to_owned(),
+            )));
+        };
+        let expected_target = self.inner.consensus.user_account_id(&delete.name);
+        Ok(CommandExecutionEffect::DeleteUser {
+            name: delete.name.clone(),
+            expected_target,
+            authenticated_at,
+        })
+    }
+
+    fn prepare_administrative_label_edit(
+        &self,
+        target: &AdministrativeLabelTarget,
+        mutation: &nervix_models::EntityLabelMutation,
+        authenticated_at: Option<CredentialRevision>,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        let (target_account, label_authenticated_at) = match target {
+            AdministrativeLabelTarget::User(name) => {
+                let Some(authenticated_at) = authenticated_at else {
+                    return Err(Box::new(command_error(
+                        "sign in to edit user labels".to_owned(),
+                    )));
+                };
+                (
+                    self.inner.consensus.user_account_id(name),
+                    Some(authenticated_at),
+                )
+            }
+            AdministrativeLabelTarget::Domain(_) => (None, None),
+        };
+        Ok(CommandExecutionEffect::EditAdministrativeLabels {
+            target: target.clone(),
+            target_account,
+            authenticated_at: label_authenticated_at,
+            mutation: mutation.clone(),
+            outcome: None,
+        })
     }
 
     /// The effect `request` is admitted with under `reference`, or the answer of one that is not
@@ -888,30 +1013,7 @@ impl SessionServiceImpl {
             PersistentCommandRequestBody::Statement {
                 source: _,
                 statement: Statement::CreateUser(create),
-            } => {
-                let password =
-                    UserPassword::try_from(create.body.password.clone()).map_err(|error| {
-                        Box::new(command_error(format!(
-                            "failed to create user '{}': {error:#}",
-                            create.body.name.as_str()
-                        )))
-                    })?;
-                let user = prepare_user_record(
-                    self.inner.runtime.executor(),
-                    create.body.name.clone(),
-                    password,
-                    create.labels.clone(),
-                    self.password_creation_cost(),
-                )
-                .await
-                .map_err(|error| Box::new(command_error(error.to_string())))?;
-                CommandExecutionEffect::CreateUser {
-                    if_not_exists: create.if_not_exists,
-                    name: user.name,
-                    password_credential: user.password_credential,
-                    labels: user.labels,
-                }
-            }
+            } => self.prepare_user_creation(create, authenticated_at).await?,
             PersistentCommandRequestBody::Statement {
                 statement: Statement::SetUserPassword(change),
                 ..
@@ -922,18 +1024,11 @@ impl SessionServiceImpl {
             PersistentCommandRequestBody::Statement {
                 statement: Statement::SetUserAccess(change),
                 ..
-            } => {
-                let Some(authenticated_at) = authenticated_at else {
-                    return Err(Box::new(command_error(
-                        "sign in to change user access".to_owned(),
-                    )));
-                };
-                CommandExecutionEffect::SetUserAccess {
-                    name: change.name.clone(),
-                    status: change.status,
-                    authenticated_at,
-                }
-            }
+            } => self.prepare_user_access_change(change, authenticated_at)?,
+            PersistentCommandRequestBody::Statement {
+                statement: Statement::DeleteUser(delete),
+                ..
+            } => self.prepare_user_deletion(delete, authenticated_at)?,
             PersistentCommandRequestBody::Statement {
                 statement:
                     Statement::MutateEntityLabels(MutateEntityLabels {
@@ -941,11 +1036,7 @@ impl SessionServiceImpl {
                         mutation,
                     }),
                 ..
-            } => CommandExecutionEffect::EditAdministrativeLabels {
-                target: target.clone(),
-                mutation: mutation.clone(),
-                outcome: None,
-            },
+            } => self.prepare_administrative_label_edit(target, mutation, authenticated_at)?,
             PersistentCommandRequestBody::Statement {
                 source: _,
                 statement: Statement::DropNode(drop),
@@ -1060,21 +1151,16 @@ impl SessionServiceImpl {
                 return Err(Box::new(result));
             }
         };
-        if self
-            .inner
-            .consensus
-            .current_user(&change.name)
-            .await
-            .is_none()
-        {
+        let Some(expected_target) = self.inner.consensus.user_account_id(&change.name) else {
             return Err(Box::new(password_target_missing(change.name.clone())));
-        }
+        };
         let cost = self.password_creation_cost();
         let password_credential = hash_password(self.inner.runtime.executor(), password, cost)
             .await
             .map_err(|error| Box::new(command_error(format!("{error:#}"))))?;
         Ok(CommandExecutionEffect::SetUserPassword {
             name: change.name.clone(),
+            expected_target: Some(expected_target),
             password_credential,
             authenticated_at,
         })
@@ -1083,12 +1169,12 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn admit_persistent_command(
         &self,
         reference: CommandExecutionReference,
-        owner: UserName,
+        owner: UserAccountId,
         request: &PersistentCommandRequest,
         authenticated_at: Option<CredentialRevision>,
     ) -> Result<CommandAdmission, Box<CommandResult>> {
         if let Some(existing) = self
-            .recorded_persistent_command(&reference, &owner, request)
+            .recorded_persistent_command(&reference, owner, request)
             .await?
         {
             return Ok(CommandAdmission::Existing(existing));
@@ -1105,7 +1191,7 @@ impl SessionServiceImpl {
             // admission may be part of that.
             self.licensing_caught_up().await?;
             if let Some(existing) = self
-                .recorded_persistent_command(&reference, &owner, request)
+                .recorded_persistent_command(&reference, owner, request)
                 .await?
             {
                 return Ok(CommandAdmission::Existing(existing));
@@ -1118,7 +1204,7 @@ impl SessionServiceImpl {
         let policy = self.command_execution_policy().admission_at(admitted_at);
         let execution = CommandExecution::applying_at_position(
             reference.clone(),
-            owner.clone(),
+            owner,
             request.domain.clone(),
             request.expected_transaction_position,
             request.digest,
@@ -1134,13 +1220,28 @@ impl SessionServiceImpl {
         {
             Ok(execution) => {
                 if proposed_credential.as_ref() != execution.password_credential() {
-                    self.validate_persistent_command_retry(&reference, &owner, request, &execution)
+                    self.validate_persistent_command_retry(&reference, owner, request, &execution)
                         .await?;
                     return Ok(CommandAdmission::Existing(execution));
                 }
                 Ok(CommandAdmission::Admitted(execution))
             }
             Err(error) => {
+                if let ConsensusError::Conflict(ConsensusConflict::UserAlreadyExists { name }) =
+                    error.current_context()
+                {
+                    return Err(Box::new(command_error(format!(
+                        "user '{}' already exists",
+                        name.as_str()
+                    ))));
+                }
+                if let ConsensusError::Conflict(ConsensusConflict::UserAccountIdExhausted) =
+                    error.current_context()
+                {
+                    return Err(Box::new(command_error(
+                        "cluster user account identity space is exhausted".to_owned(),
+                    )));
+                }
                 if let ConsensusError::Conflict(
                     ConsensusConflict::UserPasswordTargetMissing { name }
                     | ConsensusConflict::UserAccessTargetMissing { name },
@@ -1151,12 +1252,15 @@ impl SessionServiceImpl {
                 if let ConsensusError::Conflict(ConsensusConflict::UserAccessSelfTarget { name }) =
                     error.current_context()
                 {
-                    return Err(Box::new(user_access_self_target(name.clone())));
+                    return Err(Box::new(user_access_self_target(
+                        name.clone(),
+                        request.is_delete_user(),
+                    )));
                 }
                 if let ConsensusError::Conflict(ConsensusConflict::LastEnabledUser) =
                     error.current_context()
                 {
-                    return Err(Box::new(last_enabled_user()));
+                    return Err(Box::new(last_enabled_user(request.is_delete_user())));
                 }
                 if let ConsensusError::Conflict(
                     ConsensusConflict::ExecutionReferenceAdmissionRefused { refusal, .. },
@@ -1289,8 +1393,7 @@ impl SessionServiceImpl {
                         transaction_id,
                         execution
                             .owner()
-                            .verified("an applying execution retains its owner")
-                            .clone(),
+                            .verified("an applying execution retains its owner"),
                         domain,
                         TransactionStatementRequest {
                             request_reference: execution.reference.clone(),
@@ -1313,8 +1416,7 @@ impl SessionServiceImpl {
                     self.execute_durable_transaction_request(
                         execution
                             .owner()
-                            .verified("an applying execution retains its owner")
-                            .clone(),
+                            .verified("an applying execution retains its owner"),
                         domain,
                         *request,
                     ),
@@ -1381,28 +1483,17 @@ impl SessionServiceImpl {
                 self.apply_license_activation(&execution.reference, decision.request_id)
                     .await
             }
-            CommandExecutionEffect::CreateUser {
-                if_not_exists,
-                name,
-                password_credential,
-                labels,
-            } => {
-                Box::pin(self.apply_persistent_user_creation(
-                    if_not_exists,
-                    nervix_consensus::UserRecord {
-                        name,
-                        password_credential,
-                        labels,
-                        status: nervix_models::UserAccessStatus::Enabled,
-                    },
-                ))
-                .await
+            CommandExecutionEffect::CreateUser { .. } => {
+                unreachable!("the admission write always finishes a user creation")
             }
             CommandExecutionEffect::SetUserPassword { .. } => {
                 unreachable!("the admission write always finishes a password change")
             }
             CommandExecutionEffect::SetUserAccess { .. } => {
                 unreachable!("the admission write always finishes a user access change")
+            }
+            CommandExecutionEffect::DeleteUser { .. } => {
+                unreachable!("the admission write always finishes a user deletion")
             }
             CommandExecutionEffect::EditAdministrativeLabels { target, .. } => {
                 Box::pin(self.edit_administrative_labels(&execution.reference, &target)).await
@@ -1423,7 +1514,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn finish_persistent_command(
         &self,
         reference: CommandExecutionReference,
-        owner: UserName,
+        owner: UserAccountId,
         request_digest: [u8; 32],
         result: &CommandResult,
     ) -> Result<CommandResult, Box<CommandResult>> {
@@ -1438,7 +1529,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn record_command_outcome(
         &self,
         reference: CommandExecutionReference,
-        owner: UserName,
+        owner: UserAccountId,
         request_digest: [u8; 32],
         result: &CommandResult,
     ) -> Result<CommandResult, UnfinishedCommand> {
@@ -1581,8 +1672,7 @@ impl SessionServiceImpl {
                             execution.reference.clone(),
                             execution
                                 .owner()
-                                .verified("an applying execution retains its owner")
-                                .clone(),
+                                .verified("an applying execution retains its owner"),
                             execution
                                 .request_digest()
                                 .verified("an applying execution retains its request digest"),
@@ -1846,14 +1936,16 @@ fn user_target_missing(name: UserName) -> CommandResult {
     result
 }
 
-fn user_access_self_target(name: UserName) -> CommandResult {
-    let mut result = command_error(format!("user '{}' cannot disable itself", name.as_str()));
+fn user_access_self_target(name: UserName, is_delete: bool) -> CommandResult {
+    let action = if is_delete { "delete" } else { "disable" };
+    let mut result = command_error(format!("user '{}' cannot {action} itself", name.as_str()));
     result.disposition = CommandDisposition::UserAccessSelfTarget(name);
     result
 }
 
-fn last_enabled_user() -> CommandResult {
-    let mut result = command_error("cannot disable the last enabled cluster user".to_owned());
+fn last_enabled_user(is_delete: bool) -> CommandResult {
+    let action = if is_delete { "delete" } else { "disable" };
+    let mut result = command_error(format!("cannot {action} the last enabled cluster user"));
     result.disposition = CommandDisposition::LastEnabledUser;
     result
 }

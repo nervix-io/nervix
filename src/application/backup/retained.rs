@@ -36,7 +36,7 @@ use nervix_client_wire::{
     BackupArchiveStart, BackupDownloadFailed, BackupDownloadFailure, BackupDownloadFrame,
     BackupDownloadMessage, EncodedFrame, SessionLimits,
 };
-use nervix_models::{CommandExecutionReference, Timestamp, UserName};
+use nervix_models::{CommandExecutionReference, Timestamp, UserAccountId};
 use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc, watch};
 use nervix_recovery::Reported as _;
 use thiserror::Error;
@@ -96,7 +96,7 @@ struct RetainedBackupsInner<A> {
 }
 
 struct RetainedEntry<A> {
-    owner: UserName,
+    owner: UserAccountId,
     retained_until: Timestamp,
     archive: Arc<A>,
 }
@@ -127,7 +127,7 @@ impl<A> RetainedBackups<A> {
     pub(in crate::application) fn retain(
         &self,
         reference: CommandExecutionReference,
-        owner: UserName,
+        owner: UserAccountId,
         retained_until: Timestamp,
         archive: A,
     ) {
@@ -162,11 +162,11 @@ impl<A> RetainedBackups<A> {
         drop(released);
     }
 
-    /// Opens the archive retained under `reference` for a download by `user` at `now`.
+    /// Opens the archive retained under `reference` for a download by `owner` at `now`.
     pub(in crate::application) fn open(
         &self,
         reference: &CommandExecutionReference,
-        user: &UserName,
+        owner: UserAccountId,
         now: Timestamp,
     ) -> Result<ArchiveLease<A>, RetainedArchiveRefusal> {
         let mut archives = self.inner.archives.lock();
@@ -179,7 +179,7 @@ impl<A> RetainedBackups<A> {
             drop(expired);
             return Err(RetainedArchiveRefusal::Expired);
         }
-        if entry.owner != *user {
+        if entry.owner != owner {
             return Err(RetainedArchiveRefusal::NotOwner);
         }
         Ok(ArchiveLease {
@@ -457,8 +457,8 @@ mod tests {
         CommandExecutionReference::parse(raw).assured("the test reference is valid")
     }
 
-    fn user(raw: &str) -> UserName {
-        UserName::parse(raw).assured("the test user is valid")
+    fn owner(id: u64) -> UserAccountId {
+        UserAccountId::new(std::num::NonZeroU64::new(id).assured("the test account id is non-zero"))
     }
 
     fn at(seconds: i64) -> Timestamp {
@@ -507,10 +507,10 @@ mod tests {
         let archive = archive(3 * 256 * 1024 + 17, &releases);
         let expected = archive.bytes.clone();
         let source = bytes_of(&archive);
-        registry.retain(reference("backup-1"), user("alice"), at(100), archive);
+        registry.retain(reference("backup-1"), owner(1), at(100), archive);
 
         let lease = registry
-            .open(&reference("backup-1"), &user("alice"), at(10))
+            .open(&reference("backup-1"), owner(1), at(10))
             .assured("the owner opens a retained archive");
         let (sender, receiver) = mpsc::channel(download_frame_capacity());
         let received = nervix_primitives::task::spawn(receive(receiver));
@@ -521,7 +521,7 @@ mod tests {
         assert!(!registry.retains(&reference("backup-1")));
         assert_eq!(
             registry
-                .open(&reference("backup-1"), &user("alice"), at(10))
+                .open(&reference("backup-1"), owner(1), at(10))
                 .err(),
             Some(RetainedArchiveRefusal::NotRetained)
         );
@@ -533,25 +533,23 @@ mod tests {
         let registry = RetainedBackups::default();
         registry.retain(
             reference("backup-2"),
-            user("alice"),
+            owner(1),
             at(100),
             archive(10, &releases),
         );
         assert_eq!(
             registry
-                .open(&reference("backup-2"), &user("mallory"), at(10))
+                .open(&reference("backup-2"), owner(2), at(10))
                 .err(),
             Some(RetainedArchiveRefusal::NotOwner)
         );
         assert_eq!(
-            registry
-                .open(&reference("unknown"), &user("alice"), at(10))
-                .err(),
+            registry.open(&reference("unknown"), owner(1), at(10)).err(),
             Some(RetainedArchiveRefusal::NotRetained)
         );
         assert_eq!(
             registry
-                .open(&reference("backup-2"), &user("alice"), at(100))
+                .open(&reference("backup-2"), owner(1), at(100))
                 .err(),
             Some(RetainedArchiveRefusal::Expired)
         );
@@ -563,20 +561,10 @@ mod tests {
     fn a_sweep_releases_expired_archives_and_keeps_the_rest() {
         let releases = StdArc::new(AtomicUsize::new(0));
         let registry = RetainedBackups::default();
-        registry.retain(
-            reference("old"),
-            user("alice"),
-            at(50),
-            archive(1, &releases),
-        );
-        registry.retain(
-            reference("new"),
-            user("alice"),
-            at(150),
-            archive(1, &releases),
-        );
+        registry.retain(reference("old"), owner(1), at(50), archive(1, &releases));
+        registry.retain(reference("new"), owner(1), at(150), archive(1, &releases));
         let lease = registry
-            .open(&reference("old"), &user("alice"), at(10))
+            .open(&reference("old"), owner(1), at(10))
             .assured("the archive is open before it expires");
         registry.sweep(at(100));
         assert!(!registry.retains(&reference("old")));
@@ -597,21 +585,11 @@ mod tests {
     fn a_retried_backup_replaces_its_earlier_archive() {
         let releases = StdArc::new(AtomicUsize::new(0));
         let registry = RetainedBackups::default();
-        registry.retain(
-            reference("again"),
-            user("alice"),
-            at(100),
-            archive(1, &releases),
-        );
+        registry.retain(reference("again"), owner(1), at(100), archive(1, &releases));
         let earlier = registry
-            .open(&reference("again"), &user("alice"), at(10))
+            .open(&reference("again"), owner(1), at(10))
             .assured("the first archive opens");
-        registry.retain(
-            reference("again"),
-            user("alice"),
-            at(100),
-            archive(2, &releases),
-        );
+        registry.retain(reference("again"), owner(1), at(100), archive(2, &releases));
         assert_eq!(releases.load(Ordering::SeqCst), 0);
         assert!(
             !earlier.collect(),
@@ -619,7 +597,7 @@ mod tests {
         );
         assert_eq!(releases.load(Ordering::SeqCst), 1);
         let current = registry
-            .open(&reference("again"), &user("alice"), at(10))
+            .open(&reference("again"), owner(1), at(10))
             .assured("the replacement opens");
         assert_eq!(current.archive().bytes.len(), 2);
         assert!(current.collect());
@@ -632,9 +610,9 @@ mod tests {
         let registry = RetainedBackups::default();
         let archive = archive(8 * 256 * 1024, &releases);
         let source = bytes_of(&archive);
-        registry.retain(reference("lost"), user("alice"), at(100), archive);
+        registry.retain(reference("lost"), owner(1), at(100), archive);
         let lease = registry
-            .open(&reference("lost"), &user("alice"), at(10))
+            .open(&reference("lost"), owner(1), at(10))
             .assured("the owner opens a retained archive");
         let (sender, mut receiver) = mpsc::channel(download_frame_capacity());
         let reader = nervix_primitives::task::spawn(async move {
@@ -655,9 +633,9 @@ mod tests {
         let archive = archive(4 * 256 * 1024, &releases);
         let mut source = bytes_of(&archive);
         source.fail_after = Some(2);
-        registry.retain(reference("broken"), user("alice"), at(100), archive);
+        registry.retain(reference("broken"), owner(1), at(100), archive);
         let lease = registry
-            .open(&reference("broken"), &user("alice"), at(10))
+            .open(&reference("broken"), owner(1), at(10))
             .assured("the owner opens a retained archive");
         let (sender, mut receiver) = mpsc::channel(16);
         let end = stream_archive(lease, source, sender, SessionLimits::DEFAULT).await;
@@ -723,8 +701,8 @@ mod shuttle_tests {
             .unwrap_or_else(|_| panic!("the model reference is valid"))
     }
 
-    fn owner() -> UserName {
-        UserName::parse("alice").unwrap_or_else(|_| panic!("the model user is valid"))
+    fn owner() -> UserAccountId {
+        UserAccountId::FIRST
     }
 
     fn retained(releases: &StdArc<AtomicUsize>) -> (RetainedBackups<MemoryArchive>, Vec<u8>) {
@@ -765,7 +743,7 @@ mod shuttle_tests {
         let releases = StdArc::new(AtomicUsize::new(0));
         let (registry, bytes) = retained(&releases);
         let lease = registry
-            .open(&reference(), &owner(), now())
+            .open(&reference(), owner(), now())
             .unwrap_or_else(|refusal| panic!("the archive opens: {refusal:?}"));
         let (sender, mut receiver) = mpsc::channel(download_frame_capacity());
         let chunks_read = StdArc::new(AtomicUsize::new(0));
@@ -803,7 +781,7 @@ mod shuttle_tests {
         let releases = StdArc::new(AtomicUsize::new(0));
         let (registry, bytes) = retained(&releases);
         let lease = registry
-            .open(&reference(), &owner(), now())
+            .open(&reference(), owner(), now())
             .unwrap_or_else(|refusal| panic!("the archive opens: {refusal:?}"));
         let (sender, mut receiver) = mpsc::channel(download_frame_capacity());
         let limits = SessionLimits::DEFAULT;
@@ -896,7 +874,7 @@ mod shuttle_tests {
         assert_eq!(collected.load(Ordering::SeqCst), 1);
         assert!(!registry.retains(&reference()));
         assert_eq!(
-            registry.open(&reference(), &owner(), now()).err(),
+            registry.open(&reference(), owner(), now()).err(),
             Some(RetainedArchiveRefusal::NotRetained)
         );
         drop(registry);

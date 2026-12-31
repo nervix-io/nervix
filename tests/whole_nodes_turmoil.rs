@@ -201,6 +201,27 @@ fn whole_nodes_revoke_a_suspended_and_restored_session_after_a_partition_and_sna
 }
 
 #[test]
+fn whole_nodes_revoke_a_deleted_and_recreated_session_and_reject_deleted_bootstrap_after_snapshot()
+{
+    Scenario {
+        name: "user deletion and recreation revoke a session and never resurrect bootstrap across \
+               snapshot catch-up",
+        fault_plan: "isolate the follower holding an open session, delete the initial bootstrap \
+                     user and the active user across a leader transfer on the majority, recreate \
+                     the user with the same password under a fresh account identity, compact the \
+                     missed log, heal the follower so it installs the snapshot, and verify the \
+                     earlier session ends, the deleted bootstrap login stays rejected, and a \
+                     fresh sign-in under the recreated user succeeds",
+        seeds: &[43],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::UserDeletion)
+    });
+}
+
+#[test]
 fn whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns() {
     for (name, fault, fault_plan) in [
         (
@@ -1263,6 +1284,7 @@ enum Check {
     CredentialReload,
     PasswordRotation,
     UserAccess,
+    UserDeletion,
     FilteredStateTable,
     StateChange(StateChangeFault),
     CalledOffStateChange,
@@ -1637,6 +1659,7 @@ impl Fixture {
             | Check::CredentialReload
             | Check::PasswordRotation
             | Check::UserAccess
+            | Check::UserDeletion
             | Check::FilteredStateTable
             | Check::StateChange(_)
             | Check::CalledOffStateChange
@@ -1726,6 +1749,7 @@ impl Fixture {
             Check::Registry(RegistryFault::SnapshotCatchUp)
                 | Check::PasswordRotation
                 | Check::UserAccess
+                | Check::UserDeletion
         ) {
             settings.raft_retention = nervix_consensus::RaftRetentionSettings::resolve(
                 nervix_consensus::RaftRetentionBounds {
@@ -2167,6 +2191,9 @@ async fn exercise(
         }
         Check::UserAccess => {
             return user_access_plan(trace, faults, pauses, leader).await;
+        }
+        Check::UserDeletion => {
+            return user_deletion_plan(trace, faults, pauses, leader).await;
         }
         Check::Handover(fault) => {
             return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
@@ -3509,6 +3536,166 @@ async fn user_access_plan(
         "observer",
         "the follower revoked the skipped suspension session, accepted fresh sign-in, and \
          enforced subsequent suspension",
+    );
+    Ok(())
+}
+
+async fn user_deletion_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    use futures_util::FutureExt as _;
+
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|host| *host != leader_host);
+    let isolated_host = followers.next().assured("three voters leave two followers");
+    let majority_host = followers
+        .next()
+        .assured("the other follower stays on the majority side");
+    let isolated_name = isolated_host
+        .parse()
+        .assured("the fixture names its follower");
+    let majority_name = majority_host
+        .parse()
+        .assured("the fixture names its remaining voter");
+    let bootstrap_admin = ready(leader_host).await?;
+    command(
+        &bootstrap_admin,
+        "CREATE USER admin WITH PASSWORD 'admin-turmoil-password';",
+    )
+    .await?;
+    command(
+        &bootstrap_admin,
+        "CREATE USER sam WITH PASSWORD 'sam-turmoil-password' LABELS { 'team' = 'former' };",
+    )
+    .await?;
+    let leader_origin = format!("http://{leader_host}:{SESSION_PORT}");
+    let admin_sign_in =
+        || ConnectOptions::default().with_basic_auth("admin", "admin-turmoil-password");
+    let admin = Client::connect_with_options(&leader_origin, None, admin_sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+
+    let isolated_origin = format!("http://{isolated_host}:{SESSION_PORT}");
+    let sam_sign_in = || ConnectOptions::default().with_basic_auth("sam", "sam-turmoil-password");
+    let held_sam = Client::connect_with_options(&isolated_origin, None, sam_sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let isolated = controls.consensus_observer(&isolated_name);
+    let cutoff = isolated.raft_log_retention().last_log_index;
+
+    request(&faults, Fault::Partition(isolated_host)).await?;
+    command(&admin, "DELETE USER default;").await?;
+    command(&admin, "DELETE USER sam;").await?;
+    controls.request_leadership_transfer(leader.clone(), majority_name);
+    let successor = observe_leader(&admin, Some(&leader)).await?;
+    command(
+        &admin,
+        "CREATE USER sam WITH PASSWORD 'sam-turmoil-password' LABELS { 'team' = 'successor' };",
+    )
+    .await?;
+    trace.record(
+        "observer",
+        "the quorum deleted default and sam, transferred leadership, and recreated sam while the \
+         follower stayed isolated",
+    );
+
+    let retention = controls.consensus_observer(&successor);
+    timeout(READY, async {
+        let mut round = 0_u64;
+        while retention.raft_log_retention().purged_index <= cutoff {
+            consume_budget().await;
+            round = round
+                .checked_add(1)
+                .assured("the test runs within its simulation budget");
+            command(
+                &admin,
+                &format!("SET LABELS ON USER admin {{ 'note' = 'round-{round}' }};"),
+            )
+            .await?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the majority never compacted the isolated follower's missing log")
+    })??;
+
+    let mut ending = std::pin::pin!(async {
+        loop {
+            consume_budget().await;
+            if let Err(report) = held_sam.next_server_event().await {
+                return report;
+            }
+        }
+    });
+    assert!(
+        ending.as_mut().now_or_never().is_none(),
+        "the isolated follower has not applied the deletion yet"
+    );
+
+    request(&faults, Fault::Repair(isolated_host)).await?;
+    let outcome = timeout(READY, ending).await.map_err(|_| {
+        io::Error::other("the isolated follower never revoked the deleted-and-recreated session")
+    })?;
+    assert!(
+        matches!(
+            outcome.current_context(),
+            ClientError::AuthenticationRevoked
+        ),
+        "{outcome:#}"
+    );
+    assert!(
+        isolated.raft_log_retention().snapshot_index > cutoff,
+        "the follower skipped the missing log and installed the snapshot"
+    );
+
+    let bootstrap_rejected = Client::connect_with_options(
+        &isolated_origin,
+        None,
+        ConnectOptions::default().with_basic_auth("default", PASSWORD),
+    )
+    .await;
+    assert!(
+        bootstrap_rejected.is_err(),
+        "the deleted initial bootstrap user must stay rejected on the returning follower"
+    );
+
+    let fresh_sam = Client::connect_with_options(&isolated_origin, None, sam_sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    command(&fresh_sam, "SHOW CURRENT USER;").await?;
+
+    command(&admin, "DELETE USER sam;").await?;
+    let fresh_ending = std::pin::pin!(async {
+        loop {
+            consume_budget().await;
+            if let Err(report) = fresh_sam.next_server_event().await {
+                return report;
+            }
+        }
+    });
+    let second_revocation = timeout(READY, fresh_ending).await.map_err(|_| {
+        io::Error::other("deleting recreated sam after healing did not revoke its fresh session")
+    })?;
+    assert!(
+        matches!(
+            second_revocation.current_context(),
+            ClientError::AuthenticationRevoked
+        ),
+        "{second_revocation:#}"
+    );
+    let refused = Client::connect_with_options(&isolated_origin, None, sam_sign_in()).await;
+    assert!(
+        refused.is_err(),
+        "a deleted account cannot open a new session after healing"
+    );
+    trace.record(
+        "observer",
+        "the follower revoked the former account's session across snapshot catch-up, rejected the \
+         deleted bootstrap user, and enforced subsequent deletion of the replacement account",
     );
     Ok(())
 }

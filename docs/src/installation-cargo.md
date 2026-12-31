@@ -46,10 +46,13 @@ Provision a PEM certificate chain and matching private key for each node. Its le
 must cover the host in the advertised address, and clients need the issuing CA. Add these options
 to the node's normal identity, storage and interconnect configuration:
 
-On a fresh node, set `NERVIX_INITIAL_USER_PASSWORD` to provision the `default` user. The CLI
-prompts for this password when connecting. The password needs at least 15 characters and at most 128 bytes
+On a fresh node, set `NERVIX_INITIAL_USER_PASSWORD` (and optionally `--initial-user-name`) to
+provision the initial cluster user. The CLI prompts for this password when connecting. The password
+needs at least 15 characters and at most 128 bytes
 ([The Password Profile](cryptography.md#the-password-profile)), and a node refuses to start with
-any other.
+any other. Bootstrap runs once for an uninitialized directory: once another enabled user exists and
+you retire the initial account with `DELETE USER <name>`, restarting the node with the bootstrap
+setting still present never recreates that user.
 
 ```bash
 nervix-server \

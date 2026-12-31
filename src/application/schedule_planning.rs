@@ -800,7 +800,9 @@ mod tests {
         use nervix_consensus::{
             CommandExecution, CommandExecutionAdmissionPolicy, CommandExecutionEffect,
         };
-        use nervix_models::{ClusterParameterChange, ClusterParameterUpdates, Timestamp, UserName};
+        use nervix_models::{
+            ClusterParameterChange, ClusterParameterUpdates, Timestamp, UserAccountId,
+        };
 
         let TestService {
             service,
@@ -836,7 +838,7 @@ mod tests {
             .assured("one positive timeout assignment satisfies the update rules");
             let execution = CommandExecution::applying(
                 reference.clone(),
-                UserName::parse("operator").assured("operator is an identifier-shaped literal"),
+                UserAccountId::FIRST,
                 None,
                 [3; 32],
                 at,

@@ -10,7 +10,7 @@ use nervix_models::{
     DomainWrites, ExecutionStepImpactReport, ExecutionStepOutcome, ImpactDiagnostic,
     ImpactDiagnosticKind, NodeRef, ResourceName, Statement, Timestamp,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionOperationRange,
-    TransactionPreviewIdentity, UserName,
+    TransactionPreviewIdentity, UserAccountId,
 };
 pub use nervix_models::{
     TransactionCommitPlan, TransactionCommitPlanHeader, TransactionCommitPlanStep,
@@ -163,7 +163,7 @@ pub struct TransactionQueueLimits {
 #[derive(Debug)]
 pub struct TransactionQueueRequest {
     pub id: String,
-    pub owner: UserName,
+    pub owner: UserAccountId,
     pub domain: DomainName,
     pub activity: TransactionActivity,
     pub statement: TransactionStatement,
@@ -177,7 +177,7 @@ pub struct TransactionQueueRequest {
 )]
 pub struct TransactionCommitAdmissionFailure {
     pub id: String,
-    pub owner: UserName,
+    pub owner: UserAccountId,
     pub activity: TransactionActivity,
     pub expected_preview: TransactionPreviewIdentity,
     pub report: TransactionReportArchive,
@@ -592,7 +592,7 @@ impl TransactionState {
 pub struct ReplicatedTransaction {
     pub id: String,
     pub domain: DomainName,
-    pub owner: UserName,
+    pub owner: UserAccountId,
     pub created_at: Timestamp,
     pub state: TransactionState,
     #[rkyv(with = nervix_models::CountAsU64)]
@@ -615,7 +615,7 @@ impl ReplicatedTransaction {
     pub fn open(
         id: String,
         domain: DomainName,
-        owner: UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
     ) -> Self {
         let mutation_owner = DomainMutationOwner::transaction(id.clone());
@@ -625,7 +625,7 @@ impl ReplicatedTransaction {
     pub fn open_for_command(
         id: String,
         domain: DomainName,
-        owner: UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
         command: CommandExecutionReference,
     ) -> Self {
@@ -641,7 +641,7 @@ impl ReplicatedTransaction {
     fn open_with_mutation_owner(
         id: String,
         domain: DomainName,
-        owner: UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
         mutation_owner: DomainMutationOwner,
     ) -> Self {
@@ -864,9 +864,9 @@ impl ReplicatedTransaction {
 
     pub(crate) fn ensure_owner(
         &self,
-        owner: &UserName,
+        owner: UserAccountId,
     ) -> error_stack::Result<(), TransactionMutationError> {
-        if &self.owner == owner {
+        if self.owner == owner {
             Ok(())
         } else {
             Err(Report::new(TransactionMutationError::OwnerMismatch {
@@ -892,7 +892,7 @@ impl ReplicatedTransaction {
 
     pub fn queue_admission(
         &self,
-        owner: &UserName,
+        owner: UserAccountId,
         domain: &DomainName,
         statement: &TransactionStatementRequest,
         limits: TransactionQueueLimits,
@@ -996,7 +996,7 @@ impl ReplicatedTransaction {
 
     pub(crate) fn queue(
         &mut self,
-        owner: &UserName,
+        owner: UserAccountId,
         domain: &DomainName,
         activity: TransactionActivity,
         outcome_revision: u64,
@@ -1035,7 +1035,7 @@ impl ReplicatedTransaction {
 
     pub(crate) fn start_commit(
         &mut self,
-        owner: &UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
         outcome_revision: u64,
         domain_mutation: Option<DomainMutationLease>,
@@ -1085,7 +1085,7 @@ impl ReplicatedTransaction {
 
     pub(crate) fn fail_commit_admission(
         &mut self,
-        owner: &UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
         outcome_revision: u64,
         preview: &TransactionPreviewIdentity,
@@ -1130,7 +1130,7 @@ impl ReplicatedTransaction {
 
     pub(crate) fn touch(
         &mut self,
-        owner: &UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
         outcome_revision: u64,
     ) -> error_stack::Result<(), TransactionMutationError> {
@@ -1334,7 +1334,7 @@ impl ReplicatedTransaction {
 
     pub(crate) fn revert(
         &mut self,
-        owner: &UserName,
+        owner: UserAccountId,
         activity: TransactionActivity,
         outcome_revision: u64,
     ) -> error_stack::Result<(), TransactionMutationError> {
@@ -1606,7 +1606,7 @@ pub(crate) fn assert_count_archives(count: usize) {
 
     let id = "count-transaction".to_string();
     let domain = DomainName::parse("tenant").assured("the literal follows the name rule");
-    let owner = UserName::parse("operator").assured("the literal follows the name rule");
+    let owner = UserAccountId::FIRST;
     let activity =
         TransactionActivity::from_timeout(Timestamp::from_unix_nanos(1), Duration::from_secs(60));
     let request = TransactionStatementRequest {
@@ -1726,8 +1726,8 @@ mod tests {
 
     use super::*;
 
-    fn test_owner() -> UserName {
-        UserName::parse("operator").assured("the test owner is an identifier-shaped literal")
+    fn test_owner() -> UserAccountId {
+        UserAccountId::FIRST
     }
 
     fn test_domain() -> DomainName {
@@ -1749,7 +1749,7 @@ mod tests {
         );
         transaction
             .queue(
-                &owner,
+                owner,
                 &domain,
                 activity(2),
                 2,
@@ -1768,7 +1768,7 @@ mod tests {
             .assured("the first test statement is within every admission limit");
         transaction
             .start_commit(
-                &owner,
+                owner,
                 activity(3),
                 3,
                 None,
@@ -1982,20 +1982,16 @@ mod tests {
             activity(1),
         );
         reverted
-            .queue(&owner, &domain, activity(2), 2, accepted.clone(), limits)
+            .queue(owner, &domain, activity(2), 2, accepted.clone(), limits)
             .assured("the first test statement is within every admission limit");
         reverted
-            .revert(&owner, activity(3), 3)
+            .revert(owner, activity(3), 3)
             .assured("the owner reverts its open test transaction");
 
-        let mut expired = ReplicatedTransaction::open(
-            "expired".to_string(),
-            domain.clone(),
-            owner.clone(),
-            activity(1),
-        );
+        let mut expired =
+            ReplicatedTransaction::open("expired".to_string(), domain.clone(), owner, activity(1));
         expired
-            .queue(&owner, &domain, activity(2), 2, accepted.clone(), limits)
+            .queue(owner, &domain, activity(2), 2, accepted.clone(), limits)
             .assured("the first test statement is within every admission limit");
         assert!(
             expired
@@ -2026,7 +2022,7 @@ mod tests {
             ));
             assert_eq!(
                 finished
-                    .queue_admission(&owner, &domain, &accepted.request, limits)
+                    .queue_admission(owner, &domain, &accepted.request, limits)
                     .as_ref()
                     .map_err(Report::current_context),
                 Ok(&TransactionQueueAdmission::Existing(
@@ -2037,7 +2033,7 @@ mod tests {
             );
             for changed in [&changed_source, &changed_position] {
                 let conflict = finished
-                    .queue_admission(&owner, &domain, changed, limits)
+                    .queue_admission(owner, &domain, changed, limits)
                     .expect_err("a changed append under an accepted reference must conflict");
                 assert!(matches!(
                     conflict.current_context(),
@@ -2045,7 +2041,7 @@ mod tests {
                 ));
             }
             let refused = finished
-                .queue_admission(&owner, &domain, &never_accepted, limits)
+                .queue_admission(owner, &domain, &never_accepted, limits)
                 .expect_err("a finished transaction must refuse an append it never accepted");
             assert!(matches!(
                 refused.current_context(),
@@ -2091,7 +2087,7 @@ mod tests {
         );
         empty
             .start_commit(
-                &owner,
+                owner,
                 activity(2),
                 2,
                 None,
@@ -2123,7 +2119,7 @@ mod tests {
         );
 
         transaction
-            .touch(&owner, activity(11), 7)
+            .touch(owner, activity(11), 7)
             .assured("activity at the deadline resolves to a terminal outcome");
 
         let TransactionState::Finished(finished) = &transaction.state else {
@@ -2144,7 +2140,7 @@ mod tests {
             activity(1),
         );
         transaction
-            .touch(&owner, activity(5), 2)
+            .touch(owner, activity(5), 2)
             .assured("activity before the original deadline renews the transaction");
 
         assert!(
@@ -2162,7 +2158,7 @@ mod tests {
         );
 
         transaction
-            .touch(&owner, activity(3), 4)
+            .touch(owner, activity(3), 4)
             .assured("a backward clock observation cannot invalidate current activity");
         assert_eq!(
             transaction.last_activity_at(),
@@ -2199,7 +2195,7 @@ mod tests {
 
         transaction
             .queue(
-                &owner,
+                owner,
                 &domain,
                 activity(11),
                 9,
@@ -2218,7 +2214,7 @@ mod tests {
         ));
         assert!(matches!(
             transaction
-                .touch(&owner, activity(12), 10)
+                .touch(owner, activity(12), 10)
                 .as_ref()
                 .map_err(Report::current_context),
             Err(TransactionMutationError::Finished { .. })
@@ -2236,7 +2232,7 @@ mod tests {
         );
         transaction
             .start_commit(
-                &owner,
+                owner,
                 activity(2),
                 2,
                 None,
@@ -2259,8 +2255,9 @@ mod tests {
     fn mutation_reports_distinguish_owner_limits_and_commit_state() {
         let owner = test_owner();
         let domain = test_domain();
-        let other_owner = UserName::parse("another_operator")
-            .assured("the other test owner is an identifier-shaped literal");
+        let other_owner = UserAccountId::FIRST
+            .next()
+            .assured("the second test account id does not overflow");
         let request = TransactionStatementRequest {
             request_reference: CommandExecutionReference::parse("limited.request")
                 .assured("the test request reference is an accepted literal"),
@@ -2282,7 +2279,7 @@ mod tests {
         };
         let wrong_owner = open
             .queue(
-                &other_owner,
+                other_owner,
                 &domain,
                 activity(2),
                 2,
@@ -2297,7 +2294,7 @@ mod tests {
 
         let statement_limit = open
             .queue(
-                &owner,
+                owner,
                 &domain,
                 activity(2),
                 2,
@@ -2315,7 +2312,7 @@ mod tests {
 
         let source_limit = open
             .queue(
-                &owner,
+                owner,
                 &domain,
                 activity(2),
                 2,
@@ -2333,14 +2330,14 @@ mod tests {
 
         let mut committing = transaction_with_one_statement();
         let not_open = committing
-            .queue(&owner, &domain, activity(4), 4, statement.clone(), limits)
+            .queue(owner, &domain, activity(4), 4, statement.clone(), limits)
             .expect_err("a committing transaction must reject a new append");
         assert!(matches!(
             not_open.current_context(),
             TransactionMutationError::NotOpen { .. }
         ));
         let admission = committing
-            .queue_admission(&owner, &domain, &statement.request, limits)
+            .queue_admission(owner, &domain, &statement.request, limits)
             .expect_err("a committing transaction must refuse admission before queueing");
         assert!(matches!(
             admission.current_context(),

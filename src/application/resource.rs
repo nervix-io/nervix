@@ -1801,7 +1801,7 @@ mod tests {
         ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateResource,
         CreateStatement, DescribeResource, DomainName, ResourceName, ResourceUpload,
         ResourceUploadIdentity, ResourceUploads, ResourceVersion, ResourceVersionCounter,
-        ResourceVersionStatus, Timestamp, UserName,
+        ResourceVersionStatus, Timestamp,
     };
     use nervix_plexus::client_statement::local_path_fragment;
     use nervix_recovery::Reported as _;
@@ -1981,7 +1981,7 @@ mod tests {
         identity: &str,
     ) -> ResourceUploadKey {
         ResourceUploadKey::new(
-            UserName::parse("default").assured("the test owner is an identifier-shaped literal"),
+            nervix_models::UserAccountId::FIRST,
             domain.clone(),
             ResourceName::parse(identifier)
                 .assured("the test resource name is an identifier-shaped literal"),

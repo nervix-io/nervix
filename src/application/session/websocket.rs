@@ -211,6 +211,7 @@ impl SessionServiceImpl {
             .filter_map(move |message| ready(violations.inbound_frame(&reader_codec, message)))
             .chain(stream::once(ready(InboundFrame::Failed)));
         let inbound = Box::pin(inbound);
+        let account_id = authentication.account_id();
         let user = authentication.user().clone();
         let (outbound, frames) = outbound::authenticated_channel(
             CancellationToken::new(),
@@ -231,6 +232,7 @@ impl SessionServiceImpl {
         ));
         let write_ready = self.inner.leadership.follow_write_readiness();
         self.run_session(
+            account_id,
             user,
             SessionTransport::Console,
             limits,

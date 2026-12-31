@@ -29,16 +29,19 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{UserAuthentication, UserRecord};
 use nervix_crypto::password::{Iterations, Password, Salt};
 use nervix_execution::{AdmissionError, CpuSemaphore, ExecutionError, Executor, MemoryClass};
-use nervix_models::{
-    CreateStatement, CreateUser, PasswordCost, PasswordCredential, UserName, UserPassword,
-};
+#[cfg(all(test, feature = "testing"))]
+use nervix_models::{CreateStatement, CreateUser};
+use nervix_models::{PasswordCost, PasswordCredential, UserName, UserPassword};
 use thiserror::Error;
 use tonic::{Status, metadata::MetadataMap};
 use tracing::{debug, warn};
 
+#[cfg(all(test, feature = "testing"))]
 use super::{
     command_result::CommandResult,
     model_mutation::{command_error, command_ok, command_ok_already_existed},
+};
+use super::{
     session_service::SessionServiceImpl,
     web_console::{WEB_CONSOLE_AUTH_QUERY_PARAM, web_console_query_param},
 };
@@ -528,6 +531,7 @@ impl SessionServiceImpl {
         else {
             return Err(AuthenticationRefusal::Unavailable);
         };
+        let account_id = input.account_id();
         let revision = input.revision();
         let verified = verify_password(
             self.inner.runtime.executor(),
@@ -552,17 +556,19 @@ impl SessionServiceImpl {
             }
         };
         if matched
-            && let (Some(name), Some(revision)) = (user_name, revision)
+            && let (Some(account_id), Some(name), Some(revision)) =
+                (account_id, user_name, revision)
             && let Some(authenticated) = self
                 .inner
                 .consensus
-                .authenticate_current_credential(name, revision)
+                .authenticate_current_credential(account_id, name, revision)
         {
             return Ok(authenticated);
         }
         Err(AuthenticationRefusal::Rejected)
     }
 
+    #[cfg(all(test, feature = "testing"))]
     pub(in crate::application) async fn create_user(
         &self,
         create: CreateStatement<CreateUser>,
@@ -616,7 +622,7 @@ impl SessionServiceImpl {
                 ));
             }
         };
-        match self.inner.consensus.create_user(user).await {
+        match self.inner.consensus.initialize_user_directory(user).await {
             Ok(()) => match self.wait_for_authoritative_visibility().await {
                 Ok(()) => command_ok(format!("created user '{}'", create.name.as_str())),
                 Err(error) => command_error(format!(
@@ -628,55 +634,6 @@ impl SessionServiceImpl {
                 self.consensus_report_response(
                     &error,
                     format!("failed to create user '{}'", create.name.as_str()),
-                )
-                .await
-            }
-        }
-    }
-
-    pub(in crate::application) async fn apply_persistent_user_creation(
-        &self,
-        if_not_exists: bool,
-        user: UserRecord,
-    ) -> CommandResult {
-        if let Some(existing) = self.inner.consensus.current_user(&user.name).await {
-            if existing.password_credential == user.password_credential {
-                return match self.wait_for_authoritative_visibility().await {
-                    Ok(()) => command_ok(format!("created user '{}'", existing.name.as_str())),
-                    Err(error) => command_error(format!(
-                        "created user '{}', but authoritative visibility did not complete: {error}",
-                        existing.name.as_str()
-                    )),
-                };
-            }
-            if if_not_exists {
-                return match self.wait_for_authoritative_visibility().await {
-                    Ok(()) => command_ok_already_existed(format!(
-                        "user '{}' already exists",
-                        user.name.as_str()
-                    )),
-                    Err(error) => command_error(format!(
-                        "user '{}' exists, but authoritative visibility did not complete: {error}",
-                        user.name.as_str()
-                    )),
-                };
-            }
-            return command_error(format!("user '{}' already exists", user.name.as_str()));
-        }
-
-        let name = user.name.clone();
-        match self.inner.consensus.create_user(user).await {
-            Ok(()) => match self.wait_for_authoritative_visibility().await {
-                Ok(()) => command_ok(format!("created user '{}'", name.as_str())),
-                Err(error) => command_error(format!(
-                    "created user '{}', but authoritative visibility did not complete: {error}",
-                    name.as_str()
-                )),
-            },
-            Err(error) => {
-                self.consensus_report_response(
-                    &error,
-                    format!("failed to create user '{}'", name.as_str()),
                 )
                 .await
             }
@@ -721,7 +678,7 @@ mod tests {
         } = build_test_service_with_probe(false, probe.clone()).await;
         let user = UserName::parse("report_user").expect("valid test user name");
         probe.storage_fault().fail_next(
-            "create-user:report_user".to_string(),
+            "initialize-user-directory:report_user".to_string(),
             StorageBoundary::BeforeCommit,
         );
 
@@ -786,48 +743,126 @@ mod tests {
 
         let retained_name = UserName::parse("retained_user")
             .assured("the test user name is an identifier-shaped literal");
-        let retained = prepare_user_record(
-            service.inner.runtime.executor(),
-            retained_name.clone(),
-            user_password("retained-user-secret"),
-            nervix_models::EntityLabels::default(),
-            service.password_creation_cost(),
-        )
-        .await
-        .assured("the admitted password cost is within its declared bound");
+        let actor_credentials = BasicAuthCredentials {
+            username: "direct_user".to_string(),
+            password: "direct-user-secret".to_string(),
+        };
+        let authenticated = service
+            .authenticate_basic_credentials(&actor_credentials)
+            .await
+            .assured("the bootstrapped user authenticates");
+        let mut subscriptions = crate::application::subscription::SessionSubscriptions::for_user(
+            authenticated.account_id(),
+            authenticated.user().clone(),
+        );
+        let admission = crate::application::session::admission::RequestAdmission::default();
+        let reference = crate::application::test_fixtures::test_execution_reference();
+        let request = nervix_client_wire::CommandRequest {
+            query: "CREATE USER retained_user WITH PASSWORD 'retained-user-secret'".to_string(),
+            domain: None,
+            execution_reference: reference.clone(),
+            expected_transaction_position: None,
+            expected_preview: None,
+        };
         let applied = service
-            .apply_persistent_user_creation(false, retained.clone())
-            .await;
+            .process_command(
+                request.clone(),
+                &mut subscriptions,
+                &admission,
+                Some(authenticated.revision()),
+                &mut crate::application::command_result::discard_command_record,
+            )
+            .await
+            .assured("the test command is not cancelled")
+            .result;
         assert!(
             applied.succeeded(),
             "admitted user creation must succeed: {applied:?}"
         );
 
         let resumed = service
-            .apply_persistent_user_creation(false, retained)
-            .await;
+            .process_command(
+                request,
+                &mut subscriptions,
+                &admission,
+                Some(authenticated.revision()),
+                &mut crate::application::command_result::discard_command_record,
+            )
+            .await
+            .assured("the retry command is not cancelled")
+            .result;
         assert_eq!(resumed, applied);
 
-        let conflicting = prepare_user_record(
-            service.inner.runtime.executor(),
-            retained_name,
-            user_password("different-user-secret"),
-            nervix_models::EntityLabels::default(),
-            service.password_creation_cost(),
-        )
-        .await
-        .assured("the admitted password cost is within its declared bound");
+        let conflicting_retry = nervix_client_wire::CommandRequest {
+            query: "CREATE USER retained_user WITH PASSWORD 'different-user-secret'".to_string(),
+            domain: None,
+            execution_reference: reference,
+            expected_transaction_position: None,
+            expected_preview: None,
+        };
+        let rejected_retry = service
+            .process_command(
+                conflicting_retry,
+                &mut subscriptions,
+                &admission,
+                Some(authenticated.revision()),
+                &mut crate::application::command_result::discard_command_record,
+            )
+            .await
+            .assured("the conflicting retry is not cancelled")
+            .result;
+        assert!(!rejected_retry.succeeded(), "{rejected_retry:?}");
+
+        let if_not_exists = nervix_client_wire::CommandRequest {
+            query: "CREATE USER IF NOT EXISTS retained_user WITH PASSWORD 'different-user-secret'"
+                .to_string(),
+            domain: None,
+            execution_reference: crate::application::test_fixtures::test_execution_reference(),
+            expected_transaction_position: None,
+            expected_preview: None,
+        };
         let ignored_conflict = service
-            .apply_persistent_user_creation(true, conflicting.clone())
-            .await;
-        assert!(ignored_conflict.succeeded());
+            .process_command(
+                if_not_exists,
+                &mut subscriptions,
+                &admission,
+                Some(authenticated.revision()),
+                &mut crate::application::command_result::discard_command_record,
+            )
+            .await
+            .assured("the IF NOT EXISTS command is not cancelled")
+            .result;
+        assert!(ignored_conflict.succeeded(), "{ignored_conflict:?}");
         assert!(ignored_conflict.found_existing());
 
+        let duplicate_create = nervix_client_wire::CommandRequest {
+            query: "CREATE USER retained_user WITH PASSWORD 'different-user-secret'".to_string(),
+            domain: None,
+            execution_reference: crate::application::test_fixtures::test_execution_reference(),
+            expected_transaction_position: None,
+            expected_preview: None,
+        };
         let rejected_conflict = service
-            .apply_persistent_user_creation(false, conflicting)
-            .await;
+            .process_command(
+                duplicate_create,
+                &mut subscriptions,
+                &admission,
+                Some(authenticated.revision()),
+                &mut crate::application::command_result::discard_command_record,
+            )
+            .await
+            .assured("the duplicate create is not cancelled")
+            .result;
         assert!(!rejected_conflict.succeeded());
         assert!(rejected_conflict.message.contains("already exists"));
+        assert!(
+            service
+                .inner
+                .consensus
+                .current_user(&retained_name)
+                .await
+                .is_some()
+        );
 
         let _ = std::fs::remove_dir_all(&path);
     }

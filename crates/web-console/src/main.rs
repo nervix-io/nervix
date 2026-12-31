@@ -15880,5 +15880,28 @@ mod tests {
         assert!(!last_lines.is_empty());
         assert!(matches!(last_lines[0].kind, TermLineKind::Error));
         assert!(last_lines[0].text.contains("last enabled"));
+
+        assert_eq!(history.push("DELETE USER sam;"), HistoryPush::Kept);
+        let recalled_delete = history
+            .previous(String::new())
+            .expect("delete command should be recalled");
+        assert_eq!(recalled_delete.command, "DELETE USER sam;");
+
+        let deleted_ok = completed_outcome("deleted user 'sam'");
+        let deleted_lines = command_outcome_lines(deleted_ok, "DELETE USER sam;");
+        assert_eq!(deleted_lines.len(), 1);
+        assert!(matches!(deleted_lines[0].kind, TermLineKind::Output));
+        assert!(deleted_lines[0].text.contains("deleted user 'sam'"));
+
+        let delete_self = CommandOutcome {
+            disposition: CommandDisposition::UserAccessSelfTarget(
+                nervix_models::UserName::parse("sam").assured("valid user name"),
+            ),
+            ..completed_outcome("user 'sam' cannot delete itself")
+        };
+        let delete_self_lines = command_outcome_lines(delete_self, "DELETE USER sam;");
+        assert!(!delete_self_lines.is_empty());
+        assert!(matches!(delete_self_lines[0].kind, TermLineKind::Error));
+        assert!(delete_self_lines[0].text.contains("cannot delete itself"));
     }
 }

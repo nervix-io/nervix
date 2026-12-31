@@ -63,7 +63,7 @@ fn reported_line<'a>(logs: &'a str, warning: &str) -> &'a str {
 async fn open_transaction(
     service: &SessionServiceImpl,
     id: &str,
-    owner: UserName,
+    owner: nervix_models::UserAccountId,
     activity: TransactionActivity,
 ) {
     let transaction = ReplicatedTransaction::open(
@@ -114,7 +114,7 @@ async fn a_failed_inactive_transaction_expiry_reports_its_whole_cause_chain() {
     open_transaction(
         service,
         id,
-        SessionSubscriptions::new().user,
+        SessionSubscriptions::new().account_id,
         overdue_activity(),
     )
     .await;
@@ -159,7 +159,7 @@ async fn a_failed_tombstone_removal_reports_its_whole_cause_chain() {
     open_transaction(
         service,
         id,
-        SessionSubscriptions::new().user,
+        SessionSubscriptions::new().account_id,
         overdue_activity(),
     )
     .await;
@@ -208,9 +208,9 @@ async fn a_failed_commit_resume_reports_its_whole_cause_chain() {
     let test = build_test_service_with_probe(true, probe.clone()).await;
     let service = &test.service;
     let id = "maintenance-resume-failure";
-    let owner = SessionSubscriptions::new().user;
+    let owner = SessionSubscriptions::new().account_id;
     let activity = service.transaction_activity();
-    open_transaction(service, id, owner.clone(), activity).await;
+    open_transaction(service, id, owner, activity).await;
     // The commit's final proposal fails after the commit started, so the transaction is left
     // committing and the store refuses every later write, including the resume's.
     probe.storage_fault().fail_next(

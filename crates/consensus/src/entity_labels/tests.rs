@@ -78,7 +78,7 @@ fn publication(
         .resources
         .ensure_catalog(&entity.domain, &resource(), &labels);
     let user = user();
-    state.install_user(crate::UserRecord {
+    let _ = state.install_new_user(crate::UserRecord {
         name: user,
         password_credential: nervix_models::PasswordCredential::from_parts(
             210000, [11; 16], [17; 64],
@@ -195,12 +195,14 @@ fn replaying_a_user_label_edit_preserves_later_labels_and_the_credential() {
         state.command_executions.insert_admitted(
             CommandExecution::applying(
                 reference.clone(),
-                user.clone(),
+                nervix_models::UserAccountId::FIRST,
                 None,
                 [0; 32],
                 admitted_at,
                 CommandExecutionEffect::EditAdministrativeLabels {
                     target: AdministrativeLabelTarget::User(user.clone()),
+                    target_account: Some(nervix_models::UserAccountId::FIRST),
+                    authenticated_at: Some(state.credential_revision()),
                     mutation,
                     outcome: None,
                 },
@@ -494,12 +496,14 @@ fn admit_user_edit(log: &AppliedLog, reference: &CommandExecutionReference, labe
     let admitted_at = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
     let execution = crate::CommandExecution::applying(
         reference.clone(),
-        user(),
+        nervix_models::UserAccountId::FIRST,
         None,
         [0; 32],
         admitted_at,
         CommandExecutionEffect::EditAdministrativeLabels {
             target: AdministrativeLabelTarget::User(user()),
+            target_account: Some(nervix_models::UserAccountId::FIRST),
+            authenticated_at: Some(nervix_models::CredentialRevision::at_revision(0)),
             mutation: setting(&labels),
             outcome: None,
         },

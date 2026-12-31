@@ -285,8 +285,8 @@ impl BackingNode {
         }
     }
 
-    fn user() -> UserName {
-        UserName::parse("alice").assured("the test user is a valid literal name")
+    fn user() -> nervix_models::UserAccountId {
+        nervix_models::UserAccountId::FIRST
     }
 
     /// The backup of the node's domain, without resource bytes.
@@ -360,7 +360,7 @@ impl BackingNode {
             .service
             .inner
             .retained_backups
-            .open(&reference, &Self::user(), current_timestamp())
+            .open(&reference, Self::user(), current_timestamp())
             .assured("the archive is retained for its download");
         let bytes = read_archive(lease.archive()).await;
         let length: u64 = bytes.len().arch_into();
