@@ -113,7 +113,10 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
 
     let rabbit = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
     let rabbit_decl = crate::IngestorEntityCapabilities::of(rabbit).rate_limit;
-    assert!(!rabbit_decl.supports_return_in_some_mode(), "{rabbit}");
+    assert!(rabbit_decl.supports_return_in_some_mode(), "{rabbit}");
+    assert!(rabbit_decl.supports_return(IngestDeliveryKind::AckSequential));
+    assert!(rabbit_decl.supports_return(IngestDeliveryKind::AckParallel));
+    assert!(!rabbit_decl.supports_return(IngestDeliveryKind::NoAck));
     assert_eq!(
         rabbit_decl.behavior_refusal(
             rabbit,
@@ -121,7 +124,16 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
             RateLimitBehavior::Pause,
             true
         ),
-        Some(RateLimitRefusal::MeasuredPauseUnsupported { entity: rabbit })
+        None
+    );
+    assert_eq!(
+        rabbit_decl.behavior_refusal(
+            rabbit,
+            IngestDeliveryKind::AckParallel,
+            RateLimitBehavior::Pause,
+            true
+        ),
+        None
     );
     assert_eq!(
         rabbit_decl.allowed_behaviors(IngestDeliveryKind::AckSequential),

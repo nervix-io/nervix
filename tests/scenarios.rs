@@ -21986,6 +21986,32 @@ async fn then_rabbitmq_queue_has_unacknowledged_deliveries(
         .expect("RabbitMQ did not reach the expected unacknowledged count");
 }
 
+#[then(
+    expr = "RabbitMQ queue {string} eventually has {int} ready and {int} unacknowledged deliveries"
+)]
+async fn then_rabbitmq_queue_has_ready_and_unacknowledged_deliveries(
+    world: &mut ScenarioWorld,
+    queue: String,
+    ready: usize,
+    unacknowledged: usize,
+) {
+    let queue = expand_placeholders(world, &queue);
+    let probe = crate::common::rabbitmq_queue::RabbitMqQueueProbe::new(
+        world.dependencies.endpoints(),
+        &queue,
+    )
+    .expect("the management endpoint is provisioned");
+    probe
+        .wait_for(
+            crate::common::rabbitmq_queue::QueueExpectation::ReadyAndUnacknowledged {
+                ready,
+                unacknowledged,
+            },
+        )
+        .await
+        .expect("RabbitMQ did not reach the expected ready and unacknowledged counts");
+}
+
 #[then(expr = "RabbitMQ queue {string} eventually has {int} outstanding deliveries in total")]
 async fn then_rabbitmq_queue_has_outstanding_deliveries(
     world: &mut ScenarioWorld,

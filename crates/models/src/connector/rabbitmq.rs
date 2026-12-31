@@ -205,6 +205,13 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredWait {
+            wait: "cancelling or reopening the consumer around a RATE LIMIT PAUSE wait",
+            bound: WaitBound::Key {
+                key: ClientConfigKey::CONNECT_TIMEOUT,
+                omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
+            },
+        },
+        DeclaredWait {
             wait: "a silent connection",
             bound: WaitBound::Driver("twice the negotiated heartbeat"),
         },
@@ -375,15 +382,22 @@ impl IngestorDeclaration for RabbitMqQueueIngestor {
             DeclaredDelivery::ACK_PARALLEL,
         ],
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // An acknowledging consumer is sent at most its prefetch window of unacknowledged messages;
-        // under NO ACK the connection stops being read while Lapin holds one delivery for the host.
+        // In acknowledged modes, excess deliveries are negatively acknowledged with requeue and
+        // the consumer is cancelled until the pause ends; under NO ACK the broker deletes each
+        // delivery when it sends it.
         rate_limit: crate::RateLimitDeclaration::PauseIn {
             pause_modes: &[
                 crate::IngestDeliveryKind::AckSequential,
                 crate::IngestDeliveryKind::AckParallel,
             ],
             pause_refusal: crate::RateLimitPauseRefusal::BrokerDeletesNoAck,
-            returns: crate::RateLimitReturn::BudgetedRead,
+            returns: crate::RateLimitReturn::Return {
+                guarantee: "the consumer is cancelled so the broker stops pushing deliveries, \
+                            every returned delivery and any unread buffered delivery is \
+                            negatively acknowledged with requeue on the channel it arrived on, \
+                            and the channel stays open for already-accepted deliveries and \
+                            heartbeats",
+            },
         },
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",
