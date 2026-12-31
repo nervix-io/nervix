@@ -278,12 +278,15 @@ async fn a_copy_that_stops_before_it_delivered_what_a_pause_kept_leaves_it_to_th
     until_all_are_kept(&quiesce).await;
 
     let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
-    let before = executor.data_memory().granted;
     hold.end().await;
-    // An unfolding reserves its payload's memory in Data before it asks for its permit, and
-    // nothing else of this node reserves in Data here.
+    // The unfolding of the retained payload waits behind the occupied data-path permit without
+    // reserving its already-held raw bytes a second time.
     until("the first payload's unfolding waits for its permit", || {
-        executor.data_memory().granted > before
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .waiting
+            > 1
     })
     .await;
     node.stop_copy().await;

@@ -857,7 +857,8 @@ its own input waits for, and the time at which a holder releases a branch, which
 is at rest.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
-`PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
+`PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. Elasticsearch data stream
+emitters carry a typed stream name and their statement changes on this same control plane. The current
 `WIRE_CONTRACT` fingerprint identifies the replicated changes of a domain's schedule, each with
 [what it depends on and the Models and unit records it
 writes](./consensus-storage-and-replication.md#domain-schedule-records), and that archived Model

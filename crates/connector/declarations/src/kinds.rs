@@ -654,6 +654,7 @@ emitter_entity_enum! {
     /// The entities an Elasticsearch emitter writes.
     pub enum ElasticsearchEmitterEntity {
         Index = "INDEX";
+        DataStream = "DATA STREAM";
     }
 }
 
