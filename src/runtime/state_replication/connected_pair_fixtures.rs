@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** Both nodes' runtimes, state stores, authenticated loopback transports and gossip
 //!   membership, the production handlers that answer a replica, which offers and acknowledgements a
-//!   test holds back, and the schedule of one materialized relay on both nodes.
+//!   test holds back or reads, which write of the replica's store fails, and the schedule of one
+//!   materialized relay on both nodes.
 //! - **Depends on.** The runtime's state replication, real loopback transports, gossip membership
 //!   and temporary `fjall` state stores.
 //! - **Must not know.** Consensus elections, or what a test expects a replica to have.
@@ -15,6 +16,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     time::Duration,
 };
 
@@ -29,12 +31,12 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation, ClusterNodeName,
-    ClusterSchedule, DomainNodeRef, DomainNodeUnitRef, Model, ModelKind, ModelName, NodeSchedule,
-    ResolvedParametrization, ScheduledDomain, SchemaFingerprint, Statement, Unit,
+    ClusterSchedule, DomainNodeRef, DomainNodeUnitRef, LocalDatabase, Model, ModelKind, ModelName,
+    NodeSchedule, ResolvedParametrization, ScheduledDomain, SchemaFingerprint, Statement, Unit,
 };
 use nervix_primitives::{
     sync::{
-        Arc,
+        Arc, StdArc,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -51,9 +53,13 @@ use super::{
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
     cluster::ClusterHandle,
+    local_database::testing::RecordedFailures,
     registry::PlannedClusterRevision,
-    runtime::test_fixtures::{
-        domain, install_unpaced_test_domain, named, scheduled_model, start_loopback_member,
+    runtime::{
+        RuntimeEnvironment, RuntimeSettings,
+        test_fixtures::{
+            domain, install_unpaced_test_domain, named, scheduled_model, start_loopback_member,
+        },
     },
 };
 
@@ -64,7 +70,7 @@ pub(super) const PATIENCE: Duration = Duration::from_secs(15);
 const QUIET_WINDOW: Duration = Duration::from_millis(300);
 
 /// A snapshot interval long enough that no periodic save fires during a test.
-const NEVER_PERIODIC: Duration = Duration::from_secs(3_600);
+pub(super) const NEVER_PERIODIC: Duration = Duration::from_secs(3_600);
 
 /// Two real nodes (`owner` and `replica`) joined by authenticated loopback transports and gossip,
 /// each with its own `fjall` state store and full state-replication request/stream handlers.
@@ -82,9 +88,13 @@ pub(super) struct ConnectedPair {
     /// Every offer that reached the replica's node, the ones a test keeps from the replica
     /// included. The replica knows of any other one before a test reads it here.
     pub(super) observed_offers: mpsc::UnboundedReceiver<StateCheckpointAvailable>,
+    /// Every revision the replica confirmed, the ones a test keeps from the owner included.
+    pub(super) observed_acks: mpsc::UnboundedReceiver<CheckpointRevision>,
+    /// Fails an operation of the replica's store when a test asks for it.
+    pub(super) replica_failures: StdArc<RecordedFailures>,
     pumps: Vec<JoinHandle<()>>,
     _owner_dir: TempDir,
-    _replica_dir: TempDir,
+    replica_dir: TempDir,
 }
 
 impl ConnectedPair {
@@ -104,7 +114,15 @@ impl ConnectedPair {
 
         let owner_runtime = Runtime::with_persistence(Some(owner_db), NEVER_PERIODIC)
             .assured("owner runtime opens");
-        let replica_runtime = Runtime::with_persistence(Some(replica_db), NEVER_PERIODIC)
+        let replica_failures = RecordedFailures::new();
+        let replica_environment = RuntimeEnvironment {
+            db: Some(replica_db),
+            database_failures: replica_failures.handle(LocalDatabase::Node),
+            ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
+        };
+        let replica_settings = RuntimeSettings::resolve(Some(NEVER_PERIODIC), None)
+            .assured("an hour is a valid snapshot interval");
+        let replica_runtime = Runtime::with_environment(replica_environment, replica_settings)
             .assured("replica runtime opens");
         install_unpaced_test_domain(&owner_runtime, &domain("default"));
         install_unpaced_test_domain(&replica_runtime, &domain("default"));
@@ -140,11 +158,13 @@ impl ConnectedPair {
         let drop_acks_before = Arc::new(AtomicU64::new(0));
         let drop_offers_before = Arc::new(AtomicU64::new(0));
         let (offer_tx, observed_offers) = mpsc::unbounded_channel();
+        let (ack_tx, observed_acks) = mpsc::unbounded_channel();
 
         let owner_pump = Self::spawn_owner_pump(
             owner_runtime.clone(),
             owner_incoming,
             drop_acks_before.clone(),
+            ack_tx,
         );
         let replica_pump = Self::spawn_replica_pump(
             replica_runtime.clone(),
@@ -165,9 +185,11 @@ impl ConnectedPair {
             drop_acks_before,
             drop_offers_before,
             observed_offers,
+            observed_acks,
+            replica_failures,
             pumps: vec![owner_pump, replica_pump],
             _owner_dir: owner_dir,
-            _replica_dir: replica_dir,
+            replica_dir,
         };
         pair.wait_for_gossip().await;
         pair
@@ -262,11 +284,15 @@ impl ConnectedPair {
         runtime: Runtime,
         mut incoming: IncomingEnvelopes,
         drop_acks_before: Arc<AtomicU64>,
+        ack_tx: mpsc::UnboundedSender<CheckpointRevision>,
     ) -> JoinHandle<()> {
         nervix_primitives::task::spawn(async move {
             while let Some(msg) = incoming.recv().await {
                 match msg.envelope {
                     Envelope::Control(ControlEnvelope::StateReplicationAck(ack)) => {
+                        ack_tx
+                            .send(CheckpointRevision::new(ack.lineage, ack.lsm))
+                            .means_shutdown("the test that reads what the replica confirmed");
                         if ack.lineage.raft_index() < drop_acks_before.load(Ordering::SeqCst) {
                             continue;
                         }
@@ -327,6 +353,11 @@ impl ConnectedPair {
 
     fn replica_incarnation(&self) -> ClusterNodeIncarnation {
         self.replica_cluster.local_incarnation()
+    }
+
+    /// Where the replica keeps its state store.
+    pub(super) fn replica_directory(&self) -> &Path {
+        self.replica_dir.path()
     }
 
     pub(super) fn owner_hears_readiness(

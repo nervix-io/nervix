@@ -3600,19 +3600,19 @@ branch, and [WASM Processor Description Operation](#wasm-processor-description-o
 them. Neither makes a save, has one offered or written, or takes ownership.
 
 A replica acknowledges a checkpoint of what a processor keeps for its branches, of the branch
-lifecycle that names the branches, and of a graph node's metric totals only after it has written the
-checkpoint to its own stable storage and synchronized it, never on receipt. A replica that already
-holds the announced revision of that state, or a newer one, synchronizes and acknowledges what it
-holds again. An acknowledgement that ended because the owner left sets out again once the owner is
-back, so the owner learns of the copy without another announcement. A node without stable storage
-acknowledges nothing. No processor waits for these acknowledgements before it answers a source or
-takes its next input: a replica that is unreachable, lagging, or failing to install only keeps an
-older copy until it takes the newest one. The owner announces the branch of an unparametrized
-processor to its replicas as soon as it appears, and, at most once every
-`--runtime-state-publication-interval`, the new branches of every other processor whose branches
-publish state and the branches a parametrizer partition creates, storing each lifecycle before it
-offers it. A processor unit that restores its branches announces the lifecycle it restored the same
-way, at once unless it may have given keys away ([Naming a new branch to its
+lifecycle that names the branches, of a relay's materialized rows and of a graph node's metric
+totals only after it has written the checkpoint to its own stable storage and synchronized it, never
+on receipt. A replica that already holds the announced revision of that state, or a newer one,
+synchronizes and acknowledges what it holds again. An acknowledgement that ended because the owner
+left sets out again once the owner is back, so the owner learns of the copy without another
+announcement. A node without stable storage acknowledges nothing. No processor waits for these
+acknowledgements before it answers a source or takes its next input: a replica that is unreachable,
+lagging, or failing to install only keeps an older copy until it takes the newest one. The owner
+announces the branch of an unparametrized processor to its replicas as soon as it appears, and, at
+most once every `--runtime-state-publication-interval`, the new branches of every other processor
+whose branches publish state and the branches a parametrizer partition creates, storing each
+lifecycle before it offers it. A processor unit that restores its branches announces the lifecycle
+it restored the same way, at once unless it may have given keys away ([Naming a new branch to its
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
 
 Before a forced takeover reads its first copy, its coordinator closes the confirmation gate on the
@@ -3643,12 +3643,12 @@ owner's branch lifecycle before it installs any branch checkpoint, and the repli
 checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
 [WASM State And Recovery](./wasm-state.md#copies) describes how a guest's saves reach the replicas.
 
-A replica takes Kafka offsets and a relay's materialized rows into memory, acknowledges them then,
-and stores them on its own snapshot schedule. [How Copies Reach The
-Replicas](./shutdown.md#how-copies-reach-the-replicas) compares all kinds of state. A
-[`SYNC`](./domains-and-time.md#saving-a-domain-on-request) counts none of these acknowledgements. It
-asks each replica for its [copy](#drain-exchange) of a whole unit instead, and [the replica stores
-its copy](./data-plane-concurrency.md#copies-a-sync-follows) before it answers. The ordinary
+A replica takes Kafka offsets into memory, acknowledges them then, and stores them on its own
+snapshot schedule. [How Copies Reach The Replicas](./shutdown.md#how-copies-reach-the-replicas)
+compares all kinds of state. A [`SYNC`](./domains-and-time.md#saving-a-domain-on-request) counts
+none of the ordinary acknowledgements. It asks each replica for its [copy](#drain-exchange) of a
+whole unit instead, and [the replica stores its
+copy](./data-plane-concurrency.md#copies-a-sync-follows) before it answers. The ordinary
 acknowledgements, and the commits that wait for them, are the same with and without a `SYNC`.
 
 A replica catches the branch-keyed entities it replicates up in rounds, one replica task for each
@@ -3857,8 +3857,11 @@ while the node keeps one and otherwise seals the kept rows again, which gives th
 releases each bounded chunk before the next. Local periodic persistence writes the same container as
 64 KiB segments, synchronizes data before replacing the header, and retains the namespace selected
 before executor admission. An ownership handoff saves the relay the same way and describes the copy
-its store then holds. No path requires a reservation proportional to container length, and neither a
-save nor an answer to another node waits for staging room.
+its store then holds. A replica writes the chunks it receives into its own state store. The store
+selects the copy once its length and digest are those of the description, and the replica forces it
+to disk before it takes the rows into memory and acknowledges them. No path requires a reservation
+proportional to container length, and neither a save nor an answer to another node waits for staging
+room.
 
 Kafka offset replica catch-up first asks `describe_kafka_offsets` on the Commands pool whether
 the owner's revision advanced. Its typed answer distinguishes an unchanged revision, a newer

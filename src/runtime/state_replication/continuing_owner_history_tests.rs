@@ -421,6 +421,7 @@ async fn a_continuing_owner_offers_materialized_relay_rows_again_in_the_later_hi
         .spawn_materialized_stream_replica_poll_task(
             &shutdown_tx,
             installer.clone(),
+            replica_assignment.persistence,
             UnitCopies::default(),
         )
         .assured("replica relay poll task starts");

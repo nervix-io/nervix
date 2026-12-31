@@ -600,6 +600,7 @@ checks = [
   "runtime::local_save::shuttle_tests::shuttle_a_save_waits_for_every_transport_confirmation_to_end",
   "runtime::local_save::shuttle_tests::shuttle_a_saving_node_looks_again_when_work_leaves_any_of_its_domains",
   "runtime::materialized_snapshot::tests::shuttle_checks::shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end",
+  "runtime::materialized_state::tests::shuttle_checks::shuttle_a_save_that_ends_beside_a_newer_one_never_takes_it_back",
   "runtime::materialized_state::tests::shuttle_checks::shuttle_an_originator_update_proceeds_while_the_assignment_barrier_is_held",
   "runtime::materialized_state::publication_tests::shuttle_checks::shuttle_materialized_captures_and_eviction_preserve_complete_row_lifetimes",
   "runtime::materialized_state::publication_tests::shuttle_checks::shuttle_materialized_rebinding_fences_the_previous_writer",

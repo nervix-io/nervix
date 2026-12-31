@@ -1618,6 +1618,101 @@ Feature: Changing a running parametrizer's partition count
     And the relay subscription does not receive a payload within "2s"
 
   # With four partitions beta, zeta and upsilon lie in partition 1, and eight place them in partition
+  # 5. Partition 1 drops their rows once partition 5 has saved them and its replica said that it has
+  # them. Then the server of partition 5 is lost for good, and the replica goes on from what is on
+  # its disk. Its own regular save is an hour away, so the rows are there only if it stored them
+  # before it said that it has them. The three send nothing after the change, so no new record can
+  # hide a row that is gone.
+  Scenario: Every materialized row that moved to a new partition is still there when the partition's only owner is lost for good
+    Given runtime replication is configured with replica count 1 and snapshot interval "1h"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    And node "node-1" eventually reports interconnect to "node-2" as "connected"
+    And node "node-1" eventually reports interconnect to "node-3" as "connected"
+    And node "node-2" eventually reports interconnect to "node-3" as "connected"
+    When leadership is transferred to node "node-1"
+    # node-1 runs every partition of the first count and stays up.
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge repartition-row-loss-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP NOW
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "repartition-row-loss-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "repartition-row-loss-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"zeta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "repartition-row-loss-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"upsilon","seq":3}
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "events" containing
+      """
+      {"branch":{"tenant":"beta"},"fields":{"seq":1,"tenant":"beta"}}
+      {"branch":{"tenant":"zeta"},"fields":{"seq":2,"tenant":"zeta"}}
+      {"branch":{"tenant":"upsilon"},"fields":{"seq":3,"tenant":"upsilon"}}
+      """
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      CORDON NODE node-1;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    # Partition 5 takes the rows over without a record. Partition 1 keeps its copies until then.
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
+      """
+      relay events partition 5: held=0 claiming=0 waiting=0 claimed=3
+      """
+    # The owners save now instead of in an hour, and offer what they saved to their replicas.
+    When these Plexus commands are executed on the leader node
+      """
+      SYNC DURABLE TO OWNER;
+      """
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the owner of every partition of relay "events" in the last cluster status is saved with placeholder prefix "owner_after_change"
+    When node "{{owner_after_change_5}}" is stopped
+    Then within "90s" node "node-1" eventually reports no partition of relay "events" owned by node "{{owner_after_change_5}}"
+    And within "60s" node "node-1" eventually reports materialized state for relay "events" containing
+      """
+      {"branch":{"tenant":"beta"},"fields":{"seq":1,"tenant":"beta"}}
+      {"branch":{"tenant":"zeta"},"fields":{"seq":2,"tenant":"zeta"}}
+      {"branch":{"tenant":"upsilon"},"fields":{"seq":3,"tenant":"upsilon"}}
+      """
+
+  # With four partitions beta, zeta and upsilon lie in partition 1, and eight place them in partition
   # 5. No replica takes any copy here. So once the three branches moved, the server that runs
   # partition 5 is the only one with what they did there, and it is lost for good. upsilon sends
   # nothing between the change and the loss. Partition 1 must still have what each branch had when it

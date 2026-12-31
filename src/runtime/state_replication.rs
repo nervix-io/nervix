@@ -2857,6 +2857,9 @@ mod connected_pair_fixtures;
 mod continuing_owner_history_tests;
 
 #[cfg(test)]
+mod stored_relay_copy_tests;
+
+#[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

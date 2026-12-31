@@ -10036,6 +10036,13 @@ A few soak entries need explanation:
   15 minutes. On a loaded developer worker, a run against an image that still has the defect takes
   under four minutes, and the verifier self-check that a suite runs once for every entry another
   five. The first runs on the CI worker against the image of the fix measure it again.
+- **`moved-branch-row-claimant-loss`.** The chaos reproduction of [Partition moves: Keep a relay's
+  row in its old partition until the new partition's replicas have saved
+  it](https://app.clickup.com/t/1k5v1m79n05), so a relay's row that its replica has only in memory
+  cannot be lost unnoticed together with the server of its new partition. It joins shard 17, the
+  lightest, with 15 minutes. On a loaded developer worker, a run against an image that still has the
+  defect takes about three minutes, and the verifier self-check that a suite runs once for every
+  entry another six. The first runs on the CI worker against the image of the fix measure it again.
 - **`replaced-owner`.** The chaos reproduction of [Keep a former owner's last list of branches in its
   own time as owner](https://app.clickup.com/t/1k5v1m796fb), so a node that returns as a replica and
   takes its own outdated list of branches for the newest one cannot return unnoticed. It joins shard
