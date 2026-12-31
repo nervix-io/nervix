@@ -13,7 +13,7 @@
 # follows what the reorderer publishes:
 #
 #   burst     both sources send their notifications at once, and the reorderer holds all of them
-#   publish   the run holds for many publication intervals, so the last publication names every one
+#   publish   SYNC waits for the replica to hold every notification
 #   kill      SIGKILL of node-3, before any notification is due
 #   takeover  a surviving node takes the reorderer over, and node-3 returns from its own volume
 #   release   the notifications come due and leave
@@ -46,9 +46,6 @@ held_rows_emitter_node='node-2'
 held_rows_owner_node='node-3'
 # How long the fixture's reorderer holds a notification: its MAX TIME and its route's FLUSH EACH.
 held_rows_release_ms=120000
-# How long the run holds once the reorderer has every notification. A state publication takes one
-# second, so the last one names them all long before the hold ends.
-held_rows_publish_hold_seconds=10
 # The kill must land this long before the first notification is due.
 held_rows_kill_margin_ms=15000
 held_rows_outage_seconds=20
@@ -273,7 +270,9 @@ run_held_rows() {
         held_rows_all_held "${case_dir}/held" \
         || held_rows_fail product 'the reorderer did not hold every notification; see held-rows/held.txt'
     held_rows_cli 'DESCRIBE PARAMETRIZER by_held_key;' >"${case_dir}/parametrizer.txt" 2>&1 || true
-    sleep "${held_rows_publish_hold_seconds}"
+    held_rows_cli 'SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;' \
+        >"${case_dir}/sync-held.txt" 2>&1 \
+        || held_rows_fail product 'the held notifications did not reach the replica. See held-rows/sync-held.txt'
 
     phase "held rows: SIGKILL of ${held_rows_owner_node}"
     local owner_host="nervix-${held_rows_owner_node#node-}"

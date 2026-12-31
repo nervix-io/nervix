@@ -124,11 +124,14 @@ Feature: Checkpoints belong to the owner run that wrote them
       | beta   | paid-0     | saved   |
     Then batch "saved" completes
     And HTTP receiver "payments" eventually receives at least 2 requests
-    When physical time passes for "4s"
     Then within "60s" client "app" sees window "payment_window" hold 2 rows
     And the last processor state counts 2 rows in 2 branches
     And within "60s" client "app" sees inferencer "running" hold 2 rows
     And the last processor state counts 2 rows in 2 branches
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC DURABLE TO 1 REPLICAS CANCEL AFTER 60s;
+      """
 
   Scenario: A replica remembers both branches after their owner crashes, returns and is lost
     # Stop once to save the seed, then start with a long save interval. This prevents the
@@ -157,6 +160,8 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       {"tenant":"beta","vector":[200.0,2000.0]}
       """
+    # Keep the two ordinary publications distinct while the long interval keeps the owner's seed
+    # copy on disk.
     When physical time passes for "4s"
     And producer "resumed-payments" submits batch "still-ahead" with rows
       | tenant | payment_id | attempt     |
@@ -176,6 +181,8 @@ Feature: Checkpoints belong to the owner run that wrote them
       {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
       {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}}
       """
+    # Wait for the ordinary replica publication while the owner's disk still holds the seed used
+    # at restart.
     When physical time passes for "4s"
     And server process node "{{owner}}" receives SIGKILL
     Then server process node "{{owner}}" is terminated by SIGKILL
@@ -216,7 +223,10 @@ Feature: Checkpoints belong to the owner run that wrote them
       {"branch":{"tenant":"alpha"},"fields":{"total":[10.0,100.0]}}
       {"branch":{"tenant":"beta"},"fields":{"total":[1000.0,10000.0]}}
       """
-    When physical time passes for "4s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And server process node "{{owner}}" receives SIGKILL
     Then server process node "{{owner}}" is terminated by SIGKILL
     And within "60s" the server process cluster describes the deduplicator "ledger" with
@@ -259,6 +269,8 @@ Feature: Checkpoints belong to the owner run that wrote them
       | alpha  | paid-1     | ahead   |
       | beta   | paid-1     | ahead   |
     Then batch "ahead" completes
+    # Leave time for an ordinary publication of this intermediate revision without saving it on
+    # the owner.
     When physical time passes for "4s"
     And producer "resumed-payments" submits batch "still-ahead" with rows
       | tenant | payment_id | attempt     |
@@ -287,6 +299,8 @@ Feature: Checkpoints belong to the owner run that wrote them
       {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
       {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}}
       """
+    # Let replicas receive the newer revision without advancing the owner's seed copy before the
+    # crash.
     When physical time passes for "4s"
     And all server process cluster nodes are killed by SIGKILL
     And all server process cluster nodes restart from their existing databases
@@ -309,12 +323,16 @@ Feature: Checkpoints belong to the owner run that wrote them
       | alpha  | paid-1     | former-ahead |
       | beta   | paid-1     | former-ahead |
     Then batch "former-ahead" completes
+    # The replica is paused. The owner saves this first generation on its own before the second
+    # arrives.
     When physical time passes for "4s"
     And producer "payments" submits batch "former-last" with rows
       | tenant | payment_id | attempt     |
       | alpha  | paid-2     | former-last |
       | beta   | paid-2     | former-last |
     Then batch "former-last" completes
+    # The replica is still paused. Let the owner save its second generation without copying it to
+    # that replica.
     When physical time passes for "4s"
     And server process node "{{owner}}" receives SIGKILL
     Then server process node "{{owner}}" is terminated by SIGKILL
@@ -350,7 +368,10 @@ Feature: Checkpoints belong to the owner run that wrote them
       replicas: {{entry}}, {{owner}}
       replicas: {{owner}}, {{entry}}
       """
-    When physical time passes for "4s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And server process node "{{replica}}" receives SIGKILL
     Then server process node "{{replica}}" is terminated by SIGKILL
     And within "60s" the server process cluster reports status with
@@ -393,6 +414,7 @@ Feature: Checkpoints belong to the owner run that wrote them
       {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
       {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}}
       """
+    # The inferencer's replica is paused while the owner's local copy gets ahead of it.
     When physical time passes for "4s"
     And server process node "{{owner}}" receives SIGKILL
     Then server process node "{{owner}}" is terminated by SIGKILL
@@ -425,7 +447,10 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;
       """
-    And physical time passes for "4s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And server process node "{{inferencer_replica}}" receives SIGKILL
     Then server process node "{{inferencer_replica}}" is terminated by SIGKILL
     And within "60s" client "inferencer_reader" sees inferencer "running" section "state" rows matching
@@ -458,6 +483,8 @@ Feature: Checkpoints belong to the owner run that wrote them
       | alpha  | paid-1     | former-ahead |
       | beta   | paid-1     | former-ahead |
     Then batch "window-former-ahead" completes
+    # The window's replica is paused. This interval lets the owner save the first newer
+    # generation.
     When physical time passes for "4s"
     And producer "window_payments" submits batch "window-former-last" with rows
       | tenant | payment_id | attempt     |
@@ -466,6 +493,8 @@ Feature: Checkpoints belong to the owner run that wrote them
     Then batch "window-former-last" completes
     And within "60s" client "window_owner" sees window "payment_window" hold 6 rows
     And the last processor state counts 6 rows in 2 branches
+    # Let the owner save its second newer generation while its replica still keeps the older
+    # state.
     When physical time passes for "4s"
     And server process node "{{owner}}" receives SIGKILL
     Then server process node "{{owner}}" is terminated by SIGKILL
@@ -492,7 +521,10 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;
       """
-    And physical time passes for "4s"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;
+      """
     And server process node "{{window_replica}}" receives SIGKILL
     Then server process node "{{window_replica}}" is terminated by SIGKILL
     And within "60s" client "window_reader" sees window "payment_window" hold 4 rows

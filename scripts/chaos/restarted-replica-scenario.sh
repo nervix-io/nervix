@@ -364,14 +364,19 @@ run_restarted_replica() {
     branch_saves_send "${case_dir}" first 1
     restarted_replica_await_passed "${case_dir}" first
     restarted_replica_place "${case_dir}"
-    restarted_replica_let_copy_follow
+    branch_saves_cli 'SYNC IN MEMORY TO 1 REPLICAS CANCEL AFTER 60s;' \
+        >"${case_dir}/sync-first.txt" 2>&1 \
+        || recovery_fail product 'the replica did not hold the first window and source position. See restarted-replica/sync-first.txt'
 
     restarted_replica_refuse "${case_dir}"
     restarted_replica_return "${case_dir}"
+    # The restarted replica must learn about the earlier copy as part of admission.
     restarted_replica_let_copy_follow
 
     branch_saves_send "${case_dir}" more 2
     restarted_replica_await_passed "${case_dir}" more
+    # Verify that regular offers resume after admission. SYNC could request a copy an owner
+    # still withholding offers would never send on its own.
     restarted_replica_let_copy_follow
     # A copy that moved to another node in the meantime would have started anew there.
     restarted_replica_await_units "${case_dir}" status-more.txt
