@@ -494,6 +494,49 @@ async fn an_attached_reader_that_ended_holds_back_no_sender_and_its_batches_are_
     assert_eq!(relay.places().taken, 0);
 }
 
+/// Even when an attached runtime reader has ended and its batch is refused before any other
+/// runtime consumer sees it, a session subscription on the relay still observes the batch without
+/// holding a branch place.
+#[nervix_primitives::test]
+async fn a_session_subscription_still_observes_a_batch_after_an_attached_reader_ends() {
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    drop(relay.reader("ending", AckMode::Attached));
+    let mut staying = relay.reader("staying", AckMode::Attached);
+    let mut subscription = relay.services.subscription_receiver();
+
+    let (acks, completion) = AckSet::root();
+    let batch = valued_batch(None, 7, acks);
+    let rejection = relay
+        .send(&batch)
+        .await
+        .expect_err("the dead attached reader refuses the batch");
+    assert!(matches!(
+        rejection.cause.current_context(),
+        RelayRefusal::ReaderEnded
+    ));
+    assert_eq!(
+        source_answer(completion).await,
+        AckOutcome::NoAck(RelayRefusal::ReaderEnded.to_string())
+    );
+    assert!(
+        matches!(staying.try_recv(), RelayTryRecv::Empty),
+        "no other runtime consumer receives the refused batch"
+    );
+    let observed = timeout(Duration::from_secs(5), subscription.next())
+        .await
+        .expect("the session subscription receives the offered batch")
+        .expect("the subscription stays open");
+    let SubscribedBatch::Offered(observed) = observed else {
+        panic!("a batch offered past a dead attached reader arrives as offered");
+    };
+    assert_eq!(
+        observed.record_batch().num_rows(),
+        1,
+        "the session subscription still observes the batch"
+    );
+    assert_eq!(relay.places().taken, 0);
+}
+
 /// A detached reader that ended costs the other readers and the source nothing. The node reports
 /// that it misses a batch.
 #[nervix_primitives::test]

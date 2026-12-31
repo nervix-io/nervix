@@ -485,7 +485,16 @@ impl<'part> Entrance<'part, '_> {
                 _transit: None,
             });
         }
-        let reached = self.who_gets_it()?;
+        let reached = match self.who_gets_it() {
+            Ok(reached) => reached,
+            Err(NotEntered::ReaderGone) if matches!(self.entering, Entering::Relay { .. }) => {
+                let subscribers = services.subscribed_nodes(self.domain, self.relay);
+                let runs = self.part.offer_to_sessions(self.batch, hold, &subscribers);
+                services.start_forwards(self.domain, self.relay, self.part, runs);
+                return Err(NotEntered::ReaderGone);
+            }
+            Err(err) => return Err(err),
+        };
         let state_left_behind =
             matches!(self.entering, Entering::Relay { .. }) && unit.loses_state();
         // A drain that reads the relay after the sender heard that the relay took the batch finds

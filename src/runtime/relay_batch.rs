@@ -814,7 +814,7 @@ impl RelayRecordBatch {
 
     /// The copy of this batch a relay hands its detached runtime consumers, which stays in the
     /// relay until each of them has taken it.
-    #[cfg(all(test, not(feature = "shuttle")))]
+    #[cfg(all(test, feature = "testing"))]
     pub(super) fn detached_for_consumers(&self) -> Self {
         let mut detached = self.detached();
         detached.relay_hold = self.relay_hold.clone();

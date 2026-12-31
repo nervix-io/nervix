@@ -83,16 +83,15 @@ impl SteppedUnit {
             ..
         } = &context;
         let (stop, stopped) = watch::channel(false);
-        let question = match &template.parametrizer {
-            Some(parametrizer) => Some(Arc::new(BranchQuestion {
+        let question = template.parametrizer.as_ref().map(|parametrizer| {
+            Arc::new(BranchQuestion {
                 runtime: runtime_handle.clone(),
                 domain: domain.clone(),
                 parametrizer: parametrizer.clone(),
                 stop: stopped,
                 partition_transition: template.partition_transition.clone(),
-            })),
-            None => None,
-        };
+            })
+        });
         let counters = runtime_handle.unit_quiesce_counters(domain, template.owner.clone());
         let relays = Arc::new(UnitRelays::new(inputs, counters, question));
         let clock = runtime_handle

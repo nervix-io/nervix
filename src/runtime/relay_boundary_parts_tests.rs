@@ -1568,11 +1568,14 @@ async fn the_owner_reports_every_row_it_holds_alive_while_the_first_part_waits()
     consumer.stop_with_nothing_more().await;
 }
 
-/// The relay has a consumer on its owner's own node beside the one on the other node, and that one
-/// has no room for the next batch yet. The sender holds every row meanwhile and reports each alive
-/// until the local consumer frees a place and both consumers receive the batch.
+/// The relay has a consumer on its owner's own node beside the one on the other node. While the
+/// local consumer still holds an earlier batch in the branch's one place, the next batch waits at
+/// the local sender without sending keepalives or starting remote delivery. Once the local
+/// consumer frees the place, the batch enters whole: the local consumer gets all of it at once,
+/// and the remote forwarder delivers it in parts and reports every unadmitted row alive even while
+/// the local consumer has not read the batch yet.
 #[nervix_primitives::test]
-async fn the_owner_reports_the_rows_after_a_part_its_own_consumer_has_no_room_for() {
+async fn the_owner_reports_the_rows_after_a_part_while_its_own_consumer_holds_the_batch() {
     let (node, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
     let runtime = &node.runtime;
     let services = orders_consumed_by(runtime, &["node-2"]);
@@ -1590,15 +1593,24 @@ async fn the_owner_reports_the_rows_after_a_part_its_own_consumer_has_no_room_fo
     let mut waiting = spawn_forward(runtime, &services, rows.batch.clone());
     assert_waits(&mut consumer, &mut waiting).await;
     let after = rows_in_a_part(runtime, 1);
-    rows.assert_reported_alive([after, ROWS - 1]).await;
+    assert!(
+        unconstrained(rows.completions[after].wait_for_progress())
+            .now_or_never()
+            .is_none(),
+        "a local sender waiting behind its own consumer's batch does not suppress ACK TIMEOUT"
+    );
 
     assert_consumes_the_rest(&mut own_consumer, 0..1).await;
     earlier.assert_each_answered_once(0..1).await;
     end_of(&mut waiting)
         .await
         .expect("both consumers now have room");
+    let taken = TakenParts::from_the_relays_owner(runtime, &mut consumer).await;
+    rows.assert_reported_alive([taken.sent, ROWS - 1]).await;
+
     assert_consumes_the_rest(&mut own_consumer, 0..ROWS).await;
-    for part in parts_of_all_rows(runtime) {
+    taken.answer_the_rest(runtime);
+    for part in parts_of_all_rows(runtime).into_iter().skip(PARTS_OUT) {
         nervix_primitives::task::consume_budget().await;
         let arrived = ArrivedPart::sent_to(&mut consumer).await;
         assert_eq!(arrived.numbers, numbers(part));

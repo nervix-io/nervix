@@ -373,7 +373,7 @@ impl BrokerIngestorConnector for DisturbedIngestor {
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         self.hold
             .as_mut()
-            .map(|hold| -> &mut dyn IngestorReadHold { &mut **hold })
+            .map(|hold| -> &mut dyn IngestorReadHold { hold.as_mut() })
     }
 
     async fn next_batch(

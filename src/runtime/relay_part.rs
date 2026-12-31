@@ -880,6 +880,48 @@ impl RelayPart {
         Ok(runs)
     }
 
+    /// Offers `batch` to every local and remote session subscription without occupying a place in
+    /// the branch. Used when a local attached runtime reader has ended so runtime consumers never
+    /// see the refused batch while session observers still receive it.
+    pub(super) fn offer_to_sessions(
+        &self,
+        batch: &RelayRecordBatch,
+        hold: Arc<RelayMessageHold>,
+        subscribers: &[ClusterNodeName],
+    ) -> RunsToStart {
+        let relay = self.0.unit.relay();
+        let sessions = relay.subscriptions().sessions();
+        if sessions.is_empty() && subscribers.is_empty() {
+            return RunsToStart::default();
+        }
+        let session_batch = batch.for_sessions();
+        for session in sessions.values() {
+            session.offer(session_batch.clone());
+        }
+        let mut runs = RunsToStart::default();
+        if !subscribers.is_empty() {
+            let mut session_shared = session_batch;
+            session_shared.relay_hold = Some(hold);
+            session_shared.claimed = true;
+            let mut contents = self.0.contents.lock();
+            if contents.ending.for_senders().is_none() {
+                let stored = StoredBatch::new(session_shared, Some(contents.begin_use(self)));
+                for subscriber in subscribers {
+                    contents.forward(
+                        ForwardTarget::sessions(subscriber.clone()),
+                        ForwardedBatch {
+                            stored: stored.clone(),
+                            recipients: Recipients::Sessions(SessionHandOver::Offered),
+                            place: None,
+                        },
+                        &mut runs,
+                    );
+                }
+            }
+        }
+        runs
+    }
+
     /// Parks `batch` in this part's unplaced-consumer queue while the domain is stopping on this
     /// node. The batch holds one attached share (never falsely acknowledging its source) and
     /// counts toward [`StopWaitKind::RelayBatchesHeld`] without counting in transit, so upstream

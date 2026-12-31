@@ -333,42 +333,9 @@ impl ActiveDelivery {
             })
     }
 
-    /// Queues `frame` once the lane has room for it. Meanwhile the relay may offer batches of
-    /// branches that ended. Their rows come after those of `frame`, so there is no room for them
-    /// either: they are lost, and the client learns how many before its next rows.
-    async fn queue(
-        &mut self,
-        frame: EncodedFrame<ServerFrame>,
-        receiver: &mut RelaySubscriptionReceiver,
-    ) -> Result<(), LaneClosed> {
-        let mut lost = 0_u64;
-        let queued = {
-            let mut offers = true;
-            let sending = self.sender.lane.send(frame);
-            let mut sending = std::pin::pin!(sending);
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let offered = nervix_primitives::select! {
-                    biased;
-                    queued = &mut sending => break queued,
-                    offered = receiver.next_offered(), if offers => offered,
-                };
-                match offered {
-                    Some(batch) => {
-                        lost = lost.checked_add(self.selected_rows(&batch).await).assured(
-                            "the rows of batches this node held in memory number fewer than 2^64",
-                        );
-                    }
-                    None => offers = false,
-                }
-            }
-        };
-        self.sender.count_dropped(lost);
-        queued
-    }
-
     /// Queues `frame` while its branch lives, counting its rows as lost if `drains` completes
-    /// before the lane has room. Also accounts for any offered batches of already-ended branches.
+    /// before the lane has room. Also accounts immediately for any offered batches of already-ended
+    /// branches so operators observe dropped rows even while the client is not reading.
     async fn queue_rows(
         &mut self,
         frame: SubscriptionRowFrame,
@@ -378,37 +345,30 @@ impl ActiveDelivery {
         let SubscriptionRowFrame { frame, rows } = frame;
         let rows = u64::try_from(rows.get())
             .assured("supported targets have a pointer width no larger than u64");
-        let mut lost = 0_u64;
+        let lane = self.sender.lane.clone();
         let mut drains = std::pin::pin!(drains);
-        let queued = {
-            let mut offers = true;
-            let sending = self.sender.lane.send(frame);
-            let mut sending = std::pin::pin!(sending);
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let offered = nervix_primitives::select! {
-                    biased;
-                    queued = &mut sending => break queued,
-                    () = &mut drains => {
-                        lost = lost
-                            .checked_add(rows)
-                            .assured("the rows of batches this node held in memory number fewer than 2^64");
-                        break Ok(());
-                    }
-                    offered = receiver.next_offered(), if offers => offered,
-                };
-                match offered {
-                    Some(batch) => {
-                        lost = lost.checked_add(self.selected_rows(&batch).await).assured(
-                            "the rows of batches this node held in memory number fewer than 2^64",
-                        );
-                    }
-                    None => offers = false,
+        let mut offers = true;
+        let sending = lane.send(frame);
+        let mut sending = std::pin::pin!(sending);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let offered = nervix_primitives::select! {
+                biased;
+                queued = &mut sending => return queued,
+                () = &mut drains => {
+                    self.sender.count_dropped(rows);
+                    return Ok(());
                 }
+                offered = receiver.next_offered(), if offers => offered,
+            };
+            match offered {
+                Some(batch) => {
+                    let lost = self.selected_rows(&batch).await;
+                    self.sender.count_dropped(lost);
+                }
+                None => offers = false,
             }
-        };
-        self.sender.count_dropped(lost);
-        queued
+        }
     }
 
     /// How many rows of `batch` the subscription selects or could not evaluate, which are those its
@@ -426,15 +386,38 @@ impl ActiveDelivery {
     }
 
     /// Tells the client how many rows it lost since it was last told, once the lane has room.
+    /// Offered batches of ended branches that arrive while waiting for room are counted right away
+    /// and folded into the loss report once the lane takes it.
     async fn report_lost(
         &mut self,
         receiver: &mut RelaySubscriptionReceiver,
     ) -> Result<(), LaneClosed> {
-        // More may be lost while the report waits for room, and the client hears of those as well
-        // before its next rows.
-        while let Some(report) = self.sender.take_loss_report() {
+        while self.sender.dropped_rows > 0 {
             nervix_primitives::task::consume_budget().await;
-            self.queue(report, receiver).await?;
+            let lane = self.sender.lane.clone();
+            let place = {
+                let mut offers = true;
+                let reserving = lane.reserve();
+                let mut reserving = std::pin::pin!(reserving);
+                loop {
+                    nervix_primitives::task::consume_budget().await;
+                    let offered = nervix_primitives::select! {
+                        biased;
+                        reserved = &mut reserving => break reserved?,
+                        offered = receiver.next_offered(), if offers => offered,
+                    };
+                    match offered {
+                        Some(batch) => {
+                            let lost = self.selected_rows(&batch).await;
+                            self.sender.count_dropped(lost);
+                        }
+                        None => offers = false,
+                    }
+                }
+            };
+            if let Some(report) = self.sender.take_loss_report() {
+                place.queue(report);
+            }
         }
         Ok(())
     }
@@ -449,37 +432,30 @@ impl ActiveDelivery {
         let Some(notice) = self.sender.skipped_notice(skipped) else {
             return Ok(());
         };
+        let lane = self.sender.lane.clone();
         let mut drains = std::pin::pin!(drains);
-        let mut lost = 0_u64;
-        let queued = {
-            let mut offers = true;
-            let sending = self.sender.lane.send(notice);
-            let mut sending = std::pin::pin!(sending);
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let offered = nervix_primitives::select! {
-                    biased;
-                    queued = &mut sending => break queued,
-                    () = &mut drains => {
-                        lost = lost
-                            .checked_add(rows)
-                            .assured("the rows of batches this node held in memory number fewer than 2^64");
-                        break Ok(());
-                    }
-                    offered = receiver.next_offered(), if offers => offered,
-                };
-                match offered {
-                    Some(batch) => {
-                        lost = lost.checked_add(self.selected_rows(&batch).await).assured(
-                            "the rows of batches this node held in memory number fewer than 2^64",
-                        );
-                    }
-                    None => offers = false,
+        let mut offers = true;
+        let sending = lane.send(notice);
+        let mut sending = std::pin::pin!(sending);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let offered = nervix_primitives::select! {
+                biased;
+                queued = &mut sending => return queued,
+                () = &mut drains => {
+                    self.sender.count_dropped(rows);
+                    return Ok(());
                 }
+                offered = receiver.next_offered(), if offers => offered,
+            };
+            match offered {
+                Some(batch) => {
+                    let lost = self.selected_rows(&batch).await;
+                    self.sender.count_dropped(lost);
+                }
+                None => offers = false,
             }
-        };
-        self.sender.count_dropped(lost);
-        queued
+        }
     }
 
     /// Tells the client why the server ended the generation. It is the generation's last frame.
