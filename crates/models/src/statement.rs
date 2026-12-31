@@ -36,9 +36,9 @@ use crate::{
     AlterReingestor, AlterRelay, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup,
     CborType, ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind,
     CorrelatorName, CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob,
-    CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientBigQuery, CreateClientClickHouse, CreateClientElasticsearch, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator, CreateDeduplicator,
@@ -1600,6 +1600,7 @@ declare_models! {
     ClientWebsockets(CreateClientWebsockets<Version>) => Client, Some(CreateClientWebsockets::<Version>::CONNECTOR), shared;
     ClientSyslog(CreateClientSyslog<Version>) => Client, Some(CreateClientSyslog::<Version>::CONNECTOR), shared;
     ClientClickHouse(CreateClientClickHouse<Version>) => Client, Some(CreateClientClickHouse::<Version>::CONNECTOR), shared;
+    ClientBigQuery(CreateClientBigQuery<Version>) => Client, Some(CreateClientBigQuery::<Version>::CONNECTOR), shared;
     ClientPostgres(CreateClientPostgres<Version>) => Client, Some(CreateClientPostgres::<Version>::CONNECTOR), shared;
     ClientMySql(CreateClientMySql<Version>) => Client, Some(CreateClientMySql::<Version>::CONNECTOR), shared;
     ClientMongoDb(CreateClientMongoDb<Version>) => Client, Some(CreateClientMongoDb::<Version>::CONNECTOR), shared;
