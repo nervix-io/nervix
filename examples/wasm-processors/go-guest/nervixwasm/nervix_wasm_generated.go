@@ -109,30 +109,36 @@ func (v ColumnSource) String() string {
 type MessagePayload byte
 
 const (
-	MessagePayloadNONE             MessagePayload = 0
-	MessagePayloadBranchInit       MessagePayload = 1
-	MessagePayloadInputEnvelope    MessagePayload = 2
-	MessagePayloadOutputEnvelope   MessagePayload = 3
-	MessagePayloadGuestSnapshot    MessagePayload = 4
-	MessagePayloadStateDescription MessagePayload = 5
+	MessagePayloadNONE                   MessagePayload = 0
+	MessagePayloadBranchInit             MessagePayload = 1
+	MessagePayloadInputEnvelope          MessagePayload = 2
+	MessagePayloadOutputEnvelope         MessagePayload = 3
+	MessagePayloadGuestSnapshot          MessagePayload = 4
+	MessagePayloadStateTablesDeclaration MessagePayload = 5
+	MessagePayloadStateScanRequest       MessagePayload = 6
+	MessagePayloadStateScanReply         MessagePayload = 7
 )
 
 var EnumNamesMessagePayload = map[MessagePayload]string{
-	MessagePayloadNONE:             "NONE",
-	MessagePayloadBranchInit:       "BranchInit",
-	MessagePayloadInputEnvelope:    "InputEnvelope",
-	MessagePayloadOutputEnvelope:   "OutputEnvelope",
-	MessagePayloadGuestSnapshot:    "GuestSnapshot",
-	MessagePayloadStateDescription: "StateDescription",
+	MessagePayloadNONE:                   "NONE",
+	MessagePayloadBranchInit:             "BranchInit",
+	MessagePayloadInputEnvelope:          "InputEnvelope",
+	MessagePayloadOutputEnvelope:         "OutputEnvelope",
+	MessagePayloadGuestSnapshot:          "GuestSnapshot",
+	MessagePayloadStateTablesDeclaration: "StateTablesDeclaration",
+	MessagePayloadStateScanRequest:       "StateScanRequest",
+	MessagePayloadStateScanReply:         "StateScanReply",
 }
 
 var EnumValuesMessagePayload = map[string]MessagePayload{
-	"NONE":             MessagePayloadNONE,
-	"BranchInit":       MessagePayloadBranchInit,
-	"InputEnvelope":    MessagePayloadInputEnvelope,
-	"OutputEnvelope":   MessagePayloadOutputEnvelope,
-	"GuestSnapshot":    MessagePayloadGuestSnapshot,
-	"StateDescription": MessagePayloadStateDescription,
+	"NONE":                   MessagePayloadNONE,
+	"BranchInit":             MessagePayloadBranchInit,
+	"InputEnvelope":          MessagePayloadInputEnvelope,
+	"OutputEnvelope":         MessagePayloadOutputEnvelope,
+	"GuestSnapshot":          MessagePayloadGuestSnapshot,
+	"StateTablesDeclaration": MessagePayloadStateTablesDeclaration,
+	"StateScanRequest":       MessagePayloadStateScanRequest,
+	"StateScanReply":         MessagePayloadStateScanReply,
 }
 
 func (v MessagePayload) String() string {
@@ -327,8 +333,20 @@ func (rcv *ProcessorField) MutateOptional(n bool) bool {
 	return rcv._tab.MutateBoolSlot(8, n)
 }
 
+func (rcv *ProcessorField) Sensitive() bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(10))
+	if o != 0 {
+		return rcv._tab.GetBool(o + rcv._tab.Pos)
+	}
+	return false
+}
+
+func (rcv *ProcessorField) MutateSensitive(n bool) bool {
+	return rcv._tab.MutateBoolSlot(10, n)
+}
+
 func ProcessorFieldStart(builder *flatbuffers.Builder) {
-	builder.StartObject(3)
+	builder.StartObject(4)
 }
 func ProcessorFieldAddName(builder *flatbuffers.Builder, name flatbuffers.UOffsetT) {
 	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(name), 0)
@@ -338,6 +356,9 @@ func ProcessorFieldAddType(builder *flatbuffers.Builder, type_ flatbuffers.UOffs
 }
 func ProcessorFieldAddOptional(builder *flatbuffers.Builder, optional bool) {
 	builder.PrependBoolSlot(2, optional, false)
+}
+func ProcessorFieldAddSensitive(builder *flatbuffers.Builder, sensitive bool) {
+	builder.PrependBoolSlot(3, sensitive, false)
 }
 func ProcessorFieldEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()
@@ -1531,42 +1552,42 @@ func GuestSnapshotStartApplicationStateVector(builder *flatbuffers.Builder, numE
 func GuestSnapshotEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()
 }
-type StateSection struct {
+type StateTableDeclaration struct {
 	_tab flatbuffers.Table
 }
 
-func GetRootAsStateSection(buf []byte, offset flatbuffers.UOffsetT) *StateSection {
+func GetRootAsStateTableDeclaration(buf []byte, offset flatbuffers.UOffsetT) *StateTableDeclaration {
 	n := flatbuffers.GetUOffsetT(buf[offset:])
-	x := &StateSection{}
+	x := &StateTableDeclaration{}
 	x.Init(buf, n+offset)
 	return x
 }
 
-func FinishStateSectionBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+func FinishStateTableDeclarationBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
 	builder.Finish(offset)
 }
 
-func GetSizePrefixedRootAsStateSection(buf []byte, offset flatbuffers.UOffsetT) *StateSection {
+func GetSizePrefixedRootAsStateTableDeclaration(buf []byte, offset flatbuffers.UOffsetT) *StateTableDeclaration {
 	n := flatbuffers.GetUOffsetT(buf[offset+flatbuffers.SizeUint32:])
-	x := &StateSection{}
+	x := &StateTableDeclaration{}
 	x.Init(buf, n+offset+flatbuffers.SizeUint32)
 	return x
 }
 
-func FinishSizePrefixedStateSectionBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+func FinishSizePrefixedStateTableDeclarationBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
 	builder.FinishSizePrefixed(offset)
 }
 
-func (rcv *StateSection) Init(buf []byte, i flatbuffers.UOffsetT) {
+func (rcv *StateTableDeclaration) Init(buf []byte, i flatbuffers.UOffsetT) {
 	rcv._tab.Bytes = buf
 	rcv._tab.Pos = i
 }
 
-func (rcv *StateSection) Table() flatbuffers.Table {
+func (rcv *StateTableDeclaration) Table() flatbuffers.Table {
 	return rcv._tab
 }
 
-func (rcv *StateSection) Schema(obj *ProcessorSchema) *ProcessorSchema {
+func (rcv *StateTableDeclaration) Schema(obj *ProcessorSchema) *ProcessorSchema {
 	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
 	if o != 0 {
 		x := rcv._tab.Indirect(o + rcv._tab.Pos)
@@ -1579,91 +1600,81 @@ func (rcv *StateSection) Schema(obj *ProcessorSchema) *ProcessorSchema {
 	return nil
 }
 
-func (rcv *StateSection) ArrowIpcBatch(j int) byte {
+func (rcv *StateTableDeclaration) AllowsDelete() bool {
 	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
 	if o != 0 {
-		a := rcv._tab.Vector(o)
-		return rcv._tab.GetByte(a + flatbuffers.UOffsetT(j*1))
-	}
-	return 0
-}
-
-func (rcv *StateSection) ArrowIpcBatchLength() int {
-	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
-	if o != 0 {
-		return rcv._tab.VectorLen(o)
-	}
-	return 0
-}
-
-func (rcv *StateSection) ArrowIpcBatchBytes() []byte {
-	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
-	if o != 0 {
-		return rcv._tab.ByteVector(o + rcv._tab.Pos)
-	}
-	return nil
-}
-
-func (rcv *StateSection) MutateArrowIpcBatch(j int, n byte) bool {
-	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
-	if o != 0 {
-		a := rcv._tab.Vector(o)
-		return rcv._tab.MutateByte(a+flatbuffers.UOffsetT(j*1), n)
+		return rcv._tab.GetBool(o + rcv._tab.Pos)
 	}
 	return false
 }
 
-func StateSectionStart(builder *flatbuffers.Builder) {
-	builder.StartObject(2)
+func (rcv *StateTableDeclaration) MutateAllowsDelete(n bool) bool {
+	return rcv._tab.MutateBoolSlot(6, n)
 }
-func StateSectionAddSchema(builder *flatbuffers.Builder, schema flatbuffers.UOffsetT) {
+
+func (rcv *StateTableDeclaration) AllowsUpdate() bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(8))
+	if o != 0 {
+		return rcv._tab.GetBool(o + rcv._tab.Pos)
+	}
+	return false
+}
+
+func (rcv *StateTableDeclaration) MutateAllowsUpdate(n bool) bool {
+	return rcv._tab.MutateBoolSlot(8, n)
+}
+
+func StateTableDeclarationStart(builder *flatbuffers.Builder) {
+	builder.StartObject(3)
+}
+func StateTableDeclarationAddSchema(builder *flatbuffers.Builder, schema flatbuffers.UOffsetT) {
 	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(schema), 0)
 }
-func StateSectionAddArrowIpcBatch(builder *flatbuffers.Builder, arrowIpcBatch flatbuffers.UOffsetT) {
-	builder.PrependUOffsetTSlot(1, flatbuffers.UOffsetT(arrowIpcBatch), 0)
+func StateTableDeclarationAddAllowsDelete(builder *flatbuffers.Builder, allowsDelete bool) {
+	builder.PrependBoolSlot(1, allowsDelete, false)
 }
-func StateSectionStartArrowIpcBatchVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
-	return builder.StartVector(1, numElems, 1)
+func StateTableDeclarationAddAllowsUpdate(builder *flatbuffers.Builder, allowsUpdate bool) {
+	builder.PrependBoolSlot(2, allowsUpdate, false)
 }
-func StateSectionEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
+func StateTableDeclarationEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()
 }
-type StateDescription struct {
+type StateTablesDeclaration struct {
 	_tab flatbuffers.Table
 }
 
-func GetRootAsStateDescription(buf []byte, offset flatbuffers.UOffsetT) *StateDescription {
+func GetRootAsStateTablesDeclaration(buf []byte, offset flatbuffers.UOffsetT) *StateTablesDeclaration {
 	n := flatbuffers.GetUOffsetT(buf[offset:])
-	x := &StateDescription{}
+	x := &StateTablesDeclaration{}
 	x.Init(buf, n+offset)
 	return x
 }
 
-func FinishStateDescriptionBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+func FinishStateTablesDeclarationBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
 	builder.Finish(offset)
 }
 
-func GetSizePrefixedRootAsStateDescription(buf []byte, offset flatbuffers.UOffsetT) *StateDescription {
+func GetSizePrefixedRootAsStateTablesDeclaration(buf []byte, offset flatbuffers.UOffsetT) *StateTablesDeclaration {
 	n := flatbuffers.GetUOffsetT(buf[offset+flatbuffers.SizeUint32:])
-	x := &StateDescription{}
+	x := &StateTablesDeclaration{}
 	x.Init(buf, n+offset+flatbuffers.SizeUint32)
 	return x
 }
 
-func FinishSizePrefixedStateDescriptionBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+func FinishSizePrefixedStateTablesDeclarationBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
 	builder.FinishSizePrefixed(offset)
 }
 
-func (rcv *StateDescription) Init(buf []byte, i flatbuffers.UOffsetT) {
+func (rcv *StateTablesDeclaration) Init(buf []byte, i flatbuffers.UOffsetT) {
 	rcv._tab.Bytes = buf
 	rcv._tab.Pos = i
 }
 
-func (rcv *StateDescription) Table() flatbuffers.Table {
+func (rcv *StateTablesDeclaration) Table() flatbuffers.Table {
 	return rcv._tab
 }
 
-func (rcv *StateDescription) Sections(obj *StateSection, j int) bool {
+func (rcv *StateTablesDeclaration) Tables(obj *StateTableDeclaration, j int) bool {
 	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
 	if o != 0 {
 		x := rcv._tab.Vector(o)
@@ -1675,7 +1686,7 @@ func (rcv *StateDescription) Sections(obj *StateSection, j int) bool {
 	return false
 }
 
-func (rcv *StateDescription) SectionsLength() int {
+func (rcv *StateTablesDeclaration) TablesLength() int {
 	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
 	if o != 0 {
 		return rcv._tab.VectorLen(o)
@@ -1683,16 +1694,244 @@ func (rcv *StateDescription) SectionsLength() int {
 	return 0
 }
 
-func StateDescriptionStart(builder *flatbuffers.Builder) {
+func StateTablesDeclarationStart(builder *flatbuffers.Builder) {
 	builder.StartObject(1)
 }
-func StateDescriptionAddSections(builder *flatbuffers.Builder, sections flatbuffers.UOffsetT) {
-	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(sections), 0)
+func StateTablesDeclarationAddTables(builder *flatbuffers.Builder, tables flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(tables), 0)
 }
-func StateDescriptionStartSectionsVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
+func StateTablesDeclarationStartTablesVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
 	return builder.StartVector(4, numElems, 4)
 }
-func StateDescriptionEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
+func StateTablesDeclarationEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
+	return builder.EndObject()
+}
+type StateScanRequest struct {
+	_tab flatbuffers.Table
+}
+
+func GetRootAsStateScanRequest(buf []byte, offset flatbuffers.UOffsetT) *StateScanRequest {
+	n := flatbuffers.GetUOffsetT(buf[offset:])
+	x := &StateScanRequest{}
+	x.Init(buf, n+offset)
+	return x
+}
+
+func FinishStateScanRequestBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.Finish(offset)
+}
+
+func GetSizePrefixedRootAsStateScanRequest(buf []byte, offset flatbuffers.UOffsetT) *StateScanRequest {
+	n := flatbuffers.GetUOffsetT(buf[offset+flatbuffers.SizeUint32:])
+	x := &StateScanRequest{}
+	x.Init(buf, n+offset+flatbuffers.SizeUint32)
+	return x
+}
+
+func FinishSizePrefixedStateScanRequestBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.FinishSizePrefixed(offset)
+}
+
+func (rcv *StateScanRequest) Init(buf []byte, i flatbuffers.UOffsetT) {
+	rcv._tab.Bytes = buf
+	rcv._tab.Pos = i
+}
+
+func (rcv *StateScanRequest) Table() flatbuffers.Table {
+	return rcv._tab
+}
+
+func (rcv *StateScanRequest) TableName() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *StateScanRequest) Position(j int) byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.GetByte(a + flatbuffers.UOffsetT(j*1))
+	}
+	return 0
+}
+
+func (rcv *StateScanRequest) PositionLength() int {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		return rcv._tab.VectorLen(o)
+	}
+	return 0
+}
+
+func (rcv *StateScanRequest) PositionBytes() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *StateScanRequest) MutatePosition(j int, n byte) bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.MutateByte(a+flatbuffers.UOffsetT(j*1), n)
+	}
+	return false
+}
+
+func (rcv *StateScanRequest) MaxRows() uint32 {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(8))
+	if o != 0 {
+		return rcv._tab.GetUint32(o + rcv._tab.Pos)
+	}
+	return 0
+}
+
+func (rcv *StateScanRequest) MutateMaxRows(n uint32) bool {
+	return rcv._tab.MutateUint32Slot(8, n)
+}
+
+func StateScanRequestStart(builder *flatbuffers.Builder) {
+	builder.StartObject(3)
+}
+func StateScanRequestAddTableName(builder *flatbuffers.Builder, tableName flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(tableName), 0)
+}
+func StateScanRequestAddPosition(builder *flatbuffers.Builder, position flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(1, flatbuffers.UOffsetT(position), 0)
+}
+func StateScanRequestStartPositionVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
+	return builder.StartVector(1, numElems, 1)
+}
+func StateScanRequestAddMaxRows(builder *flatbuffers.Builder, maxRows uint32) {
+	builder.PrependUint32Slot(2, maxRows, 0)
+}
+func StateScanRequestEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
+	return builder.EndObject()
+}
+type StateScanReply struct {
+	_tab flatbuffers.Table
+}
+
+func GetRootAsStateScanReply(buf []byte, offset flatbuffers.UOffsetT) *StateScanReply {
+	n := flatbuffers.GetUOffsetT(buf[offset:])
+	x := &StateScanReply{}
+	x.Init(buf, n+offset)
+	return x
+}
+
+func FinishStateScanReplyBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.Finish(offset)
+}
+
+func GetSizePrefixedRootAsStateScanReply(buf []byte, offset flatbuffers.UOffsetT) *StateScanReply {
+	n := flatbuffers.GetUOffsetT(buf[offset+flatbuffers.SizeUint32:])
+	x := &StateScanReply{}
+	x.Init(buf, n+offset+flatbuffers.SizeUint32)
+	return x
+}
+
+func FinishSizePrefixedStateScanReplyBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.FinishSizePrefixed(offset)
+}
+
+func (rcv *StateScanReply) Init(buf []byte, i flatbuffers.UOffsetT) {
+	rcv._tab.Bytes = buf
+	rcv._tab.Pos = i
+}
+
+func (rcv *StateScanReply) Table() flatbuffers.Table {
+	return rcv._tab
+}
+
+func (rcv *StateScanReply) ArrowIpcBatch(j int) byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.GetByte(a + flatbuffers.UOffsetT(j*1))
+	}
+	return 0
+}
+
+func (rcv *StateScanReply) ArrowIpcBatchLength() int {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
+	if o != 0 {
+		return rcv._tab.VectorLen(o)
+	}
+	return 0
+}
+
+func (rcv *StateScanReply) ArrowIpcBatchBytes() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *StateScanReply) MutateArrowIpcBatch(j int, n byte) bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.MutateByte(a+flatbuffers.UOffsetT(j*1), n)
+	}
+	return false
+}
+
+func (rcv *StateScanReply) NextPosition(j int) byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.GetByte(a + flatbuffers.UOffsetT(j*1))
+	}
+	return 0
+}
+
+func (rcv *StateScanReply) NextPositionLength() int {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		return rcv._tab.VectorLen(o)
+	}
+	return 0
+}
+
+func (rcv *StateScanReply) NextPositionBytes() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *StateScanReply) MutateNextPosition(j int, n byte) bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.MutateByte(a+flatbuffers.UOffsetT(j*1), n)
+	}
+	return false
+}
+
+func StateScanReplyStart(builder *flatbuffers.Builder) {
+	builder.StartObject(2)
+}
+func StateScanReplyAddArrowIpcBatch(builder *flatbuffers.Builder, arrowIpcBatch flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(arrowIpcBatch), 0)
+}
+func StateScanReplyStartArrowIpcBatchVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
+	return builder.StartVector(1, numElems, 1)
+}
+func StateScanReplyAddNextPosition(builder *flatbuffers.Builder, nextPosition flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(1, flatbuffers.UOffsetT(nextPosition), 0)
+}
+func StateScanReplyStartNextPositionVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
+	return builder.StartVector(1, numElems, 1)
+}
+func StateScanReplyEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()
 }
 type Message struct {

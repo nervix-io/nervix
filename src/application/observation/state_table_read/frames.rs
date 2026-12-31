@@ -126,6 +126,7 @@ impl FrameLayout {
             positions,
             reached,
             batches,
+            branch_failures,
             // The rows are held until each of them is a frame.
             memory: _memory,
         } = page;
@@ -140,12 +141,7 @@ impl FrameLayout {
         } in runs
         {
             let key = self.position(branch.as_ref())?;
-            let first = match count {
-                0 => Some(StateTableBranchRows::All),
-                _ => positions.through(row),
-            };
-            let follows = first.is_some_and(|first| follows(branches.last(), &key, first, bounds));
-            if !follows {
+            if !follows_branch(branches.last(), &key, count, row, &positions, bounds) {
                 return Err(Report::new(PageWriteError::Order));
             }
             let mut written = FramedBranch {
@@ -163,7 +159,8 @@ impl FrameLayout {
                     .ok_or_else(|| Report::new(PageWriteError::Columns))?;
                 let frame = self.frame(branch.as_ref(), partition, columns, index)?;
                 let Some(remaining) = left.checked_sub(frame.bytes().len()) else {
-                    let Some(end) = written_up_to(&branches, &written, &positions) else {
+                    let Some(end) = written_up_to(&branches, &mut written, &positions, &mut left)
+                    else {
                         return Err(Report::new(PageWriteError::TooLarge));
                     };
                     if !written.frames.is_empty() {
@@ -174,6 +171,7 @@ impl FrameLayout {
                             branches,
                             positions,
                             reached: StateTableReach::Branch(end),
+                            branch_failures,
                         },
                         bytes: spent(bounds.bytes, left),
                     });
@@ -199,6 +197,7 @@ impl FrameLayout {
                 branches,
                 positions,
                 reached,
+                branch_failures,
             },
             bytes: spent(bounds.bytes, left),
         })
@@ -270,12 +269,14 @@ fn spent(bytes: usize, left: usize) -> usize {
         .verified("a page takes its frames out of the bytes it began with")
 }
 
-/// Whether a page within `bounds` can go on after its branch `last` with the branch `key`, of which
-/// it has examined the rows `first` once it has come past the first of them.
-fn follows(
+/// Whether a page within `bounds` can go on after its branch `last` with the branch `key`
+/// carrying `count` rows starting at `first_row`.
+fn follows_branch(
     last: Option<&FramedBranch>,
     key: &Option<BranchKeyPosition>,
-    first: StateTableBranchRows,
+    count: usize,
+    first_row: usize,
+    positions: &StateTableRowPositions,
     bounds: &PageBounds,
 ) -> bool {
     if let Some(last) = last {
@@ -285,7 +286,10 @@ fn follows(
     } else if let Some(after) = &bounds.after {
         let goes_on = match key.cmp(&after.branch) {
             Ordering::Less => false,
-            Ordering::Equal => first.exceed(after.rows),
+            Ordering::Equal => match count {
+                0 => StateTableBranchRows::All.exceed(&after.rows),
+                _ => positions.row_follows(first_row, &after.rows),
+            },
             Ordering::Greater => true,
         };
         if !goes_on {
@@ -306,39 +310,54 @@ fn comes_past(
     branches: &[FramedBranch],
     positions: &StateTableRowPositions,
 ) -> bool {
-    let Some((last, before)) = branches.split_last() else {
+    let Some((last, _before)) = branches.split_last() else {
         return true;
     };
     if end.branch < last.key {
         return false;
     }
-    match written_up_to(before, last, positions) {
-        Some(held) => *end == held || end.follows(&held),
-        None => true,
+    if end.branch > last.key {
+        return true;
     }
+    let Some(last_offset) = last.frames.len().checked_sub(1) else {
+        return true;
+    };
+    let last_row = last
+        .first_row
+        .checked_add(last_offset)
+        .assured("a page's rows are counted by addressable batches");
+    positions.reached_past_row(last_row, &end.rows)
 }
 
-/// How far a page has come that ends within or before the branch `current`, or nothing when it has
-/// not come past anything.
+/// How far a page has come that ends within or before the branch `current`, rolling back any
+/// incomplete guest scan batch and returning its bytes to `left`.
 fn written_up_to(
     before: &[FramedBranch],
-    current: &FramedBranch,
+    current: &mut FramedBranch,
     positions: &StateTableRowPositions,
+    left: &mut usize,
 ) -> Option<StateTableBranchPosition> {
-    let Some(last) = current.frames.len().checked_sub(1) else {
-        let last = before.last()?;
+    if let Some((keep, rows)) = positions.resumable_prefix(current.first_row, current.frames.len())
+    {
+        for dropped in current.frames.drain(keep..) {
+            *left = left
+                .checked_add(dropped.bytes().len())
+                .assured("restored dropped frame bytes fit usize");
+        }
         return Some(StateTableBranchPosition {
-            branch: last.key.clone(),
-            rows: StateTableBranchRows::All,
+            branch: current.key.clone(),
+            rows,
         });
-    };
-    let row = current
-        .first_row
-        .checked_add(last)
-        .assured("a page's rows are counted by addressable batches");
+    }
+    for dropped in current.frames.drain(..) {
+        *left = left
+            .checked_add(dropped.bytes().len())
+            .assured("restored dropped frame bytes fit usize");
+    }
+    let last = before.last()?;
     Some(StateTableBranchPosition {
-        branch: current.key.clone(),
-        rows: positions.through(row)?,
+        branch: last.key.clone(),
+        rows: StateTableBranchRows::All,
     })
 }
 
@@ -510,6 +529,7 @@ mod tests {
             positions: StateTableRowPositions::Sequences(sequences.collect()),
             reached: StateTableReach::End,
             batches: vec![batch(&columns(), numbers)],
+            branch_failures: Vec::new(),
             memory: None,
         }
     }
@@ -626,6 +646,7 @@ mod tests {
                 branches,
                 positions: StateTableRowPositions::Sequences(vec![4, 9, 1]),
                 reached: StateTableReach::End,
+                branch_failures: Vec::new(),
             }
         );
     }

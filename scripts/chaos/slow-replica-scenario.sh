@@ -179,14 +179,14 @@ slow_replica_delivered() {
 # null for none. Fails unless the answer lists every branch with its one replica.
 slow_replica_checkpoints() {
     local prefix="$1"
-    slow_replica_cli "SHOW WASM PROCESSOR ${slow_replica_processor} STATE FORMAT JSONL;" "${prefix}.stderr" \
+    slow_replica_cli "SHOW WASM PROCESSOR ${slow_replica_processor} STATE header FORMAT JSON;" "${prefix}.stderr" \
         >"${prefix}.txt" || return 1
-    sed -n '/^{.*}$/p' "${prefix}.txt" \
-        | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${prefix}-page.json" \
+    sed -n '/^{/,$p' "${prefix}.txt" | jq -c -n 'input' >"${prefix}-page.json" \
         || return 1
-    jq -e '.outcome == "page" and .continuation == null' "${prefix}-page.json" >/dev/null || return 1
-    jq -c '[.units[].wasm.branches[].checkpoint | select(. != null and (.replicas | length) == 1)
-            | {published: .published_revision, replicated: .replicas[0].replicated_revision}]' \
+    jq -e '.outcome == "table" and .table == "header" and .continuation == null' "${prefix}-page.json" >/dev/null || return 1
+    jq -c -L "${script_dir}" 'include "wasm-state-records";
+        [wasm_header_rows[] | select((.replicas | length) == 1)
+         | {published: .published_revision, replicated: .replicas[0].replicated_revision}]' \
         "${prefix}-page.json" >"${prefix}.json"
     jq -e --argjson branches "${slow_replica_branches}" 'length == $branches' "${prefix}.json" >/dev/null
 }

@@ -30,6 +30,32 @@ public final class VocabularyTests {
         assertEquals(3, Nervix.InspectionColumnScope.STATE.code());
         assertEquals(4, Nervix.InspectionColumnScope.ORDERING_KEY.code());
         assertEquals(5, Nervix.InspectionColumnScope.CORRELATION_KEY.code());
+        assertArrayEquals(new Nervix.InspectionBranchFailureReason[] {
+            Nervix.InspectionBranchFailureReason.MODULE_COMPILATION,
+            Nervix.InspectionBranchFailureReason.INSTANTIATION,
+            Nervix.InspectionBranchFailureReason.INITIALIZATION,
+            Nervix.InspectionBranchFailureReason.STATE_RESTORE,
+            Nervix.InspectionBranchFailureReason.TRAP,
+            Nervix.InspectionBranchFailureReason.LIMIT_EXCEEDED,
+            Nervix.InspectionBranchFailureReason.INVALID_REPLY,
+            Nervix.InspectionBranchFailureReason.GUEST_REFUSED,
+            Nervix.InspectionBranchFailureReason.DEADLINE
+        }, Nervix.InspectionBranchFailureReason.values());
+        assertEquals(1, Nervix.InspectionBranchFailureReason.MODULE_COMPILATION.code());
+        assertEquals(2, Nervix.InspectionBranchFailureReason.INSTANTIATION.code());
+        assertEquals(3, Nervix.InspectionBranchFailureReason.INITIALIZATION.code());
+        assertEquals(4, Nervix.InspectionBranchFailureReason.STATE_RESTORE.code());
+        assertEquals(5, Nervix.InspectionBranchFailureReason.TRAP.code());
+        assertEquals(6, Nervix.InspectionBranchFailureReason.LIMIT_EXCEEDED.code());
+        assertEquals(7, Nervix.InspectionBranchFailureReason.INVALID_REPLY.code());
+        assertEquals(8, Nervix.InspectionBranchFailureReason.GUEST_REFUSED.code());
+        assertEquals(9, Nervix.InspectionBranchFailureReason.DEADLINE.code());
+        byte[] sampleFingerprint = new byte[] { 1, 2, 3, 4 };
+        var branchFailure = new Nervix.InspectionBranchFailure(
+            sampleFingerprint, Nervix.InspectionBranchFailureReason.TRAP, "guest trapped");
+        assertArrayEquals(sampleFingerprint, branchFailure.branchFingerprint());
+        assertEquals(Nervix.InspectionBranchFailureReason.TRAP, branchFailure.reason());
+        assertEquals("guest trapped", branchFailure.detail());
         assertArrayEquals(new Nervix.InspectionStage[] { Nervix.InspectionStage.LIVE, Nervix.InspectionStage.STORED }, Nervix.InspectionStage.values());
         assertEquals(1, Nervix.InspectionStage.LIVE.code());
         assertEquals(2, Nervix.InspectionStage.STORED.code());

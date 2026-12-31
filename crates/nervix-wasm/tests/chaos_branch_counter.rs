@@ -14,11 +14,12 @@ mod chaos_guest;
 
 use chaos_guest::{
     COUNT_FIELD, CountedRow, ENVELOPE_ADDRESS, MAX_TOKENS, OUTPUT_RELAY, OutputEnvelope,
-    SAVED_STATE_BYTES, STATE_ADDRESS, TOKENS_ADDRESS, checked_in_module, compiled_guest, context,
-    counted_rows, input_envelope, input_functions, started_branch, write_module,
+    SAVED_STATE_BYTES, SCAN_REPLY_ADDRESS, STATE_ADDRESS, STATE_TABLES_ADDRESS, StateTableFixture,
+    TOKENS_ADDRESS, checked_in_module, compiled_guest, context, counted_rows, input_envelope,
+    input_functions, started_branch, write_module,
 };
 use meticulous::ResultExt as _;
-use nervix_wasm::SavedStateRejection;
+use nervix_wasm::{SavedStateRejection, WasmStateScanRequest};
 
 /// The checked-in module this test owns.
 const MODULE: &str = "branch-counter.wat";
@@ -32,6 +33,13 @@ fn branch_counter_wat() -> String {
         source_token_address,
         count_address,
     } = OutputEnvelope::current();
+    let StateTableFixture {
+        declaration_text,
+        declaration_len,
+        scan_reply_text,
+        scan_reply_len,
+        scan_count_address,
+    } = StateTableFixture::counters();
     let input_functions = input_functions();
     let rejected = SavedStateRejection::ApplicationState.code();
     format!(
@@ -52,6 +60,8 @@ fn branch_counter_wat() -> String {
   (global $base (mut i64) (i64.const 0))
   (global $read_ptr (mut i32) (i32.const {ENVELOPE_ADDRESS}))
   (data (i32.const {ENVELOPE_ADDRESS}) "{envelope_text}")
+  (data (i32.const {STATE_TABLES_ADDRESS}) "{declaration_text}")
+  (data (i32.const {SCAN_REPLY_ADDRESS}) "{scan_reply_text}")
 {input_functions}
   (func (export "nervix_process_batch") (param $ptr i32) (param i32) (result i32)
     (local $rows i32) (local $index i32) (local $tokens i32)
@@ -113,8 +123,13 @@ fn branch_counter_wat() -> String {
     i32.const 0 global.set $pending
     i32.const 0 global.set $next
     i32.const 0)
-  (func (export "nervix_describe_state") (result i32)
-    i32.const 0)
+  (func (export "nervix_state_tables") (result i32)
+    i32.const {STATE_TABLES_ADDRESS} global.set $read_ptr
+    i32.const {declaration_len})
+  (func (export "nervix_scan_state_table") (param $ptr i32) (param $len i32) (result i32)
+    i32.const {scan_count_address} global.get $count i64.store
+    i32.const {SCAN_REPLY_ADDRESS} global.set $read_ptr
+    i32.const {scan_reply_len})
 )
 "#
     )
@@ -222,6 +237,20 @@ async fn the_branch_counter_counts_its_branch_rows_and_restores_the_count() {
         .await
         .assured("an empty batch is processed");
     assert!(flushed.is_empty(), "an empty batch emits nothing");
+
+    let scan = restored
+        .scan_state_table_in_context(
+            &WasmStateScanRequest {
+                table: "counters".to_owned(),
+                position: None,
+                max_rows: 10,
+            },
+            context(),
+        )
+        .await
+        .assured("the branch counter scans its declared counters table");
+    assert!(!scan.arrow_ipc_batch.is_empty());
+    assert!(scan.next_position.is_none());
 }
 
 #[nervix_primitives::test]

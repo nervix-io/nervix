@@ -15,7 +15,8 @@ use nervix_models::{DecimalType, DecimalValue};
 use nervix_wasm_protocol::{
     AckSidecar, AckToken, AckTokenSet, BranchInit, DecimalDigits, Envelope, GuestSnapshot,
     MessageErrorSet, NackSet, OutputColumnRef, OutputRow, ProcessorField, ProcessorSchema,
-    ProcessorType, RoutedOutput, StateDescription, StateSection,
+    ProcessorType, RoutedOutput, StateScanReply, StateScanRequest, StateTableDeclaration,
+    StateTablesDeclaration,
 };
 
 use crate::{Arbitrary, Domain, Entropy};
@@ -84,6 +85,7 @@ impl<'a> WasmValues<'a> {
                 name: format!("field_{index}"),
                 ty,
                 optional: self.entropy().flag(),
+                sensitive: self.entropy().flag(),
             });
         }
         ProcessorSchema { name, fields }
@@ -230,17 +232,46 @@ impl<'a> WasmValues<'a> {
         }
     }
 
-    /// A state description of up to four sections, each a schema and opaque rows: the protocol
-    /// carries the rows as bytes, and only the host reads them as Arrow.
-    pub fn state_description(&mut self) -> StateDescription {
+    /// A state-tables declaration of up to four tables, each with its schema and change flags.
+    pub fn state_tables_declaration(&mut self) -> StateTablesDeclaration {
         let count = self.entropy().count(4);
-        let mut sections = Vec::with_capacity(count);
+        let mut tables = Vec::with_capacity(count);
         for _ in 0..count {
-            sections.push(StateSection {
+            tables.push(StateTableDeclaration {
                 schema: self.schema(),
-                arrow_ipc_batch: self.bytes(),
+                allows_delete: self.entropy().flag(),
+                allows_update: self.entropy().flag(),
             });
         }
-        StateDescription { sections }
+        StateTablesDeclaration { tables }
+    }
+
+    /// A bounded state-table scan request.
+    pub fn state_scan_request(&mut self) -> StateScanRequest {
+        let position = if self.entropy().flag() {
+            Some(self.bytes())
+        } else {
+            None
+        };
+        let max_rows = u32::try_from(self.entropy().boundary_biased(0..=u64::from(u32::MAX)))
+            .verified("the range ends at u32::MAX");
+        StateScanRequest {
+            table: self.arbitrary.name_text(),
+            position,
+            max_rows,
+        }
+    }
+
+    /// A bounded state-table scan reply.
+    pub fn state_scan_reply(&mut self) -> StateScanReply {
+        let next_position = if self.entropy().flag() {
+            Some(self.bytes())
+        } else {
+            None
+        };
+        StateScanReply {
+            arrow_ipc_batch: self.bytes(),
+            next_position,
+        }
     }
 }

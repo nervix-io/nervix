@@ -81,10 +81,8 @@ pub(super) fn observed_page(
             },
             counts,
             sections: encoded,
-            wasm: None,
         }],
         continuation: None,
-        wasm_binding: None,
     })
 }
 

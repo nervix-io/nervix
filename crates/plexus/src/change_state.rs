@@ -24,7 +24,7 @@ use crate::{
     lexer::{Identifier, Token, Word},
     parser_support::{ParseError, embedded, kw, tok, where_expression},
     semantic_program::{RouteClause, open_assignment, read_assignment_prefix},
-    show_processor_state::processor_state_head,
+    show_processor_state::changeable_processor_state_head,
     show_stream_state::materialized_state_head,
     state_inspection_clauses::state_table_ref,
     wait_limit::cancel_after_clause,
@@ -36,7 +36,7 @@ fn changed_node<'src>()
 -> impl Parser<'src, &'src [Token], StateTableTarget, extra::Err<ParseError<'src>>> + Clone {
     choice((
         materialized_state_head().map(StateTableTarget::MaterializedRelay),
-        processor_state_head().map(StateTableTarget::Processor),
+        changeable_processor_state_head().map(StateTableTarget::Processor),
     ))
 }
 

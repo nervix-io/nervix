@@ -2,9 +2,9 @@ use error_stack::Result;
 
 use crate::{
     context::{BranchContext, GuestContext, TimeoutHandle},
-    description::StateDescription,
     envelope::InputBatch,
     error::GuestError,
+    state_tables::{StateScanBatch, StateTableSpec},
 };
 
 /// Branch-local guest processor logic.
@@ -89,18 +89,32 @@ pub trait Processor: Sized {
         }
     }
 
-    /// Describes the processor's durable computation state for an operator's state inspection, as
-    /// named sections of typed rows built with [`StateDescription::add_section`].
+    /// Declares the state tables this processor exposes for inspection (and optionally changes).
     ///
-    /// The host calls this on a scratch instance it restored from the state the branch saved last
-    /// and discards afterwards, never on the instance that processes input, so describing state
-    /// cannot change, delay or fail the branch. An error is reported in the branch's entry of the
-    /// inspection, with its reason, and changes nothing else.
+    /// The declaration is fixed for a module version: the host calls `nervix_state_tables` on a
+    /// freshly instantiated scratch instance before committing any statement that binds the module.
+    /// The default declares no tables, leaving only the host-owned read-only `header` table.
+    fn state_tables() -> Vec<StateTableSpec> {
+        Vec::new()
+    }
+
+    /// Scans up to `max_rows` rows of `table`, continuing after the opaque `position` returned by
+    /// an earlier scan (or starting at the beginning when `position` is `None`).
     ///
-    /// Nervix treats a guest's state as sensitive, always: an inspection reports each section's
-    /// name, fields and their types, and row count, and never a value. The default describes no
-    /// state.
-    fn describe_state(&self) -> Result<StateDescription, GuestError> {
-        Ok(StateDescription::new())
+    /// The host calls this on a scratch instance restored from the branch's newest save in memory
+    /// and discards the instance afterwards, never on the live instance that processes input.
+    /// Return a [`StateScanBatch`] whose columns match the table's declared schema in order, with
+    /// the next opaque position (or `None` when the scan reached the end). The default refuses
+    /// every table name as unknown.
+    fn scan_state_table(
+        &self,
+        table: &str,
+        position: Option<&[u8]>,
+        max_rows: usize,
+    ) -> Result<StateScanBatch, GuestError> {
+        let _ = (position, max_rows);
+        Err(error_stack::Report::new(GuestError::UnknownStateTable {
+            table: table.to_string(),
+        }))
     }
 }
