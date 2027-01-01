@@ -1263,47 +1263,92 @@ stateful_entity_placement "${tmp_dir}/inferencer-unreadable.txt" \
         fail 'the stateful work counted as moved off while an inferencer unit stayed on the faulted owner'
     fi
 ) || exit 1
+
+# The milestone's look at the guest's saves: both branches, each in a partition of its own, with their
+# newest save on its owner's disk and on every replica the deployment assigns.
+# shellcheck source=wasm-state-records-controls.sh
+source "${chaos_dir}/tests/wasm-state-records-controls.sh"
 stateful_partitions=4
 CHAOS_REPLICA_COUNT=1
-jq -n '{outcome: "page", continuation: null, units: [range(0;4) | . as $unit | {wasm: {
-    checkpoints: {total: (if . == 0 or . == 2 then 1 else 0 end), failed: 0},
-    branches: (if . == 0 or . == 2 then [{branch: ($unit | tostring), recovery: null,
-        checkpoint: {generation: 1, published_revision: 7, persisted_revision: 7,
-                     replicas: [{node: "node-2", replicated_revision: 7}], latest_save_failed: false}}] else [] end)}}]}' \
-    >"${tmp_dir}/saves-copied.json"
-cp "${tmp_dir}/saves-copied.json" "${tmp_dir}/saves-current.json"
+copied_saves='[{"partition": 0, "branch_name": "beta", "published_revision": 7, "persisted_revision": 7, "confirmed_replicas": 1},
+    {"partition": 2, "branch_name": "alpha", "published_revision": 7, "persisted_revision": 7, "confirmed_replicas": 1}]'
+saves_answer="${tmp_dir}/saves-answer.json"
+saves_evidence="${tmp_dir}/saves-evidence.json"
+saves_status=0
 domain_cli_command() {
     [[ "$1" == 'SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON;' \
         && "${2:-}" == "${tmp_dir}/saves-evidence.stderr" ]] || return 1
-    jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/saves-current.json"
+    cat "${saves_answer}"
+    return "${saves_status}"
 }
-stateful_guest_saves_copied nervix-1 "${tmp_dir}/saves-evidence.json" \
+wasm_header_answer "${copied_saves}" >"${saves_answer}"
+stateful_guest_saves_copied nervix-1 "${saves_evidence}" \
     || fail 'the partition milestone refused two active units whose saves were copied'
-# Requires the milestone to refuse the copied saves changed by FILTER.
+# Requires the milestone to refuse the copied saves changed by SAVES, in an answer changed by ANSWER.
 expect_saves_not_copied() {
     local case_name="$1"
-    local filter="$2"
-    jq "${filter}" "${tmp_dir}/saves-copied.json" >"${tmp_dir}/saves-current.json"
-    if stateful_guest_saves_copied nervix-1 "${tmp_dir}/saves-evidence.json"; then
+    wasm_header_answer "$(jq -c "$2" <<<"${copied_saves}")" "${3:-.}" >"${saves_answer}"
+    if stateful_guest_saves_copied nervix-1 "${saves_evidence}"; then
         fail "the milestone accepted ${case_name}"
     fi
 }
-expect_saves_not_copied "a sibling save its replica does not hold yet" \
-    '.units[2].wasm.branches[0].checkpoint.replicas[0].replicated_revision = 6'
-expect_saves_not_copied 'a replica that has reported no copy' \
-    '.units[2].wasm.branches[0].checkpoint.replicas[0].replicated_revision = null'
-expect_saves_not_copied 'a save without its assigned replica' \
-    '.units[2].wasm.branches[0].checkpoint.replicas = []'
-expect_saves_not_copied "a save its owner's disk does not hold yet" \
-    '.units[0].wasm.branches[0].checkpoint.persisted_revision = 6'
-expect_saves_not_copied 'a branch that saved nothing' \
-    '.units[0].wasm.branches[0].checkpoint |= (.published_revision = null | .persisted_revision = null
-        | .replicas[0].replicated_revision = null)'
-expect_saves_not_copied 'a guest whose latest save failed' \
-    '.units[0].wasm.branches[0].checkpoint.latest_save_failed = true'
-expect_saves_not_copied 'a page that left branch entries unread' '.continuation = "unread-entries"'
-expect_saves_not_copied 'a refused state read' \
-    '{entity: .entity, outcome: "rejected", rejection: "owner_unavailable"}'
+expect_saves_not_copied 'a sibling save its replica does not hold yet' '.[1].confirmed_replicas = 0'
+expect_saves_not_copied 'a save without its assigned replica' '.[1] |= (.confirmed_replicas = 0 | .replica_count = 0)'
+expect_saves_not_copied "a save its owner's disk does not hold yet" '.[0].persisted_revision = 6'
+expect_saves_not_copied 'a branch that saved nothing' '.[0] |= del(.published_revision, .persisted_revision)'
+expect_saves_not_copied 'a guest whose latest save failed' '.[0].latest_save_failed = true'
+expect_saves_not_copied 'one branch alone' '.[:1]'
+expect_saves_not_copied 'both branches in one partition' '.[1].partition = 0'
+expect_saves_not_copied 'a table that left branches unread' . '.continuation = "more-branches"'
+# A refused read fails the command. It is sampled again, and the last good answer never stands in for it.
+wasm_header_answer "${copied_saves}" >"${saves_answer}"
+stateful_guest_saves_copied nervix-1 "${saves_evidence}" || fail 'the milestone refused copied saves'
+saves_status=1
+if stateful_guest_saves_copied nervix-1 "${saves_evidence}"; then
+    fail 'the milestone accepted a refused state read'
+fi
+saves_status=0
+check_unreadable_header_tables "${saves_answer}" stateful_guest_saves_copied nervix-1 "${saves_evidence}"
+stateful_partitions=1
+wasm_header_answer "$(jq -c '.[1].partition = 0' <<<"${copied_saves}")" >"${saves_answer}"
+stateful_guest_saves_copied nervix-1 "${saves_evidence}" \
+    || fail 'the milestone of an undivided processor refused copied saves'
+
+# The whole milestone, whose record the durability verdicts cite.
+(
+    phase() { :; }
+    wait_for() {
+        shift 2
+        "$@"
+    }
+    sleep() { :; }
+    epoch_ms() { printf '1000\n'; }
+    stateful_source_reached() { :; }
+    stateful_hold_after() { :; }
+    stateful_source_end() { printf '%s\n' "${stateful_milestone_records}"; }
+    stateful_load_running() { :; }
+    stateful_group_committed() { :; }
+    topic_end_offset() { printf '4\n'; }
+    stateful_profiles_at() { printf '[{"version": %s}]\n' "$1" >"$3.json"; }
+    domain_cli_command() {
+        case "$1" in
+            'SYNC DURABLE TO ALL REPLICAS CANCEL AFTER 60s;') printf 'every partition reached the level\n' ;;
+            'SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON;') cat "${saves_answer}" ;;
+            *) return 1 ;;
+        esac
+    }
+    node_hosts=(nervix-1 nervix-2 nervix-3)
+    stateful_milestone "${tmp_dir}/whole-milestone" || fail 'the milestone of a healthy cluster was refused'
+    jq -e '.source_records == 100 and .sync.level == "DURABLE TO ALL REPLICAS"
+        and .outputs == {chaos_unique_output: 4, chaos_window_output: 4, chaos_enriched_output: 4,
+                         chaos_counted_output: 4, chaos_inferred_output: 4}
+        and .materialized_profiles == [{version: 2}]
+        and (.wasm_saves | map([.branch_name, .partition, .published_revision, .persisted_revision,
+                                .confirmed_replicas, .replica_count, .latest_save_failed]))
+            == [["beta", 0, 7, 7, 1, 1, false], ["alpha", 0, 7, 7, 1, 1, false]]' \
+        "${tmp_dir}/whole-milestone/milestone.json" >/dev/null \
+        || fail "the milestone does not record what it saw: $(cat "${tmp_dir}/whole-milestone/milestone.json")"
+) || exit 1
 
 # The milestone's SYNC: the strictest level the deployment's replicas allow, the answer kept as
 # evidence, and a statement that did not reach its level.

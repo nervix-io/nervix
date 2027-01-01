@@ -94,7 +94,7 @@ Options:
                          work on node-1, node-2 or node-3 before the fault.
   --inspect-state        Read every state inspection family of the stateful graph, beside a
                          reorderer and a correlator, before, during and after a three-node
-                         owner-crash, and judge the owner and origin each report names.
+                         owner-crash, and judge the state each answer holds.
   --fill-data            Give the node of the lifetimes ingestors a small Data, fill it before a
                          three-node owner-crash and hold it full through the fault, so its sources
                          wait for room, then require them to read again.

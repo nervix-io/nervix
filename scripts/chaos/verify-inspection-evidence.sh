@@ -4,18 +4,14 @@ set -euo pipefail
 # Judges the state inspection evidence of a stateful run with --inspect-state. The evidence
 # directory holds context.json and, for each of the milestone, the outage, the failover and the
 # recovery, the observations state-inspection-observation.jq wrote under <phase>/reads; the
-# milestone, failover and recovery also hold the DESCRIBE placement (placement.json) and the live
-# incarnations DESCRIBE CLUSTER named (cluster.json) at that time.
+# failover and the recovery also hold the DESCRIBE placement (placement.json) at that time.
 #
-# Every answer must agree with itself. A state table carries its rows alone; a WASM page also names,
-# for each execution unit, the owner DESCRIBE names, as the node that served it in that node's live
-# incarnation, with the owner outside its replicas, and reads as live. A read of the outage is
-# refused as owner_unavailable, not_ready or deadline, or is answered by a live owner, never by the
-# killed one. After the fault, a relay profile, a deduplicator key, a guest checkpoint
-# and the rows the reorderer held at the milestone are still reported, the reorderer and the
-# correlator hold nothing their input never carried, the rows produced after recovery are held, and
-# the milestone's continuation goes on after the last key its page returned: it leaves out none of
-# the milestone's other keys and returns none of the page's keys again.
+# Every table must agree with itself. A read of the outage is answered, or is refused as
+# owner_unavailable, not_ready or deadline. After the fault, a relay profile, a deduplicator key, a
+# guest checkpoint and the rows the reorderer held at the milestone are still reported, the
+# reorderer and the correlator hold nothing their input never carried, the rows produced after
+# recovery are held, and the milestone's continuation goes on after the last key its page returned:
+# it leaves out none of the milestone's other keys and returns none of the page's keys again.
 #
 # Exit status: 0 when the evidence passes, 1 when it fails a check (the result lists every failure),
 # 2 when the evidence is incomplete or unreadable.
@@ -51,8 +47,7 @@ while (($# > 0)); do
 done
 [[ -n "${evidence}" && -n "${result}" ]] || { usage; exit 2; }
 
-for required in context.json milestone/placement.json milestone/cluster.json failover/placement.json \
-    failover/cluster.json recovered/placement.json recovered/cluster.json; do
+for required in context.json failover/placement.json recovered/placement.json; do
     [[ -s "${evidence}/${required}" ]] || unusable "missing ${required}"
 done
 
@@ -90,12 +85,8 @@ jq -n \
     --slurpfile outage "${work}/outage.json" \
     --slurpfile failover "${work}/failover.json" \
     --slurpfile recovered "${work}/recovered.json" \
-    --slurpfile milestone_placement "${evidence}/milestone/placement.json" \
     --slurpfile failover_placement "${evidence}/failover/placement.json" \
     --slurpfile recovered_placement "${evidence}/recovered/placement.json" \
-    --slurpfile milestone_incarnations "${evidence}/milestone/cluster.json" \
-    --slurpfile failover_incarnations "${evidence}/failover/cluster.json" \
-    --slurpfile recovered_incarnations "${evidence}/recovered/cluster.json" \
     '
     def families: ["relay", "deduplicator", "window", "reorderer", "correlator", "wasm", "inferencer"];
     def entity_name:
@@ -103,15 +94,6 @@ jq -n \
          window: "WINDOW PROCESSOR chaos_window", reorderer: "REORDERER chaos_reorderer",
          correlator: "CORRELATOR chaos_correlator", wasm: "WASM PROCESSOR chaos_counter",
          inferencer: "INFERENCER chaos_running"}[.];
-    def placed_owner($placement; $family; $unit):
-        ($placement[$family | entity_name]) as $entity
-        | if $entity == null then null
-          elif $unit == "single" then
-              (if ($entity.units | length) == 0 then $entity.owner else null end)
-          else
-              ($unit | ltrimstr("partition-") | tonumber) as $index
-              | ([$entity.units[] | select(.unit == $index) | .owner] | first // null)
-          end;
     # The owner of each execution unit of FAMILY, or of its only one.
     def placed_owners($placement; $family):
         $placement[$family | entity_name]
@@ -122,15 +104,13 @@ jq -n \
     def batch_pairs: [.[] | {branch: .branch_name, sequence}] | unique;
     def pair_text: map("\(.branch)/\(.sequence)") | join(", ");
     def outcome_text:
-        if .status == "page" then "a page"
-        elif .status == "table" then "a table"
+        if .status == "table" then "a table"
         else .status + (if .rejection != null then " as " + .rejection else "" end)
              + (if .error != null then ": " + .error else "" end) end;
-    def is_answered: .status == "page" or .status == "table";
 
-    # A flat state table agrees with itself: its rows match, every branch is one the
-    # graph created, and nothing it selected was left unread.
-    def page_failures:
+    # A state table agrees with itself: its rows match, every branch is one the graph created, and
+    # nothing it selected was left unread.
+    def table_failures:
         read_label as $label
         | if .status != "table" then ["the \($label) was \(outcome_text)"]
           else
@@ -141,32 +121,6 @@ jq -n \
               (if .continuation != null
                then "the \($label) left selected state unread" else empty end) ]
           end;
-
-    # Each unit is served by the owner DESCRIBE names, in that node`s live incarnation, with its owner
-    # outside its replicas, never by KILLED, and with a stage that describes what it read.
-    def owner_failures($placement; $incarnations; $killed):
-        . as $observation | read_label as $label
-        | [ .units[] as $unit
-            | placed_owner($placement; $observation.family; $unit.unit) as $placed
-            | (if $placed == null then "the \($label) unit \($unit.unit) has no owner in DESCRIBE"
-               elif $unit.owner != $placed
-               then "the \($label) unit \($unit.unit) names \($unit.owner) as its owner where DESCRIBE names \($placed)"
-               else empty end),
-              (if $unit.origin.node != $unit.owner
-               then "the \($label) unit \($unit.unit) was served by \($unit.origin.node), not by its owner \($unit.owner)"
-               else empty end),
-              (if ($incarnations[$unit.origin.node] // null) != $unit.origin.incarnation
-               then "the \($label) unit \($unit.unit) names incarnation \($unit.origin.incarnation) of \($unit.origin.node), whose live incarnation is \($incarnations[$unit.origin.node] // "unknown")"
-               else empty end),
-              (if any($unit.replicas[]; . == $unit.owner)
-               then "the \($label) unit \($unit.unit) lists its owner among its replicas" else empty end),
-              (if $killed != null and ($unit.owner == $killed or $unit.origin.node == $killed)
-               then "the \($label) unit \($unit.unit) names the killed node \($killed)" else empty end),
-              (if $observation.family == "relay" then
-                   (if $unit.origin.stage == "live" or $unit.origin.stage == "stored" then empty
-                    else "the \($label) unit \($unit.unit) has the read stage \($unit.origin.stage | tojson)" end)
-               elif $unit.origin.stage == "live" then empty
-               else "the \($label) unit \($unit.unit) reports a \($unit.origin.stage | tojson) read of running state" end) ];
 
     def profile_failures($version):
         read_label as $label | . as $observation
@@ -213,7 +167,7 @@ jq -n \
         | [ (if ($missing | length) > 0 then "the \($label) does not hold \($missing | pair_text) in \($section)" else empty end),
             (if ($foreign | length) > 0 then "the \($label) holds \($foreign | pair_text) in \($section), which its input never carried" else empty end) ];
 
-    # What a page must report of the graph`s state. At the milestone the state is known exactly; after
+    # What a table must report of the graph`s state. At the milestone the state is known exactly; after
     # the fault, what the milestone made durable must remain and the held rows must come from the input.
     # The one state replica follows what the reorderer and the correlator hold, so the server that
     # took either over still holds every row of the milestone. A planned move after that cuts them, so
@@ -226,7 +180,7 @@ jq -n \
           then held_failures($section; $carried; $carried)
           else held_failures($section; $context.batches.recovered; $carried) end;
     def content_failures($context; $milestone_reads; $stage):
-        if (is_answered | not) then []
+        if .status != "table" then []
           elif .family == "relay" then profile_failures($context.profile_milestone)
           elif .family == "deduplicator" then
               if $stage == "milestone" then branch_failures("keys"; "remembered key")
@@ -267,73 +221,41 @@ jq -n \
       as $missing
     | if ($missing | length) > 0 then {verdict: "unusable", missing: $missing, failures: []}
       else
-        [ # The milestone: the owner the run placed the state on serves exact, known state.
+        [ # The milestone: every family is answered with exact, known state.
           (families[] as $family
            | $milestone_reads[$family]
-           | page_failures
-             + (if is_answered then
-                   (if .status == "page" then
-                       owner_failures($milestone_placement[0]; $milestone_incarnations[0]; null)
-                       + [ .units[] | select(.owner != $context.state_owner)
-                           | "the milestone read of \($family) unit \(.unit) names \(.owner), not the state owner \($context.state_owner)" ]
-                    else [] end)
-                   + content_failures($context; $milestone_reads; "milestone")
-                else [] end)
+           | table_failures + content_failures($context; $milestone_reads; "milestone")
            | .[]),
           (if $first_page.status != "table" or $first_page.continuation == null
            then "the first page of two deduplicator keys at the milestone carried no continuation" else empty end),
-          # The outage: a typed refusal, or an answer a live owner served.
+          # The outage: a typed refusal, or an answer.
           (families[] as $family
            | reads_of($outage[0]; $family; "outage")[0]
            | if .status == "rejected" then
                  (if (.rejection | allowed_refusal) then empty
                   else "the outage read of \($family) was refused as \(.rejection), not as owner_unavailable, not_ready or deadline" end)
-             elif is_answered then
-                 (page_failures
-                  + (if .status == "page" then owner_failures($failover_placement[0]; $failover_incarnations[0]; $context.killed) else [] end)) | .[]
-             else "the outage read of \($family) was \(outcome_text)" end),
+             else table_failures[] end),
           # The failover: refusals until the survivors serve the state, then the new owner answers.
           (families[] as $family
            | reads_of($failover[0]; $family; "failover") as $attempts
-           | ($attempts[-1]) as $final
            | ([$attempts[:-1][] | select(.status != "rejected" or (.rejection | allowed_refusal | not))
-               | "a failover read of \($family) before its page was \(outcome_text)"] | .[]),
-             ($final
-              | page_failures
-                + (if is_answered then
-                      (if .status == "page" then owner_failures($failover_placement[0]; $failover_incarnations[0]; $context.killed) else [] end)
-                      + content_failures($context; $milestone_reads; "failover")
-                   else [] end)
+               | "a failover read of \($family) before its table was \(outcome_text)"] | .[]),
+             ($attempts[-1]
+              | table_failures + content_failures($context; $milestone_reads; "failover")
               | .[])),
           # The recovery: the current owner answers and still reports the durable state.
           (families[] as $family
            | reads_of($recovered[0]; $family; "recovered")[0]
-           | page_failures
-             + (if is_answered then
-                   (if .status == "page" then owner_failures($recovered_placement[0]; $recovered_incarnations[0]; null) else [] end)
-                   + content_failures($context; $milestone_reads; "recovered")
-                else [] end)
+           | table_failures + content_failures($context; $milestone_reads; "recovered")
            | .[]),
           (if $resumed == null then "the milestone continuation was not resumed after recovery"
            else $resumed
-             | (page_failures + (if is_answered then resumed_failures($milestone_reads.deduplicator; $first_page) else [] end))
+             | (table_failures
+                + (if .status == "table" then resumed_failures($milestone_reads.deduplicator; $first_page) else [] end))
              | .[] end) ]
         as $failures
         | {verdict: (if ($failures | length) == 0 then "pass" else "fail" end),
            state_owner: $context.state_owner,
-           killed: $context.killed,
-           owners: {
-             milestone: (reduce families[] as $family ({}; .[$family] = ([$milestone_reads[$family].units[]?.owner] | unique))),
-             failover: (reduce families[] as $family ({};
-                 .[$family] = ([reads_of($failover[0]; $family; "failover")[-1].units[]?.owner] | unique))),
-             recovered: (reduce families[] as $family ({};
-                 .[$family] = ([reads_of($recovered[0]; $family; "recovered")[0].units[]?.owner] | unique)))},
-           stages: {
-             milestone: (reduce families[] as $family ({}; .[$family] = ([$milestone_reads[$family].units[]?.origin.stage] | unique))),
-             failover: (reduce families[] as $family ({};
-                 .[$family] = ([reads_of($failover[0]; $family; "failover")[-1].units[]?.origin.stage] | unique))),
-             recovered: (reduce families[] as $family ({};
-                 .[$family] = ([reads_of($recovered[0]; $family; "recovered")[0].units[]?.origin.stage] | unique)))},
            outage: (reduce families[] as $family ({};
                .[$family] = (reads_of($outage[0]; $family; "outage")[0] | {status, rejection}))),
            failover_refusals: (reduce families[] as $family ({};
