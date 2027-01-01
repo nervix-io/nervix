@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use admitted_connection::AdmittingListener;
-use ahash::{HashMap, HashMapExt, HashSet, RandomState};
+use ahash::{HashSet, RandomState};
 use authentication::{AuthenticationSalts, prepare_user_record};
 use automatic_schedule::AutomaticSchedulePublication;
 use background_task::{
@@ -94,7 +94,7 @@ use nervix_interconnect::{
     Transport, TransportIdentity,
 };
 use nervix_models::{
-    DomainName, DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, PhysicalMemory, UserName,
+    DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, PhysicalMemory, UserName,
 };
 use nervix_primitives::{
     collections::DashMap,
