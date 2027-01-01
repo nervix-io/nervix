@@ -690,6 +690,8 @@ pub enum Identifier {
     TlsAllowInsecureConnection,
     TlsCaFile,
     ApiKeyFile,
+    BearerTokenFile,
+    PasswordFile,
     TlsCertFile,
     TlsClientCaFile,
     TlsHostnameVerificationEnabled,
