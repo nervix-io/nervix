@@ -93,6 +93,7 @@ impl TestBranchPartition {
     }
 
     /// The same for the table of an owner that took the partition over, and began with `start`.
+    #[cfg(test)]
     pub(in crate::runtime) fn replace_recovered(
         &self,
         start: BranchTableStart,
@@ -209,6 +210,7 @@ pub(in crate::runtime) fn test_table_start() -> BranchTableStart {
 
 /// What an owner began with that took a test partition over when the domain's time was `at`. The
 /// copy of the registry it went on from was made at `revision`.
+#[cfg(test)]
 pub(in crate::runtime) fn recovered_table_start(revision: u64, at: Timestamp) -> BranchTableStart {
     BranchTableStart {
         lineage: nervix_models::CheckpointLineage::new(2),
@@ -217,6 +219,7 @@ pub(in crate::runtime) fn recovered_table_start(revision: u64, at: Timestamp) ->
     }
 }
 
+#[cfg(test)]
 impl OwnersTable {
     /// The same table of an owner that began with `start`.
     pub(super) fn of_owner_begun_with(self, start: BranchTableStart) -> Self {
