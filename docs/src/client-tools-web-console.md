@@ -116,6 +116,11 @@ of the password, never persisted across page reloads or browser storage, and nev
 autocomplete requests. Error diagnostics redact password spans or omit the source excerpt when the
 password boundary cannot be recovered.
 
+Use **Sign out** in the top bar to end the console's authenticated session explicitly. Signing out
+or losing authentication returns the page to the sign-in form, closes any open subscription tabs,
+dialogs, and the Users panel, discards transient drafts and sensitive form values, and never
+restores a former account's views or transfers pending operations to a different login.
+
 ## Layout
 
 The console is one screen with three regions:
@@ -128,8 +133,8 @@ The console is one screen with three regions:
 - the **REPL** below it, which also hosts any relay subscriptions you open
 
 The top bar carries the websocket connection state, the node panel, the global **Create** menu, the
-**Labels** button, the **Backups** button, the domain lifecycle button, the selected clock state,
-and the theme picker. The
+**Users** button, the **Labels** button, the **Backups** button, the domain lifecycle button, the
+selected clock state, the **Sign out** button, and the theme picker. The
 clock panel below the domain selector shows the selected domain's clock in detail.
 
 ### Following cluster events
@@ -1014,6 +1019,75 @@ The editor keeps the entity it opened on, in that entity's domain: selecting ano
 console does not move it, not even to an entity with the same name there. Closing the editor keeps
 an unsaved edit, and the top bar's **Labels** button reopens it as you left it; opening the labels
 of an entity from the sidebar or the graph starts an edit of that entity.
+
+## Managing Cluster Users
+
+The top bar's **Users** button opens the cluster-level **Users** panel inline above the REPL, so
+you can manage cluster logins before selecting a domain while keeping both the selected domain and
+the Plexus command editor available. The panel uses only the Plexus user commands and their typed
+results — it introduces no separate administration API or authorization service — so every change
+appears identically in `nervix-cli` and in other connected console sessions.
+
+### Directory, Identity, And Inspection
+
+Opening the panel reads the signed-in account with `SHOW CURRENT USER`, loads a bounded keyset
+page of canonical login names and `Enabled`/`Disabled` access statuses with
+`SHOW USERS LIMIT <n> [AFTER <name>]`, and inspects the selected account with `DESCRIBE USER` and
+`SHOW CREATE USER`. The directory marks your own signed-in login with **You** and offers **Page
+size**, **First**, **Previous**, and **Next** controls for bounded keyset paging. Selecting an
+account displays its access status, labels, and redacted creation template
+(`CREATE USER <name> WITH PASSWORD <redacted>`).
+
+The panel refreshes when opened, when you select **Refresh**, when the session reconnects to a
+leader, and when a user change completes from the panel, the **Create user** dialog, the **Edit
+labels** dialog, or the REPL. If another operator deletes or changes the account you were viewing,
+selecting or acting on it reports the missing target and refreshes the directory.
+
+While a session holds an attached transaction, user writes cannot run because cluster accounts are
+managed outside transactions. The panel displays a notice explaining the restriction and disables
+write actions while keeping directory browsing and account inspection available.
+
+### Creating, Labelling, Changing Passwords, Suspending, And Deleting
+
+From the panel toolbar and selected-account view you can:
+
+- open the existing **Create user** form (**Create user**) and **Edit labels** dialog (**Edit
+  labels**) directly for the selected account;
+- change an account's password (**Change password**), which runs `ALTER USER <name> SET PASSWORD`;
+- suspend or restore login access (**Disable login** / **Enable login**), which runs
+  `ALTER USER <name> DISABLE` or `ALTER USER <name> ENABLE`;
+- permanently remove an account (**Delete permanently**), which runs `DELETE USER <name>`.
+
+Before confirming a password change, suspension, enable, or permanent deletion, the panel displays
+the target login, the session impact (ending all open sessions for the affected login as servers
+apply the change, while leaving unrelated accounts connected), and the canonical Plexus preview.
+**Disable login** is explicitly described as temporary suspension that preserves the account's
+identity, password, and labels; **Delete permanently** is contrasted as permanent removal whose
+name, if recreated later, is a separate identity. You cannot disable or delete your own active
+login: the panel disables those controls with an explanation when your own login is selected, and
+the server enforces the same rule authoritatively for every client.
+
+Password inputs are masked fields, previews display `ALTER USER <name> SET PASSWORD '********';`,
+and sensitive values are cleared and zeroized on cancellation, completion, refusal, panel closure,
+and loss of authentication. Pending passwords stay strictly transient in memory and are never
+written to browser storage, URLs, command history, notices, or retry records.
+
+### Failover, Sign-Out, And Outcome Recovery
+
+Every Users panel write submits through the console's durable command path under one
+`CommandExecutionReference`, keeping that reference across reconnects and leader changes and never
+silently submitting a second mutation. Outcomes distinguish completed, unchanged, refused, and
+uncertain results. If a second operator changes your password or disables your login while your
+tab is open, your session ends and returns to the sign-in form with stale account views, tabs, and
+drafts cleared, while tabs signed in as other accounts remain usable.
+
+If authentication ends while a mutation's outcome is still uncertain — for example, a
+self-password change whose reply was lost before the server ended the superseded session — the
+sign-in screen displays the original execution reference without retaining the password. Signing in
+as a different login never restores the previous account's tabs or recovers that command (the
+server refuses cross-owner recovery). Signing back in as the same account with the new credentials
+and opening **Recover outcome** in the Users panel lets you inspect and recover the original
+command's recorded outcome under its execution reference.
 
 ## Inspecting a transaction
 

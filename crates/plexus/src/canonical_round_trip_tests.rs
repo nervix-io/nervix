@@ -555,6 +555,71 @@ fn every_statement_form_round_trips_canonically() {
     }
 }
 
+/// Every state-table target and processor kind that `ShowProcessorState` and `ChangeState` can
+/// generate in `Domain::Plexus` round-trips canonically through both grammars on every run, so a
+/// mismatch between the generator and the parser fails deterministically rather than waiting for
+/// random Bolero draws.
+#[test]
+fn every_generated_state_table_target_round_trips_canonically() {
+    use std::collections::BTreeSet;
+
+    let label = |kind: nervix_models::ModelKind| format!("{kind:?}");
+    let mut show_kinds = BTreeSet::new();
+    let mut change_kinds = BTreeSet::new();
+    let mut saw_delete = false;
+    let mut saw_update = false;
+
+    for seed in 0..256 {
+        let bytes = sweep_bytes(seed);
+
+        let mut arbitrary = Arbitrary::new(&bytes, Domain::Plexus);
+        let statement = arbitrary.statement_of(StatementVariant::ShowProcessorState);
+        if let Statement::ShowProcessorState(ref show) = statement {
+            show_kinds.insert(label(show.processor.model_kind()));
+        }
+        assert_statement_round_trips(&ClientStatement::Server(statement));
+
+        let mut arbitrary = Arbitrary::new(&bytes, Domain::Plexus);
+        let statement = arbitrary.statement_of(StatementVariant::ChangeState);
+        if let Statement::ChangeState(ref change) = statement {
+            change_kinds.insert(label(change.target.model_kind()));
+            match change.change {
+                nervix_models::StateRowChange::Delete => saw_delete = true,
+                nervix_models::StateRowChange::Update(_) => saw_update = true,
+            }
+        }
+        assert_statement_round_trips(&ClientStatement::Server(statement));
+    }
+
+    let expected_show: BTreeSet<String> = [
+        nervix_models::ModelKind::Reorderer,
+        nervix_models::ModelKind::Correlator,
+        nervix_models::ModelKind::Deduplicator,
+        nervix_models::ModelKind::WindowProcessor,
+        nervix_models::ModelKind::Inferencer,
+        nervix_models::ModelKind::WasmProcessor,
+    ]
+    .into_iter()
+    .map(label)
+    .collect();
+    let expected_change: BTreeSet<String> = [
+        nervix_models::ModelKind::Relay,
+        nervix_models::ModelKind::Reorderer,
+        nervix_models::ModelKind::Correlator,
+        nervix_models::ModelKind::Deduplicator,
+        nervix_models::ModelKind::WindowProcessor,
+        nervix_models::ModelKind::Inferencer,
+    ]
+    .into_iter()
+    .map(label)
+    .collect();
+
+    assert_eq!(show_kinds, expected_show);
+    assert_eq!(change_kinds, expected_change);
+    assert!(saw_delete, "sweep must reach DELETE state changes");
+    assert!(saw_update, "sweep must reach UPDATE state changes");
+}
+
 /// Every region that ends at a keyword a builtin or a field scope also spells reads the call or the
 /// field back as itself, whether it was written in parentheses or not: canonical Plexus writes it
 /// without them. A clause that goes straight on with an expression still begins at its keyword

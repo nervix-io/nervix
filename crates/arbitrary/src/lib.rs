@@ -76,9 +76,10 @@ pub enum Domain {
     /// This excludes vocabulary states Plexus has no spelling for: a negative or non-finite numeric
     /// literal (a negative number is written as a negation of its magnitude), an empty array or a
     /// `CASE` without a `WHEN`, a fixed-length array longer than Arrow carries, a `DROP` of a kind
-    /// Plexus cannot drop, a batching HTTP emitter, a correlator filter, a relay named `message` or
-    /// `branch`, a placement member named like an `ALTER` operation keyword, and a Postgres update
-    /// whose conflict target includes every mapped column.
+    /// Plexus cannot drop, a `DELETE` or `UPDATE` of a WASM processor's state table, a batching
+    /// HTTP emitter, a correlator filter, a relay named `message` or `branch`, a placement member
+    /// named like an `ALTER` operation keyword, and a Postgres update whose conflict target
+    /// includes every mapped column.
     Plexus,
     /// Every value the vocabulary types hold, including the states Plexus cannot spell. Stored and
     /// archived forms carry these, so their round trips draw from this domain.
@@ -680,5 +681,88 @@ mod tests {
                 assert!(!matches!(relay.as_str(), "message" | "branch"), "{relay}");
             }
         }
+    }
+
+    #[test]
+    fn change_state_in_plexus_domain_excludes_wasm_processors_while_show_and_vocabulary_keep_them()
+    {
+        use std::collections::BTreeSet;
+
+        use nervix_models::{ModelKind, Statement};
+
+        let label = |kind: ModelKind| format!("{kind:?}");
+        let mut show_kinds = BTreeSet::new();
+        let mut plexus_change_kinds = BTreeSet::new();
+        let mut vocabulary_change_kinds = BTreeSet::new();
+        let mut wire_target_kinds = BTreeSet::new();
+
+        for kind_byte in 0..=u8::MAX {
+            let show_bytes = [kind_byte, 0, 0, 0, 0, 0, 0, 0];
+            let mut plexus_show = Arbitrary::new(&show_bytes, Domain::Plexus);
+            let Statement::ShowProcessorState(show) =
+                plexus_show.statement_of(StatementVariant::ShowProcessorState)
+            else {
+                panic!("expected ShowProcessorState");
+            };
+            show_kinds.insert(label(show.processor.model_kind()));
+
+            for flag in [0u8, 1u8] {
+                let bytes = [flag, kind_byte, 0, 0, 0, 0, 0, 0];
+
+                let mut plexus_change = Arbitrary::new(&bytes, Domain::Plexus);
+                let Statement::ChangeState(change) =
+                    plexus_change.statement_of(StatementVariant::ChangeState)
+                else {
+                    panic!("expected ChangeState");
+                };
+                assert_ne!(
+                    change.target.model_kind(),
+                    ModelKind::WasmProcessor,
+                    "Domain::Plexus ChangeState must not emit WasmProcessor: {change:?}"
+                );
+                plexus_change_kinds.insert(label(change.target.model_kind()));
+
+                let mut vocab_change = Arbitrary::new(&bytes, Domain::Vocabulary);
+                let Statement::ChangeState(vocab_stmt) =
+                    vocab_change.statement_of(StatementVariant::ChangeState)
+                else {
+                    panic!("expected ChangeState");
+                };
+                vocabulary_change_kinds.insert(label(vocab_stmt.target.model_kind()));
+
+                let mut wire_target = Arbitrary::new(&bytes, Domain::Vocabulary);
+                wire_target_kinds.insert(label(wire_target.state_table_target().model_kind()));
+            }
+        }
+
+        let all_processors: BTreeSet<String> = [
+            ModelKind::Reorderer,
+            ModelKind::Correlator,
+            ModelKind::Deduplicator,
+            ModelKind::WindowProcessor,
+            ModelKind::Inferencer,
+            ModelKind::WasmProcessor,
+        ]
+        .into_iter()
+        .map(label)
+        .collect();
+        let plexus_changeable: BTreeSet<String> = [
+            ModelKind::Relay,
+            ModelKind::Reorderer,
+            ModelKind::Correlator,
+            ModelKind::Deduplicator,
+            ModelKind::WindowProcessor,
+            ModelKind::Inferencer,
+        ]
+        .into_iter()
+        .map(label)
+        .collect();
+        let mut all_targets = all_processors.clone();
+        all_targets.insert(label(ModelKind::Relay));
+
+        assert_eq!(show_kinds, all_processors);
+        assert_eq!(plexus_change_kinds, plexus_changeable);
+        assert_eq!(vocabulary_change_kinds, all_targets);
+        assert_eq!(wire_target_kinds, all_targets);
     }
 }

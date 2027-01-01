@@ -511,7 +511,11 @@ pub(crate) fn unknown_column_detail(
 mod tests {
     use std::num::NonZeroU16;
 
-    use nervix_models::{CreateSchema, DecimalType, Float64Literal, ParametrizerName, SchemaName};
+    use nervix_client_wire::{StateInspection, StateInspectionResult, StateTablePage};
+    use nervix_models::{
+        CreateSchema, DecimalType, DomainName, DomainNodeRef, Float64Literal, ParametrizerName,
+        ProcessorStateSection, SchemaName, WasmProcessorName,
+    };
 
     use super::*;
 
@@ -909,6 +913,45 @@ mod tests {
                 .map(|c| c.display_name())
                 .collect::<Vec<_>>(),
             vec!["state.txn_id"]
+        );
+    }
+
+    /// The chaos suite waits for a guest's saves by the columns of the `header` table. Its own tests
+    /// need no server and answer from a copy of those columns.
+    #[test]
+    fn the_chaos_suite_knows_the_columns_of_a_wasm_header_table() {
+        let answer = StateInspection {
+            entity: DomainNodeRef::node_in(
+                DomainName::parse("chaos_baseline").assured("valid name"),
+                ModelKind::WasmProcessor,
+                WasmProcessorName::parse("chaos_counter").assured("valid name"),
+            )
+            .into(),
+            result: StateInspectionResult::Table(StateTablePage {
+                table: FieldName::parse("header").assured("valid name"),
+                columns: state_table_columns(
+                    true,
+                    &[field("branch_name", ParseAsType::String)],
+                    &ProcessorStateSection::wasm_header_fields(),
+                    None,
+                ),
+                frames: Vec::new(),
+                rows: 0,
+                continuation: None,
+                branch_failures: Vec::new(),
+            }),
+        };
+        let answer: JsonValue =
+            serde_json::from_str(&answer.to_json()).assured("a state table renders JSON");
+        let copied: JsonValue = serde_json::from_str(include_str!(
+            "../../../scripts/chaos/tests/wasm-state-header-columns.json"
+        ))
+        .assured("the copied columns are JSON");
+        let columns = &answer["columns"];
+        assert_eq!(
+            columns, &copied,
+            "put these columns into scripts/chaos/tests/wasm-state-header-columns.json, correct \
+             what reads the former ones and run scripts/chaos/tests/self-test.sh: {columns:#}"
         );
     }
 

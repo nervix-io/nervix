@@ -1662,6 +1662,7 @@ impl Runtime {
                 DynamicExecutionUpdate::Processor
                 | DynamicExecutionUpdate::WasmStateReset { .. }
                 | DynamicExecutionUpdate::VhostTlsVersion
+                | DynamicExecutionUpdate::ClientMountVersion { .. }
                 | DynamicExecutionUpdate::PartitionTransitionRetired { .. } => {}
             }
         }
@@ -1847,6 +1848,7 @@ impl Runtime {
             !matches!(
                 update,
                 DynamicExecutionUpdate::WasmStateReset { .. }
+                    | DynamicExecutionUpdate::ClientMountVersion { .. }
                     | DynamicExecutionUpdate::PartitionTransitionRetired { .. }
             )
         }) {
@@ -1906,6 +1908,10 @@ impl Runtime {
                 // Endpoint routing reads only a VHOST's hostnames. The certificate belongs to the
                 // HTTPS listener, which installs it from the same admitted state on every node.
                 DynamicExecutionUpdate::VhostTlsVersion => {}
+                DynamicExecutionUpdate::ClientMountVersion { client } => {
+                    Box::pin(self.reload_emitters_for_client_mount(domain, desired, client))
+                        .await?;
+                }
                 DynamicExecutionUpdate::PartitionTransitionRetired { node } => {
                     Box::pin(self.retire_partition_transition(domain, node, desired)).await;
                 }
@@ -1933,6 +1939,53 @@ impl Runtime {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Reloads every locally running emitter unit in `domain` that connects through `client` with
+    /// the freshly resolved start plan from `desired`, waiting for all affected units concurrently
+    /// so in-flight writes finish under their original identity before the new mount takes effect.
+    async fn reload_emitters_for_client_mount(
+        &self,
+        domain: &DomainName,
+        desired: &ExecutionRevision,
+        client: &ClientName,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let build = || RuntimeError::build_domain_execution(domain);
+        let mut targets = Vec::new();
+        if let Some(execution) = self.inner.executions.get(domain) {
+            for (owner, task) in &execution.emitter_tasks {
+                let emitter_name = EmitterName::from(&owner.node.identifier);
+                let Some(emitter_plan) = desired.emitters.emitter(&emitter_name) else {
+                    continue;
+                };
+                if !emitter_plan.connector.references_client(client) {
+                    continue;
+                }
+                let resolved = self
+                    .resolve_emitter_start_plan(domain, emitter_plan, owner.unit)
+                    .change_context_lazy(build)?;
+                targets.push((
+                    emitter_name,
+                    task.commands.clone(),
+                    task.client_stop.clone(),
+                    resolved,
+                ));
+            }
+        }
+        let mut pending = futures_util::stream::FuturesUnordered::new();
+        for (emitter, commands, client_stop, plan) in targets {
+            pending.push(async move {
+                let result =
+                    ScheduledEmitterTask::reload_client(&commands, &client_stop, plan).await;
+                (emitter, result)
+            });
+        }
+        while let Some((emitter, result)) = futures_util::StreamExt::next(&mut pending).await {
+            result
+                .change_context_lazy(|| ExecutionBuildError::ReconfigureEmitterClient { emitter })
+                .change_context_lazy(build)?;
         }
         Ok(())
     }

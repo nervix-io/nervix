@@ -2,12 +2,12 @@
 set -euo pipefail
 
 # Self-test of the stateful scenario's state inspection (--inspect-state): the option checks, the
-# observation normalizer on a page, a typed refusal and a transcript without an answer, and every
-# verdict of verify-inspection-evidence.sh on passing evidence and on each way a report can name
-# the wrong owner, the wrong process or the killed node, describe running state as stored, lose
-# durable state, hold rows its input never carried, or go on from a continuation anywhere but after
-# the keys its page returned. Last, the reads themselves through the production CLI requests, which
-# must take each answer from the CLI's stdout however its stderr interleaves with it.
+# observation normalizer on a table, a typed refusal and a transcript without an answer, and every
+# verdict of verify-inspection-evidence.sh on passing evidence and on each way an answer can be
+# refused without a typed reason, lose durable state, hold rows its input never carried, or go on
+# from a continuation anywhere but after the keys its page returned. Last, the reads themselves
+# through the production CLI requests, which must take each answer from the CLI's stdout however its
+# stderr interleaves with it.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 verifier="${chaos_dir}/verify-inspection-evidence.sh"
@@ -15,6 +15,8 @@ normalizer="${chaos_dir}/state-inspection-observation.jq"
 fixture="${chaos_dir}/tests/state-inspection-fixture.jq"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
+# shellcheck source=wasm-state-records-controls.sh
+source "${chaos_dir}/tests/wasm-state-records-controls.sh"
 
 fail() {
     printf 'state inspection self-test failed: %s\n' "$*" >&2
@@ -56,45 +58,42 @@ rows_for() {
     jq -nc --arg family "${family}" --arg stage "${stage}" \
         --slurpfile held "${tmp_dir}/held.ndjson" --slurpfile recovered "${tmp_dir}/recovered.ndjson" '
         def branches: ("alpha", "beta");
-        def held_rows($section; $records):
-            [$records[] | {section: $section, branch: .branch_name,
-                           fields: {event_id, branch_name, sequence, received_at: 1}}];
+        def held_rows($records):
+            [$records[] | {branch: .branch_name, fields: {event_id, branch_name, sequence, received_at: 1}}];
         if $family == "relay" then
-            [branches as $branch | {section: "record", branch: $branch,
+            [branches as $branch | {branch: $branch,
               fields: {branch_name: $branch, profile_version: (if $stage == "milestone" then 2 else 3 end)}}]
         elif $family == "deduplicator" then
             [branches as $branch | (if $stage == "milestone" then ["key-1", "key-2"] else ["key-1", "key-2", "key-3"] end)[]
-             | {section: "keys", branch: $branch, fields: {dedup_key: ., seen_at: 1}}]
+             | {branch: $branch, fields: {dedup_key: ., seen_at: 1}}]
         elif $family == "window" then
             [branches as $branch | (if $stage == "milestone" then [49, 51] else [] end)[]
-             | {section: "rows", branch: $branch, fields: {branch_name: $branch, sequence: .}}]
-        elif $family == "reorderer" then
-            held_rows("pending"; if $stage == "recovered" then $held + $recovered else $held end)
-        elif $family == "correlator" then
-            held_rows("left"; if $stage == "recovered" then $held + $recovered else $held end)
+             | {branch: $branch, fields: {branch_name: $branch, sequence: .}}]
+        elif $family == "reorderer" or $family == "correlator" then
+            held_rows(if $stage == "recovered" then $held + $recovered else $held end)
         elif $family == "wasm" then
-            [branches as $branch | {section: "header", branch: $branch,
-              fields: {default_generation: 1, generation: 1, published_revision: 5, persisted_revision: 5,
-                       replicated_revisions: "node-2:5", latest_save_failed: false}}]
+            [branches as $branch | {branch: $branch,
+              fields: {published_revision: 5, persisted_revision: 5, confirmed_replicas: 1}}]
         elif $family == "inferencer" then
-            [branches as $branch | {section: "header", branch: $branch, fields: {branch_name: $branch}}]
+            [branches as $branch | {branch: $branch, fields: {branch_name: $branch}}]
         else [] end'
 }
 
-# The answer of FAMILY at STAGE, one unit owned and served by OWNER in INCARNATION at STAGE_LABEL.
+# The answer of FAMILY at STAGE.
 spec_for() {
     local family="$1"
     local stage="$2"
-    local owner="$3"
-    local incarnation="$4"
-    local replicas="$5"
-    local stage_label="${6:-live}"
-    jq -nc --arg family "${family}" --arg owner "${owner}" --argjson incarnation "${incarnation}" \
-        --argjson replicas "${replicas}" --arg stage "${stage_label}" --argjson rows "$(rows_for "${family}" "${stage}")" '
-        {family: $family,
-         units: [{unit: "single", owner: $owner, replicas: $replicas,
-                  origin: {node: $owner, incarnation: $incarnation, stage: $stage}, rows: $rows}
-                 + (if $family == "wasm" then {wasm: {total: 2, failed: 0, checkpoints: [5, 6]}} else {} end)]}'
+    jq -nc --arg family "${family}" --argjson rows "$(rows_for "${family}" "${stage}")" '{family: $family, rows: $rows}'
+}
+
+# Prints the document the CLI prints for SPEC.
+answer_for() {
+    local spec="$1"
+    if jq -e '.family == "wasm" and has("rows")' <<<"${spec}" >/dev/null; then
+        wasm_header_answer "$(jq -c '[.rows[] | {branch_name: .branch} + .fields]' <<<"${spec}")"
+    else
+        jq -n --argjson spec "${spec}" -f "${fixture}"
+    fi
 }
 
 # Writes the observation of SPEC, read in PHASE, to OUTPUT.json through the fixture and normalizer.
@@ -104,7 +103,7 @@ observe() {
     local output="$3"
     local family
     family="$(jq -r '.family' <<<"${spec}")"
-    jq -n --argjson spec "${spec}" -f "${fixture}" >"${output}.document.json"
+    answer_for "${spec}" >"${output}.document.json"
     jq -n --slurpfile document "${output}.document.json" --arg family "${family}" --arg phase "${read_phase}" \
         --arg host nervix-1 --arg statement "SHOW ${family} STATE FORMAT JSON;" \
         --arg started "${observed_at}" --arg finished "$((observed_at + 5))" --arg status 0 \
@@ -113,9 +112,9 @@ observe() {
 }
 observed_at=1000
 
-# The normalizer keeps a table's rows, a WASM page's units, a refusal's typed reason, and reads a
-# transcript without an answer as unreadable.
-observe milestone "$(spec_for reorderer milestone node-3 13 '["node-2"]')" "${tmp_dir}/normalized-table"
+# The normalizer keeps a table's rows and a refusal's typed reason, and reads a transcript without an
+# answer as unreadable.
+observe milestone "$(spec_for reorderer milestone)" "${tmp_dir}/normalized-table"
 jq -e '.status == "table" and .table == "pending" and .rows_count == 8
        and ([.rows[] | select(.section == "pending")] | length) == 8' "${tmp_dir}/normalized-table.json" >/dev/null \
     || fail 'the normalizer did not keep the flat state table and its rows'
@@ -123,8 +122,10 @@ jq -e '.status == "table" and .table == "pending" and .rows_count == 8
 # own sequence and holds its negation: a row keeps the value it arrived with.
 jq -e '[.rows[].fields.sequence] | sort == [1, 1, 2, 2, 3, 3, 4, 4]' "${tmp_dir}/normalized-table.json" >/dev/null \
     || fail 'the normalizer reported a key field in place of the held row field of the same name'
-observe milestone "$(spec_for wasm milestone node-3 13 '["node-2"]')" "${tmp_dir}/normalized-wasm"
-jq -e '.status == "table" and .table == "header" and .rows_count == 2' "${tmp_dir}/normalized-wasm.json" >/dev/null \
+observe milestone "$(spec_for wasm milestone)" "${tmp_dir}/normalized-wasm"
+jq -e '.status == "table" and .table == "header" and .rows_count == 2
+       and all(.rows[]; .fields.published_revision == 5 and .fields.confirmed_replicas == 1)' \
+    "${tmp_dir}/normalized-wasm.json" >/dev/null \
     || fail 'the normalizer did not keep the WASM header table and its rows'
 observe outage '{"family":"relay","rejection":"owner_unavailable"}' "${tmp_dir}/normalized-refusal"
 jq -e '.status == "rejected" and .rejection == "owner_unavailable"' "${tmp_dir}/normalized-refusal.json" >/dev/null \
@@ -137,7 +138,7 @@ jq -e '.status == "unreadable"' "${tmp_dir}/no-answer.json" >/dev/null \
     || fail 'the normalizer did not read a transcript without an answer as unreadable'
 
 # Passing evidence: node-3 owned the state with node-2 as its replica, was killed, and node-2 took
-# it over. node-3 restarted in incarnation 14 while node-2 kept the state.
+# it over. node-3 restarted while node-2 kept the state.
 evidence="${tmp_dir}/evidence"
 placement() {
     local owner="$1"
@@ -150,38 +151,29 @@ placement() {
 }
 mkdir -p "${evidence}"/{milestone,outage,failover,recovered}/reads
 jq -n --slurpfile held "${tmp_dir}/held.ndjson" --slurpfile recovered "${tmp_dir}/recovered.ndjson" '
-    {state_owner: "node-3", killed: "node-3", owner_incarnation: 13, partitions: 1, profile_milestone: 2,
+    {state_owner: "node-3", partitions: 1, profile_milestone: 2,
      batches: {held: $held, recovered: $recovered}}' >"${evidence}/context.json"
-placement node-3 node-2 >"${evidence}/milestone/placement.json"
 placement node-2 node-1 >"${evidence}/failover/placement.json"
 placement node-2 node-3 >"${evidence}/recovered/placement.json"
-printf '{"node-1":11,"node-2":12,"node-3":13}\n' >"${evidence}/milestone/cluster.json"
-printf '{"node-1":11,"node-2":12}\n' >"${evidence}/failover/cluster.json"
-printf '{"node-1":11,"node-2":12,"node-3":14}\n' >"${evidence}/recovered/cluster.json"
 for family in "${families[@]}"; do
-    relay_stage=live
-    observe milestone "$(spec_for "${family}" milestone node-3 13 '["node-2"]')" "${evidence}/milestone/reads/${family}"
+    observe milestone "$(spec_for "${family}" milestone)" "${evidence}/milestone/reads/${family}"
     if [[ "${family}" == relay || "${family}" == window ]]; then
         observe outage "{\"family\":\"${family}\",\"rejection\":\"owner_unavailable\"}" "${evidence}/outage/reads/${family}"
     elif [[ "${family}" == deduplicator ]]; then
         observe outage "{\"family\":\"${family}\",\"rejection\":\"deadline\"}" "${evidence}/outage/reads/${family}"
     else
-        observe outage "$(spec_for "${family}" failover node-2 12 '["node-1"]')" "${evidence}/outage/reads/${family}"
+        observe outage "$(spec_for "${family}" failover)" "${evidence}/outage/reads/${family}"
     fi
     observe failover "{\"family\":\"${family}\",\"rejection\":\"not_ready\"}" "${evidence}/failover/reads/${family}-1"
-    if [[ "${family}" == relay ]]; then
-        relay_stage=stored
-    fi
-    observe failover "$(spec_for "${family}" failover node-2 12 '["node-1"]' "${relay_stage}")" \
-        "${evidence}/failover/reads/${family}-2"
-    observe recovered "$(spec_for "${family}" recovered node-2 12 '["node-3"]')" "${evidence}/recovered/reads/${family}"
+    observe failover "$(spec_for "${family}" failover)" "${evidence}/failover/reads/${family}-2"
+    observe recovered "$(spec_for "${family}" recovered)" "${evidence}/recovered/reads/${family}"
 done
 # The first page returned the milestone's two keys of alpha. The read its continuation resumes after
 # recovery goes on with the key alpha got since and the keys of beta.
-first_page="$(spec_for deduplicator milestone node-3 13 '["node-2"]' \
-    | jq -c '.continuation = "issued-at-the-milestone" | .units[0].rows |= .[0:2]')"
+first_page="$(spec_for deduplicator milestone \
+    | jq -c '.continuation = "issued-at-the-milestone" | .rows |= .[0:2]')"
 observe continuation "${first_page}" "${evidence}/milestone/reads/deduplicator-first-page"
-resumed="$(spec_for deduplicator recovered node-2 12 '["node-3"]' | jq -c '.units[0].rows |= .[2:]')"
+resumed="$(spec_for deduplicator recovered | jq -c '.rows |= .[2:]')"
 observe resumed "${resumed}" "${evidence}/recovered/reads/deduplicator-resumed"
 
 expect_pass() {
@@ -227,27 +219,27 @@ expect_failure 'an outage read the CLI could not answer' \
     '{"family":"correlator","error":{"code":"request_failed","message":"connection reset"}}' \
     "${evidence}/outage/reads/correlator"
 expect_failure 'a WASM header table reporting a failed guest save' 'reports a failed guest save' recovered \
-    "$(spec_for wasm recovered node-2 12 '["node-3"]' | jq -c '.units[0].rows[0].fields.latest_save_failed = true')" \
+    "$(spec_for wasm recovered | jq -c '.rows[0].fields.latest_save_failed = true')" \
     "${evidence}/recovered/reads/wasm"
-lost_keys="$(spec_for deduplicator recovered node-2 12 '["node-3"]' \
-    | jq -c '.units[0].rows |= map(select(.fields.dedup_key != "key-2"))')"
+lost_keys="$(spec_for deduplicator recovered \
+    | jq -c '.rows |= map(select(.fields.dedup_key != "key-2"))')"
 expect_failure 'a deduplicator key lost after the fault' 'no longer remembers 2 keys durable at the milestone' \
     recovered "${lost_keys}" "${evidence}/recovered/reads/deduplicator"
-old_profile="$(spec_for relay failover node-2 12 '["node-1"]' | jq -c '.units[0].rows |= map(.fields.profile_version = 1)')"
+old_profile="$(spec_for relay failover | jq -c '.rows |= map(.fields.profile_version = 1)')"
 expect_failure 'a relay profile regressed below the milestone' 'holds no profile of version 2 or later for alpha' \
     failover "${old_profile}" "${evidence}/failover/reads/relay-2"
 expect_failure 'a reorderer that lost the rows produced after recovery' 'does not hold alpha/5, alpha/6' recovered \
-    "$(spec_for reorderer failover node-2 12 '["node-3"]')" "${evidence}/recovered/reads/reorderer"
-released="$(spec_for reorderer failover node-2 12 '["node-1"]' | jq -c '.units[0].rows = []')"
+    "$(spec_for reorderer failover)" "${evidence}/recovered/reads/reorderer"
+released="$(spec_for reorderer failover | jq -c '.rows = []')"
 expect_failure 'a reorderer whose rows were lost with the killed owner' \
     'the failover read of reorderer does not hold alpha/1, alpha/2, alpha/3, alpha/4, beta/1' failover \
     "${released}" "${evidence}/failover/reads/reorderer-2"
-new_rows="$(spec_for reorderer recovered node-2 12 '["node-3"]' | jq -c '.units[0].rows |= map(select(.fields.sequence > 4))')"
+new_rows="$(spec_for reorderer recovered | jq -c '.rows |= map(select(.fields.sequence > 4))')"
 expect_failure 'a reorderer that lost the rows of the milestone after the failover' \
     'the recovered read of reorderer does not hold alpha/1, alpha/2, alpha/3, alpha/4, beta/1' recovered \
     "${new_rows}" "${evidence}/recovered/reads/reorderer"
 
-waiting="$(spec_for correlator failover node-2 12 '["node-1"]' | jq -c '.units[0].rows = []')"
+waiting="$(spec_for correlator failover | jq -c '.rows = []')"
 expect_failure 'a correlator whose records were lost with the killed owner' \
     'the failover read of correlator does not hold alpha/1, alpha/2, alpha/3, alpha/4, beta/1' failover \
     "${waiting}" "${evidence}/failover/reads/correlator-2"
@@ -262,31 +254,30 @@ expect_pass 'the rows of a reorderer moved after the failover'
 cp "${tmp_dir}/placement.json" "${evidence}/recovered/placement.json"
 cp "${tmp_dir}/reorderer.json" "${evidence}/recovered/reads/reorderer.json"
 
-foreign="$(spec_for correlator recovered node-2 12 '["node-3"]' \
-    | jq -c '.units[0].rows += [{section: "left", branch: "beta", fields: {event_id: "x", branch_name: "beta", sequence: 99, received_at: 1}}]')"
+foreign="$(spec_for correlator recovered \
+    | jq -c '.rows += [{branch: "beta", fields: {event_id: "x", branch_name: "beta", sequence: 99, received_at: 1}}]')"
 expect_failure 'a correlator holding a row its input never carried' 'holds beta/99 in left' recovered \
     "${foreign}" "${evidence}/recovered/reads/correlator"
 expect_failure 'a milestone guest table without both branches' 'lists the guest state of 0 branches' milestone \
-    '{"family":"wasm","units":[{"unit":"single","owner":"node-3","replicas":["node-2"],"origin":{"node":"node-3","incarnation":13,"stage":"live"},"rows":[]}]}' \
-    "${evidence}/milestone/reads/wasm"
-expect_failure 'a failover attempt refused with an untyped reason before its page' \
-    'a failover read of reorderer before its page was rejected as reply_too_large' failover \
+    '{"family":"wasm","rows":[]}' "${evidence}/milestone/reads/wasm"
+expect_failure 'a failover attempt refused with an untyped reason before its table' \
+    'a failover read of reorderer before its table was rejected as reply_too_large' failover \
     '{"family":"reorderer","rejection":"reply_too_large"}' "${evidence}/failover/reads/reorderer-1"
 expect_failure 'a continuation refused after the failover' \
     'the resumed read of deduplicator was rejected as stale_continuation' resumed \
     '{"family":"deduplicator","rejection":"stale_continuation"}' "${evidence}/recovered/reads/deduplicator-resumed"
 expect_failure 'a continuation that began the read again' 'returned 2 keys of the first page again, such as alpha/key-1' \
-    resumed "$(spec_for deduplicator recovered node-2 12 '["node-3"]')" "${evidence}/recovered/reads/deduplicator-resumed"
+    resumed "$(spec_for deduplicator recovered)" "${evidence}/recovered/reads/deduplicator-resumed"
 expect_failure 'a continuation that passed over a branch' 'left out 2 keys of the milestone, such as beta/key-1' resumed \
-    "$(jq -c '.units[0].rows |= .[0:1]' <<<"${resumed}")" "${evidence}/recovered/reads/deduplicator-resumed"
+    "$(jq -c '.rows |= .[0:1]' <<<"${resumed}")" "${evidence}/recovered/reads/deduplicator-resumed"
 expect_failure 'a continuation that returned a key twice' 'returned 1 keys twice' resumed \
-    "$(jq -c '.units[0].rows |= . + .[0:1]' <<<"${resumed}")" "${evidence}/recovered/reads/deduplicator-resumed"
+    "$(jq -c '.rows |= . + .[0:1]' <<<"${resumed}")" "${evidence}/recovered/reads/deduplicator-resumed"
 expect_failure 'a resumed read that did not reach the end' 'the resumed read of deduplicator left selected state unread' \
     resumed "$(jq -c '.continuation = "more"' <<<"${resumed}")" "${evidence}/recovered/reads/deduplicator-resumed"
-expect_failure 'a milestone page that left keys unread' 'left selected state unread' milestone \
-    "$(spec_for deduplicator milestone node-3 13 '["node-2"]' | jq -c '.continuation = "more"')" \
+expect_failure 'a milestone table that left keys unread' 'left selected state unread' milestone \
+    "$(spec_for deduplicator milestone | jq -c '.continuation = "more"')" \
     "${evidence}/milestone/reads/deduplicator"
-expect_failure 'a failover read that never reached a page' 'the failover read of inferencer was rejected as not_ready' \
+expect_failure 'a failover read that never reached a table' 'the failover read of inferencer was rejected as not_ready' \
     failover '{"family":"inferencer","rejection":"not_ready"}' "${evidence}/failover/reads/inferencer-2"
 
 # Evidence without an observation of every family is unusable, not a verdict.
@@ -363,8 +354,7 @@ capture_dir="${tmp_dir}/capture"
 mkdir -p "${capture_dir}"
 compose_warning='time="2026-12-10T18:00:00Z" level=warning msg="Found orphan containers"'
 # The guest's flat header table with both branches, as JSON.
-jq -n --argjson spec "$(spec_for wasm milestone node-3 13 '["node-2"]')" -f "${fixture}" \
-    >"${capture_dir}/wasm-table.json"
+answer_for "$(spec_for wasm milestone)" >"${capture_dir}/wasm-table.json"
 reply_wasm_table() {
     printf '%s\n' "${compose_warning}" >&2
     cat "${capture_dir}/wasm-table.json"

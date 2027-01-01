@@ -93,6 +93,8 @@ pub(super) struct EmitterSetup<'a> {
 pub(super) struct RunningEmitter {
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
+    #[cfg(feature = "shuttle")]
+    pub(super) plan: EmitterExecutionPlan,
     executor: Executor,
     pub(super) schema: Arc<CompiledSchema>,
     pub(super) orders: RelayBoundaryFanout,
@@ -320,6 +322,9 @@ impl<'a> EmitterSetup<'a> {
                     endpoint_routes: &surfaces.endpoint_routes,
                     deps,
                 },
+                #[cfg(feature = "shuttle")]
+                plan.clone(),
+                #[cfg(not(feature = "shuttle"))]
                 plan,
                 Unit::SINGLE,
                 vec![EmitterInput {
@@ -346,6 +351,8 @@ impl<'a> EmitterSetup<'a> {
         RunningEmitter {
             runtime,
             domain,
+            #[cfg(feature = "shuttle")]
+            plan,
             executor,
             schema,
             orders: fanout,
