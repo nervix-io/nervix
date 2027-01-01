@@ -48,16 +48,15 @@ use crate::{
     runtime::{
         AckOutcome, AckSet, BranchKey, BranchTemplate, DomainNodeUnitRef, DomainRoutingSnapshot,
         OwnershipHandoffResult, PersistedRuntimeStateEntry, PlacementTasks, ProcessorBranchHandoff,
-        ProcessorRuntimeContext, RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn,
-        ReorderKeyPart, Runtime, RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
-        RuntimeStatePlacement, RuntimeStateStore,
+        ProcessorRuntimeContext, RelayRecordBatch, ReorderKeyPart, Runtime, RuntimeEnvironment,
+        RuntimeSettings, RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore,
         branch_lifecycle_state::ReplicatedBranchLifecycle,
         decode_branch_lru_snapshot,
         deduplicator::decode_deduplicator_snapshot,
         domain,
-        entity_swap::DeferredSwapWork,
+        entity_swap::{DeferredSwapWork, EntitySwapContext},
         entity_swap_restore::EntitySwapJournal,
-        install_test_domain_revision, install_unpaced_test_domain, named, nonzero_capacity,
+        install_test_domain_revision, install_unpaced_test_domain, named,
         parametrizer_partition::TestBranchPartition,
         picked,
         processor_branch_task::UnitCheckpointPurpose,
@@ -65,13 +64,14 @@ use crate::{
             deduplicator, unique_users, user_schema,
         },
         published_generation::Generation,
+        relay_readers::KeptReaders,
         reorderer::held_copy::tests::{by_rank, holding_rows_for, row_schema},
         reorderer_state::{ReordererGeneration, ReplicatedReordererState},
         scheduled_node::ScheduledNodeTask,
         spawn_processor_node_runtime_with_handoffs,
         state_replication::{FollowedEntity, InProcessOwner, routing::ReplicatedState},
         string_branch_key,
-        test_fixtures::FreezingMove,
+        test_fixtures::{FreezingMove, processor_feed::ProcessorFeed},
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -384,12 +384,12 @@ impl CheckedServer {
         template.parametrizer = Some(parametrizer);
         template.branch_max_branches = most_branches;
         let input = template.root_relay.clone();
-        let relay = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let relay = ProcessorFeed::of_tenants(&self.runtime, &self.domain, &input, 4);
         let task = spawn_processor_node_runtime_with_handoffs(
             ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone()),
             &self.shutdown(),
             template,
-            vec![(input, RelayRuntimeFanIn::new(relay.new_receiver()))],
+            vec![relay.input(&self.unit)],
             handoffs,
             NEVER,
         );
@@ -403,7 +403,7 @@ impl CheckedServer {
             .insert(self.unit.clone(), task);
         assert!(replaced.is_none(), "a unit runs one loop at a time");
         UnitInput {
-            relay: Arc::new(relay),
+            relay,
             partition,
             next_placed_ns: Arc::new(blocking::Mutex::new(1)),
         }
@@ -553,11 +553,15 @@ impl CheckedServer {
         self.runtime.install_state_identities(&revision);
         self.runtime
             .rebind_reassigned_nodes(
-                &revision,
+                EntitySwapContext {
+                    domain: &self.domain,
+                    revision: &revision,
+                    installed: None,
+                    local_node_id: Some(&self.name),
+                },
                 std::slice::from_ref(&self.unit.node),
-                Some(&self.name),
                 &BTreeSet::new(),
-                &mut EntitySwapJournal::new(None),
+                &mut EntitySwapJournal::new(None, KeptReaders::default()),
                 &mut DeferredSwapWork::default(),
             )
             .await
@@ -788,7 +792,7 @@ pub(super) struct ReplacedCopies {
 /// long as the unit is to run.
 #[derive(Clone)]
 pub(super) struct UnitInput {
-    relay: Arc<RelayBroadcast<RelayRecordBatch>>,
+    relay: ProcessorFeed,
     partition: TestBranchPartition,
     next_placed_ns: Arc<blocking::Mutex<i64>>,
 }
@@ -815,8 +819,7 @@ impl UnitInput {
         self.place(&key).await;
         let record = RelayRecordBatch::single(user_schema(), key, row, acks)
             .assured("one test row forms a relay batch");
-        let sent = self.relay.broadcast(record).await;
-        assert!(sent.is_ok(), "the unit's loop reads its relay");
+        self.relay.publish(record).await;
         assert_eq!(
             answer.wait().await,
             AckOutcome::Ack,
@@ -836,8 +839,7 @@ impl UnitInput {
         self.place(&key).await;
         let record = RelayRecordBatch::single(row_schema(), key, row, AckSet::empty())
             .assured("one test row forms a relay batch");
-        let sent = self.relay.broadcast(record).await;
-        assert!(sent.is_ok(), "the unit's loop reads its relay");
+        self.relay.publish(record).await;
     }
 }
 

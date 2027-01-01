@@ -51,7 +51,7 @@ use super::{
                   its exact encoded size"
     )
 )]
-const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
+pub(crate) const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
 
 /// Changes whenever the one supported interconnect contract changes.
 #[cfg_attr(
@@ -63,8 +63,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x7d, 0xf9, 0x38, 0xe1, 0x8f, 0x2b, 0x71, 0x07, 0x2b, 0x63, 0x25, 0x6e, 0xde, 0x88, 0xac, 0xe8,
-    0x4b, 0x11, 0x4c, 0x0c, 0x75, 0xc9, 0x46, 0xc7, 0xfd, 0xcc, 0xdd, 0xeb, 0xea, 0xa7, 0x30, 0x30,
+    0x42, 0x2f, 0x98, 0xf0, 0x9d, 0x71, 0x11, 0x21, 0xb9, 0xba, 0x24, 0x7a, 0xfa, 0x91, 0xc9, 0x7b,
+    0xf1, 0xb6, 0xad, 0x3a, 0x2e, 0x46, 0x05, 0x2f, 0xfc, 0xd5, 0xdb, 0xf9, 0x25, 0xe9, 0xf4, 0x2f,
 ]);
 
 /// A request's place among the requests of its joint stream, by which its answer names it.
@@ -185,6 +185,7 @@ pub(crate) enum RelayGrantDisposition {
     Retired,
     Refused(RelayGrantRefusal),
     BodyInterrupted,
+    OwnedElsewhere,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,20 +256,41 @@ impl<T> Decoded<T> {
     }
 }
 
-/// The rkyv metadata admitted before an Arrow relay body stream starts.
+/// What a receiver is told about a relay batch before the batch's Arrow body starts.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
-pub(crate) struct RelayMetadata {
-    pub(crate) ack_timing: nervix_models::RemoteAckTiming,
-    pub(crate) decoded_bytes: u64,
-    pub(crate) route: RelayPayloadRoute,
-    pub(crate) domain: nervix_models::DomainName,
-    pub(crate) relay: nervix_models::RelayName,
-    pub(crate) unit: nervix_models::Unit,
-    pub(crate) branch: Option<RelayPayloadBranch>,
-    pub(crate) key: nervix_models::RemoteBranchKey,
-    pub(crate) metadata: Vec<nervix_models::RemoteRuntimeRecordMetadata>,
-    pub(crate) acks: Vec<Option<nervix_models::RemoteAckRegistration>>,
-    pub(crate) admission: Option<nervix_models::RemoteAckRegistration>,
+pub struct RelayMetadata {
+    /// The sender's validated policy, retained for this delivery across live updates.
+    pub ack_timing: nervix_models::RemoteAckTiming,
+    /// Logical decoded bytes measured by the canonical runtime batch owner.
+    pub decoded_bytes: u64,
+    pub route: RelayPayloadRoute,
+    pub domain: nervix_models::DomainName,
+    pub relay: nervix_models::RelayName,
+    /// The unit of `relay` that the batch is addressed to.
+    pub unit: nervix_models::Unit,
+    pub branch: Option<RelayPayloadBranch>,
+    pub key: nervix_models::RemoteBranchKey,
+    pub metadata: Vec<nervix_models::RemoteRuntimeRecordMetadata>,
+    pub acks: Vec<Option<nervix_models::RemoteAckRegistration>>,
+    pub admission: Option<nervix_models::RemoteAckRegistration>,
+}
+
+impl From<RelayPayload> for RelayMetadata {
+    fn from(payload: RelayPayload) -> Self {
+        Self {
+            ack_timing: payload.ack_timing,
+            decoded_bytes: payload.decoded_bytes,
+            route: payload.route,
+            domain: payload.domain,
+            relay: payload.relay,
+            unit: payload.unit,
+            branch: payload.branch,
+            key: payload.key,
+            metadata: payload.metadata,
+            acks: payload.acks,
+            admission: payload.admission,
+        }
+    }
 }
 
 impl RelayMetadata {
@@ -276,7 +298,7 @@ impl RelayMetadata {
         Self {
             ack_timing: payload.ack_timing,
             decoded_bytes: payload.decoded_bytes,
-            route: payload.route,
+            route: payload.route.clone(),
             domain: payload.domain.clone(),
             relay: payload.relay.clone(),
             unit: payload.unit,
@@ -288,11 +310,8 @@ impl RelayMetadata {
         }
     }
 
-    pub(crate) fn into_payload(
-        self,
-        delivery: RelayDelivery,
-        batch_ipc: ChargedBytes,
-    ) -> RelayPayload {
+    /// The payload that `batch_ipc` makes with this description.
+    pub fn into_payload(self, delivery: RelayDelivery, batch_ipc: ChargedBytes) -> RelayPayload {
         RelayPayload {
             ack_timing: self.ack_timing,
             decoded_bytes: self.decoded_bytes,
@@ -410,7 +429,7 @@ where
 /// blocking thread behind the data-path semaphore once it is larger than a cooperative unit. A
 /// message's time follows its bytes, and most messages are small: acknowledgements, answers,
 /// heartbeats and control requests never leave the async worker that handles them.
-const WIRE_FORM: CpuForm = CpuForm::BySize(WIRE_SEMAPHORE);
+pub(crate) const WIRE_FORM: CpuForm = CpuForm::BySize(WIRE_SEMAPHORE);
 
 /// The semaphore the interconnect's own messages wait behind once they are larger than an inline
 /// job: what the cluster's nodes exchange is data-path work. A caller whose message serves other

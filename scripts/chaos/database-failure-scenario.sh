@@ -114,29 +114,17 @@ database_failure_node_progress() {
     domain_cli_command 'DESCRIBE WASM PROCESSOR chaos_counter;' "${prefix}-describe.stderr" \
         >"${prefix}-describe.txt" || return 1
     stateful_entity_placement "${prefix}-describe.txt" >"${prefix}-owner.json" || return 1
-    if compose_call_timeout=30 domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON;' \
-        "${prefix}-wasm.stderr" >"${prefix}-wasm.txt" \
-        && sed -n '/^{/,$p' "${prefix}-wasm.txt" | jq -c -n 'input' >"${prefix}-wasm.json" \
-        && jq -e '.outcome == "table" and .table == "header" and .continuation == null' "${prefix}-wasm.json" >/dev/null; then
-        :
-    else
-        printf 'null\n' >"${prefix}-wasm.json"
-    fi
-    jq -n -L "${script_dir}" --argjson source "${source}" --argjson committed "${committed}" \
-        --argjson observed_ms "$(epoch_ms)" \
-        --slurpfile wasm "${prefix}-wasm.json" --slurpfile owner "${prefix}-owner.json" '
-        include "wasm-state-records";
-        ($wasm[0] | if . == null then null else wasm_header_rows end) as $rows
+    compose_call_timeout=30 wasm_state_records_read domain_cli_command chaos_counter "${prefix}-wasm" \
+        || printf 'null\n' >"${prefix}-wasm.json"
+    jq -n --argjson source "${source}" --argjson committed "${committed}" --argjson observed_ms "$(epoch_ms)" \
+        --slurpfile saves "${prefix}-wasm.json" --slurpfile owner "${prefix}-owner.json" '
+        $saves[0] as $saves
         | {observed_ms: $observed_ms, source_end: $source, committed_offset: $committed,
-         owner: $owner[0].owner,
-         checkpoints_awaiting_storage: (if $rows == null then null
-                                        else [$rows[] | select(.published_revision != null and .persisted_revision != .published_revision)]
-                                             | length end),
-         checkpoints: (if $rows == null then null
-                       else [$rows[]
-                             | {branch: (.branch // null | tostring),
-                                published_revision: (.published_revision // null),
-                                persisted_revision: (.persisted_revision // null)}] end)}' >"${prefix}.json"
+           owner: $owner[0].owner,
+           checkpoints_awaiting_storage: (if $saves == null then null
+               else $saves | map(select(.persisted_revision != .published_revision)) | length end),
+           checkpoints: (if $saves == null then null
+               else $saves | map({branch: .branch_name, published_revision, persisted_revision}) end)}' >"${prefix}.json"
 }
 
 # One observation of Raft progress, read into PREFIX.*: the fault node's own log and applied

@@ -68,16 +68,20 @@ pub(super) struct ReplicatedBranchLifecycle {
     /// Changed under a short lock that belongs to this one entity and is never held across an
     /// await: an announcement adds to it, and the replica task takes everything at once.
     announcements: Mutex<AnnouncedCheckpoints>,
-    /// Ends the task that offers the entity's changed branches to its replicas when this node lets
-    /// go of the lifecycle.
+    /// Ends the task that offers the entity's changes to its replicas when this node lets go of the
+    /// lifecycle.
     offers_end: CancellationToken,
     /// Per-replica state ensuring at most one changed-branch offer or return wait runs per replica
     /// of this entity at a time. Held as a separate `Arc` so sender tasks never retain a cycle back
     /// to this lifecycle across an await.
     branch_offers: Arc<BranchOfferLedger>,
-    /// Whether that task started: the first branch snapshot task the owner starts for the entity
-    /// starts it, once.
+    /// Whether that task started, which happens once: with the first branch of the entity that
+    /// publishes state on this node, or with the first lifecycle that a save beside the unit's loop
+    /// stored for the replicas.
     offers_started: AtomicBool,
+    /// Whether a branch of the entity published state on this node, so that the entity's replicas
+    /// keep copies of its branches.
+    publishes_branch_states: AtomicBool,
 }
 
 impl Drop for ReplicatedBranchLifecycle {
@@ -113,6 +117,7 @@ impl ReplicatedBranchLifecycle {
             offers_end: CancellationToken::new(),
             branch_offers: Arc::new(BranchOfferLedger::default()),
             offers_started: AtomicBool::new(false),
+            publishes_branch_states: AtomicBool::new(false),
         }
     }
 
@@ -128,19 +133,32 @@ impl ReplicatedBranchLifecycle {
         self.catalog.advance_lineage(lineage);
     }
 
-    /// Whether the caller is the first to start the task offering the entity's changed branches.
+    /// Whether the caller is the first to start the task offering the entity's changes.
     pub(super) fn claim_changed_branch_offers(&self) -> bool {
         !self.offers_started.swap(true, Ordering::AcqRel)
     }
 
-    /// Whether the task offering the entity's changed branches started, which the first branch of
-    /// the entity that publishes state on this node starts.
-    pub(super) fn offers_changed_branches(&self) -> bool {
-        self.offers_started.load(Ordering::Acquire)
+    /// Notes that a branch of the entity publishes state on this node.
+    pub(super) fn note_published_branch_state(&self) {
+        self.publishes_branch_states.store(true, Ordering::Release);
     }
 
-    /// What ends the task offering the entity's changed branches: this node letting go of the
-    /// lifecycle.
+    /// Whether a branch of the entity published state on this node. The branches of a junction, for
+    /// one, never do, and its replicas keep nothing of it but its lifecycle.
+    pub(super) fn publishes_branch_states(&self) -> bool {
+        self.publishes_branch_states.load(Ordering::Acquire)
+    }
+
+    /// What this node tells the entity's replicas now, as the entity's owner: the lifecycle to go by
+    /// and how far the changes among the entity's branches have come.
+    pub(super) fn changed_branches(&self) -> ChangedBranches {
+        ChangedBranches {
+            lifecycle: self.offered().map(|offered| offered.revision()),
+            catalog: self.catalog.cursor(),
+        }
+    }
+
+    /// What ends the task offering the entity's changes: this node letting go of the lifecycle.
     pub(super) fn offers_ended(&self) -> CancellationToken {
         self.offers_end.clone()
     }
@@ -428,12 +446,12 @@ pub(super) enum LifecycleReach {
 /// The lifecycles this node holds for one entity.
 ///
 /// Both are the same one, unless the node's own run of a unit has just saved a lifecycle only
-/// because another unit asked it to forget keys. The store needs that lifecycle at once, since a
-/// crash brings the forgotten keys back until it has it. The replicas do not: the unit that took
-/// the keys over asks only once every replica it has holds them too, so what this unit's replicas
-/// keep a little longer costs nothing but its room. They are told of the lifecycle with the unit's
-/// next regular save, as they are of every other branch that ended, and this node keeps the one
-/// before for them until then.
+/// because an older record waited until the unit had forgotten its key. The store needs that
+/// lifecycle at once, since a crash brings the forgotten key back until it has it. The replicas do
+/// not: the unit that took the key over asked before its own replicas had the key, so if its node
+/// is lost, this unit's replicas are the only ones left with it. They are told of the lifecycle once
+/// the claim of the key has settled, or with the unit's next regular save, and this node keeps the
+/// one before for them until then.
 #[derive(Debug)]
 pub(super) struct HeldLifecycles {
     /// The newest one, which a unit started again in this process goes on from.

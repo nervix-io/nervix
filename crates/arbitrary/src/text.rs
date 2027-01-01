@@ -47,7 +47,7 @@ const DELIMITER_NAMES: [&str; 12] = [
 /// Every keyword Plexus reads, statement and expression keywords alike, spelled as a name spells it:
 /// in lower case. `nervix-plexus` checks this list against the one lexer's keyword set, so a keyword
 /// the language adds is generated as a name as soon as it exists.
-pub const KEYWORDS: [&str; 615] = [
+pub const KEYWORDS: [&str; 617] = [
     "disable",
     "enable",
     "severity_text",
@@ -601,6 +601,7 @@ pub const KEYWORDS: [&str; 615] = [
     "api_key_file",
     "auth_token",
     "authority_host",
+    "bearer_token_file",
     "bind",
     "client_id",
     "client_region",
@@ -630,6 +631,7 @@ pub const KEYWORDS: [&str; 615] = [
     "nkey_seed",
     "no_ack_buffer_messages",
     "no_auth",
+    "password_file",
     "path_style_access",
     "ping_interval_ms",
     "pool_acquire_timeout_ms",

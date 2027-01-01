@@ -167,13 +167,10 @@ impl CorrelationModel {
 
     fn claim(&mut self, kind: Kind) -> Option<u64> {
         let side = kind.index();
-        // Closing seals positions but permits draining retained free entries. A registration
-        // consumes its returned position before discovering that the position is sealed.
-        let returned = self.free[side].pop_front();
         if self.closed {
             return None;
         }
-        let position = if let Some(position) = returned {
+        let position = if let Some(position) = self.free[side].pop_front() {
             position
         } else {
             if self.claimed[side] == self.capacity {

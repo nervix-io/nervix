@@ -222,7 +222,7 @@ fn running_here(runtime: &Runtime, domain: &DomainName) -> RunningHere {
         .assured("the test domain keeps its execution installed");
     RunningHere {
         junctions: execution.node_tasks.len(),
-        relay_owners: execution.relay_owner_tasks.len(),
+        relay_owners: execution.relay_unit_owners.len(),
     }
 }
 
@@ -295,7 +295,8 @@ async fn pass_over(installed: Layout) -> Pass {
     let junctions_before = running_here(&runtime, &domain).junctions;
     let mut holds = Vec::new();
     let mut fenced_routes = Vec::new();
-    let mut journal = EntitySwapJournal::new(None);
+    let mut journal =
+        EntitySwapJournal::new(None, crate::runtime::relay_readers::KeptReaders::default());
     runtime
         .hold_and_stop_upstream_first(
             &domain,
@@ -328,7 +329,7 @@ async fn pass_over(installed: Layout) -> Pass {
         if services.fanout.dispatch_gate().is_closed() {
             held.push(relay);
         }
-        if services.fanout.routed_gate().is_closed() {
+        if services.fanout.shared().gates().arrivals().is_closed() {
             routed_held.push(relay);
         }
     }
@@ -698,9 +699,11 @@ impl RunningJunctions {
     /// The junctions that `runtime`, node-1's, runs in `domain` as `layout` says.
     fn running(runtime: Runtime, domain: DomainName, layout: Layout) -> Self {
         let outgoing = relay_services(&runtime, &domain, "outgoing")
-            .add_local_runtime_consumer(AckMode::Attached);
+            .fanout
+            .register_reader(&test_reader("test_outgoing"), AckMode::Attached);
         let failed = relay_services(&runtime, &domain, "failed")
-            .add_local_runtime_consumer(AckMode::Attached);
+            .fanout
+            .register_reader(&test_reader("test_failed"), AckMode::Attached);
         Self {
             runtime,
             local_node: cluster_node("node-1"),
@@ -779,8 +782,10 @@ impl RunningJunctions {
     /// waits for.
     async fn send(&self, relay: &str, seq: i64) -> AckCompletion {
         let row = self.row_for(relay, seq);
-        let taken = relay_services(&self.runtime, &self.domain, relay)
-            .enqueue_owner_batch(&row.batch, Unit::SINGLE)
+        let services = relay_services(&self.runtime, &self.domain, relay);
+        let taken = self
+            .runtime
+            .ingest_stream_boundary_message(&self.domain, &named(relay), &services, &row.batch)
             .await;
         assert!(
             taken.is_ok(),
@@ -797,14 +802,14 @@ impl RunningJunctions {
     /// each one before is as far as it gets.
     async fn fill(&self, relay: &str, first: i64, completions: &mut Vec<AckCompletion>) -> i64 {
         let services = relay_services(&self.runtime, &self.domain, relay);
+        let bound = services
+            .bind_part(&self.layout.branch(), None)
+            .assured("the relay has a part for the branch");
         let mut next = first;
         loop {
             sleep(Duration::from_millis(1)).await;
-            let (waiting, places) = services
-                .fanout
-                .owner_buffer_len(Unit::SINGLE)
-                .assured("the relay's owner runs here");
-            if waiting == places {
+            let usage = bound.part().usage();
+            if usage.taken == usage.capacity.get() {
                 return next;
             }
             completions.push(self.send(relay, next).await);
@@ -813,27 +818,57 @@ impl RunningJunctions {
     }
 
     /// Hands the row `seq` to the readers of `relay` here as the owner of the relay on another node
-    /// does, on a task of its own that answers whether they have it.
+    /// does, on a task of its own. Returns `(entered, completed)`: `entered` resolves once the row
+    /// has entered the relay here, and `completed` answers whether its source got an ACK.
     ///
     /// An owner gives a row its acknowledgements only on its way to an attached reader.
-    fn route(&self, relay: &str, seq: i64) -> JoinHandle<bool> {
+    fn route(
+        &self,
+        relay: &str,
+        seq: i64,
+    ) -> (
+        nervix_primitives::sync::oneshot::Receiver<bool>,
+        JoinHandle<bool>,
+    ) {
         let row = self.row_for(relay, seq);
-        let mut batch = match self.layout.mode {
+        let batch = match self.layout.mode {
             AckMode::Attached => row.batch,
             AckMode::Detached => row.batch.detached_for_consumers(),
         };
-        let relay = relay_services(&self.runtime, &self.domain, relay);
-        nervix_primitives::task::spawn(async move {
-            let handed_on = relay
-                .inject_remote_message(Unit::SINGLE, &mut batch)
-                .await
-                .is_ok();
+        let reader = match relay {
+            "incoming" => junction("first"),
+            "between" => junction("second"),
+            other => panic!("unexpected routed relay {other}"),
+        };
+        let runtime = self.runtime.clone();
+        let domain = self.domain.clone();
+        let relay_name = named::<RelayName>(relay);
+        let services = relay_services(&self.runtime, &self.domain, relay);
+        let readers = vec![nervix_interconnect::RoutedReader {
+            node: reader,
+            mode: self.layout.mode,
+        }];
+        let (entered_tx, entered_rx) = nervix_primitives::sync::oneshot::channel();
+        let handle = nervix_primitives::task::spawn(async move {
+            let handed_on = RoutedTestBatch {
+                runtime: &runtime,
+                domain: &domain,
+                relay: &relay_name,
+                services: &services,
+                batch: &batch,
+                readers: &readers,
+            }
+            .enter()
+            .await
+            .is_ok();
+            let _ = entered_tx.send(handed_on);
             if !handed_on {
                 return false;
             }
             row.sender.ack_success();
             row.completion.wait().await == AckOutcome::Ack
-        })
+        });
+        (entered_rx, handle)
     }
 
     /// Waits until the two junctions have taken every row that was sent to them.
@@ -1058,9 +1093,11 @@ fn what_kept(error: &Report<RuntimeError>) -> &ExecutionBuildError {
 }
 
 /// The reader behind `outgoing` takes nothing for longer than a hold may take. Where the relay is
-/// full, the second junction can't let its row go. Where the relay has a place left, its owner
-/// can't. The swap gives up on either, and the domain runs on with every row. Once the reader takes
-/// rows again, the next try goes through.
+/// full, the second junction cannot let its row go, so the swap gives up with
+/// `ProcessorHandOnStalled` and leaves the domain running with every row; once the reader takes
+/// rows again, the next try goes through. Where `outgoing` has a place left, the second junction
+/// puts its row into `outgoing` and finishes, and the swap completes immediately while `outgoing`
+/// keeps every unread row for its local reader without loss.
 #[rstest::rstest]
 #[nervix_primitives::test(start_paused = true)]
 async fn a_swap_gives_up_while_a_reader_takes_nothing_and_no_row_is_lost(
@@ -1077,6 +1114,22 @@ async fn a_swap_gives_up_while_a_reader_takes_nothing_and_no_row_is_lost(
     junctions.until_the_junctions_hold_every_row().await;
 
     let swap_began = Instant::now();
+    if has_a_place_left {
+        junctions
+            .swap(Change::MovesEverythingAway)
+            .await
+            .expect("the second junction puts its row into the open place and the swap finishes");
+        assert!(
+            swap_began.elapsed() < junctions.runtime.entity_gate_deadline(),
+            "a swap whose outgoing relay has room finishes without stalling"
+        );
+        junctions.take_what_came_out();
+        assert_eq!(junctions.passed, Vec::from_iter(1..=held));
+        assert!(junctions.refused.is_empty());
+        acknowledged(completions).await;
+        return;
+    }
+
     let error = junctions
         .swap(Change::MovesEverythingAway)
         .await
@@ -1086,18 +1139,11 @@ async fn a_swap_gives_up_while_a_reader_takes_nothing_and_no_row_is_lost(
         gave_up_after < junctions.runtime.entity_gate_deadline() + Duration::from_secs(1),
         "what the relay did before it got stuck gives the swap no more time: {gave_up_after:?}"
     );
-    if has_a_place_left {
-        assert!(matches!(
-            what_kept(&error),
-            ExecutionBuildError::GateFenceTimeout
-        ));
-    } else {
-        assert!(matches!(
-            what_kept(&error),
-            ExecutionBuildError::ProcessorHandOnStalled { node, relay }
-                if *node == junction("second") && relay.as_str() == "outgoing"
-        ));
-    }
+    assert!(matches!(
+        what_kept(&error),
+        ExecutionBuildError::ProcessorHandOnStalled { node, relay }
+            if *node == junction("second") && relay.as_str() == "outgoing"
+    ));
     assert_eq!(
         running_here(&junctions.runtime, &junctions.domain),
         everything
@@ -1552,7 +1598,7 @@ async fn a_row_routed_here_while_its_reader_is_replaced_reaches_the_replacement(
         for _ in 0..16 {
             nervix_primitives::task::yield_now().await;
         }
-        for delivery in &routed {
+        for (_, delivery) in &routed {
             assert!(!delivery.is_finished(), "the row waits for the swap");
         }
         faults.release_entity_swap_replacement_pause(local_node, domain);
@@ -1565,13 +1611,22 @@ async fn a_row_routed_here_while_its_reader_is_replaced_reaches_the_replacement(
     .await;
     swapped.expect("nothing fails the swap");
 
+    let mut completions = Vec::with_capacity(routed.len());
+    for (entered, delivery) in routed {
+        let handed_on = timeout(PATIENCE, entered)
+            .await
+            .expect("the routed row enters its relay once the swap ends")
+            .expect("the routed task reports entry");
+        assert!(handed_on, "nobody refuses the row at entry");
+        completions.push(delivery);
+    }
     // The second row starts behind the first junction, so it can come out first.
     junctions.until_the_junctions_hold_every_row().await;
     junctions.flush_until_empty().await;
     junctions.passed.sort_unstable();
     assert_eq!(junctions.passed, [1, 2]);
     assert!(junctions.refused.is_empty());
-    for delivery in routed {
+    for delivery in completions {
         let acknowledged = timeout(PATIENCE, delivery)
             .await
             .expect("the delivery ends once its row is out")
@@ -1590,7 +1645,6 @@ async fn a_swap_that_takes_a_partition_from_a_lost_owner_lets_out_the_rows_its_p
         junctions.send("between", 1).await,
         junctions.send("incoming", 2).await,
     ];
-    junctions.until_the_junctions_hold_every_row().await;
     junctions
         .swap(Change::ReplacesBothJunctionsAndTakesThePartition)
         .await
@@ -1652,9 +1706,6 @@ async fn a_swap_that_takes_a_partition_from_a_lost_owner_also_frees_a_part_it_le
     let mut completions = Vec::new();
     let last = junctions.fill("between", 1, &mut completions).await;
     completions.push(junctions.send("incoming", last).await);
-    junctions
-        .until_the_reader_took_every_row_of("incoming")
-        .await;
     junctions
         .swap(Change::ReplacesTheFirstJunctionAndTakesThePartition)
         .await

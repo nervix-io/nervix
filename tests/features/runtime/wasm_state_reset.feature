@@ -888,14 +888,7 @@ Feature: Coordinated WASM processor state reset
       """
       {"tenant":"beta","sequence":3}
       """
-    Then cluster observability metric "nervix_messages_total" with labels eventually totals 2
-      """
-      domain="{{domain}}"
-      target_kind="RELAY"
-      target="counted_input_events"
-      direction="received"
-      partition="5"
-      """
+    Then within "30s" relay "counted_input_events" partition 5 has received 2 messages or has received 1 with a sender waiting for room
     When these Plexus commands are executed through the client on the leader node
       """
       RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
@@ -1204,10 +1197,10 @@ Feature: Coordinated WASM processor state reset
       """
     Then within "60s" the reset preparation of WASM processor "counting_guest" reaches its hold
     When the relay owner fan-out pause for domain "{{domain}}" is released
-    Then relay owner fan-out for domain "{{domain}}" has finished
-    And the relay subscription does not receive a payload within "1500ms"
+    Then the relay subscription does not receive a payload within "1500ms"
     When the held reset preparation of WASM processor "counting_guest" is released
     Then within "60s" the background Plexus execution reaches a successful outcome
+    And relay owner fan-out for domain "{{domain}}" has finished
     And the relay subscription does not receive a payload within "1500ms"
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
@@ -1278,13 +1271,13 @@ Feature: Coordinated WASM processor state reset
       """
     Then within "60s" the reset preparation of WASM processor "counting_guest" reaches its hold
     When the relay owner fan-out pause for domain "{{domain}}" is released
-    Then relay owner fan-out for domain "{{domain}}" has finished
-    And the relay subscription does not receive a payload within "1500ms"
+    Then the relay subscription does not receive a payload within "1500ms"
     When the held reset preparation of WASM processor "counting_guest" is released
     Then node "{{processor_owner}}" holds back its application of the committed "WASM reset <entry>" of execution reference "late-reset-{{test_id}}"
     And the background command request has not completed within "1500ms"
     When node "{{processor_owner}}" applies the entries it held back
     Then the background command request succeeds
+    And relay owner fan-out for domain "{{domain}}" has finished
     And the relay subscription does not receive a payload within "1500ms"
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """

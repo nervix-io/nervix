@@ -4,7 +4,8 @@
 //! - **Owns.** The invariant that every record handed to a buffered worker a later revision retires
 //!   is published exactly once and resolves its row as handled: by the worker, which drains what it
 //!   took, or by the row that raised it, which gets back what the worker did not take.
-//! - **Depends on.** The production worker, its handoff, the relay owner and the Shuttle runner.
+//! - **Depends on.** The production worker, its handoff, the relay it publishes into and the
+//!   Shuttle runner.
 //! - **Must not know.** Which arm sends a record, or how a revision chooses the workers it retires.
 
 #![cfg_attr(
@@ -38,9 +39,10 @@ fn every_record_is_published_once_and_its_row_is_handled() {
             interval: NEVER,
             max_batch_size: u64::MAX,
         };
-        let (task, owner) = test_task(
+        // The relay has a place for each record, so the subscription holds neither of them back.
+        let task = test_task(
             cadence,
-            RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+            RelayBoundaryFanout::unparametrized_with_capacity(nonzero_ext::nonzero!(2_usize)),
         );
         let runtime = task.runtime.clone();
         let plan = test_plan(task.route.clone(), task.target.clone(), cadence);
@@ -83,16 +85,10 @@ fn every_record_is_published_once_and_its_row_is_handled() {
             let batch = published
                 .recv()
                 .await
-                .assured("the relay keeps its subscriber until the model stops its owner");
+                .assured("the relay keeps its subscriber until the model ends");
             records += batch.batch.batch().num_rows();
         }
         assert_eq!(records, 2, "each record is published exactly once");
-        owner
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .assured("the relay owner ends with the model");
         assert!(
             !matches!(published.try_recv(), RelayTryRecv::Batch(_)),
             "no record is published a second time"

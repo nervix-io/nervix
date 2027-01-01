@@ -655,6 +655,16 @@ impl EmitterConnectorState {
         }
     }
 
+    /// Whether the open connector currently retains unsettled connector-local state for an
+    /// ambiguous delivery that must settle or be given up before the connector is replaced in
+    /// place.
+    pub(super) fn has_unsettled_delivery(&self) -> bool {
+        match self {
+            Self::Open(open) => open.connector.lifecycle().has_unsettled_delivery(),
+            Self::Unavailable { .. } => false,
+        }
+    }
+
     /// Releases as done every message the open connector staged and has not committed, as the
     /// drop that destroys the emitter does, and answers how many they were.
     pub(super) fn release_staged_as_done(&mut self) -> u64 {
@@ -832,6 +842,30 @@ impl EmitterConnectorState {
                 &error.change_context(EmitterRuntimeError::CloseConnector),
             );
         }
+    }
+
+    /// Finishes and closes the current connector instance before a live client-mount reload opens
+    /// its replacement, leaving the emitter's buffered batches and acknowledgements intact.
+    pub(super) async fn finish_and_close_for_reload(
+        &mut self,
+        context: &EmitterConnectorContext,
+        deadline: Instant,
+        node_drop: &NodeDrop,
+    ) -> bool {
+        if matches!(self, Self::Unavailable { .. }) {
+            return true;
+        }
+        let finished = {
+            let finish = std::pin::pin!(self.finish_transport(context, deadline));
+            node_drop.cut(finish).await
+        };
+        if finished.is_none() {
+            self.record_unfinished_ending();
+            self.close_transport(context).await;
+            return false;
+        }
+        self.close_transport(context).await;
+        true
     }
 
     pub(super) fn pending_acks(&self, buffer: &EmitterBatchBuffer) -> EmitterAcknowledgements {

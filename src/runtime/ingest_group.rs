@@ -18,7 +18,7 @@ use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataV
 use nervix_execution::{CpuForm, CpuSemaphore, DataKind};
 use nervix_models::UserName;
 
-use super::*;
+use super::{relay_sending::Sending, *};
 use crate::runtime_schema::{Appended, UnfoldedSet};
 
 #[derive(Debug, Clone, Copy, strum::Display)]
@@ -1587,16 +1587,6 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
     }
 }
 
-/// Target of one hand-off from an ingest boundary to its relay unit's current owner.
-struct UnitOwnerDelivery<'a> {
-    domain: &'a DomainName,
-    relay: &'a RelayName,
-    services: &'a RelayBoundaryServices,
-    unit: Unit,
-    entry: OwnerEntry,
-    executor: &'a Executor,
-}
-
 impl Runtime {
     #[cfg_attr(
         nervix_lint,
@@ -1606,113 +1596,53 @@ impl Runtime {
                       is an ownership refusal, not an operation failure"
         )
     )]
-    /// Hands `batch` to the owner of the unit of `relay` its key lands in: this node's owner buffer
-    /// of that unit when this node owns it, and otherwise a delivery to the unit's owner. `entry`
-    /// says how it passes the relay's gates on either way: a producer's batch as a producer, and a
-    /// batch another node delivered to the relay's owner here as what the relay already accepted.
-    ///
-    /// A route change can move the unit before its former owner admits a delivery to it. The rows
-    /// no owner admitted then follow the unit to its owner on the new route once that route is in
-    /// force: the next delivery waits at the unit's dispatch gate, which the change holds until it
-    /// has installed the route. Each further delivery follows another such change, so the rows go
-    /// round at most once per route change that happens while they travel.
-    ///
-    /// A delivery to another node encodes its body and stores its records through `executor`, the
-    /// executor of the unit that hands the batch on, or the relay's for a batch it already accepted.
-    ///
-    /// The former owner can have admitted the first rows of `batch`, and it reports them alive to
-    /// their sources only until it answers them. Whoever handed `batch` over keeps a share of every
-    /// row until the last one is in the relay. So once rows follow their unit, every row of `batch`
-    /// is reported alive here until then.
+    /// Sends `batch` into `relay`, for a sender that sends for many branches and keeps no hold on the
+    /// part of any one of them. The batch waits for its turn in its branch's part, and is refused
+    /// only when nothing on this node can say which part that is or when the domain ends.
+    /// Sends `batch` into `relay` using the node's own executor.
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(in crate::runtime) async fn ingest_stream_boundary_message(
         &self,
         domain: &DomainName,
         relay: &RelayName,
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
-        executor: &Executor,
-        entry: OwnerEntry,
     ) -> RelayDispatchResult {
-        // A producer on another node sent this batch before it applied the drop that removed the
-        // relay, with every producer and consumer of it: the batch counts as done.
-        if services.is_dropped() {
-            return Ok(());
-        }
-        let unit = match services.unit_of(&batch.key) {
-            Ok(unit) => unit,
-            Err(refusal) => {
-                let reason = format!("{refusal:#}");
-                for ack in batch.acks.iter() {
-                    ack.no_ack(reason.clone());
-                }
-                let cause = refusal.change_context(RelayRefusal::Partition);
-                return Err(RelayRejection::new(batch.clone(), cause));
-            }
-        };
-        let mut rerouted: Option<Box<RelayRecordBatch>> = None;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let (pending, reported): (&RelayRecordBatch, &[AckSet]) = match &rerouted {
-                Some(rows) => (rows, &batch.acks),
-                None => (batch, &[]),
-            };
-            let delivery = {
-                let delivery = std::pin::pin!(self.deliver_to_unit_owner(
-                    UnitOwnerDelivery {
-                        domain,
-                        relay,
-                        services,
-                        unit,
-                        entry,
-                        executor,
-                    },
-                    pending,
-                ));
-                services
-                    .remote_ack_timing
-                    .keep_alive_while_pending(reported, delivery)
-                    .await
-            };
-            match delivery {
-                OwnerDelivery::Admitted => return Ok(()),
-                OwnerDelivery::Failed(rejection) => return Err(rejection),
-                OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
-            }
-        }
-    }
-
-    /// Hands `batch` to the owner the route in force names for `target.unit`: to this node's owner
-    /// buffer of the unit, or in a delivery to the owner on another node.
-    async fn deliver_to_unit_owner(
-        &self,
-        target: UnitOwnerDelivery<'_>,
-        batch: &RelayRecordBatch,
-    ) -> OwnerDelivery {
-        let UnitOwnerDelivery {
+        self.ingest_stream_boundary_message_with_executor(
             domain,
             relay,
             services,
-            unit,
-            entry,
-            executor,
-        } = target;
-        if self.owns_relay_unit(services, unit) {
-            return services
-                .deliver_to_local_owner(domain, relay, batch, unit, entry)
-                .await;
-        }
-        match entry {
-            OwnerEntry::Produced => {
-                services
-                    .dispatch_to_owner(domain, relay, batch, unit, executor)
-                    .await
-            }
-            OwnerEntry::Accepted => {
-                services
-                    .forward_accepted_to_owner(domain, relay, batch, unit, executor)
-                    .await
-            }
-        }
+            batch,
+            self.executor(),
+        )
+        .await
+    }
+
+    /// Sends `batch` into `relay` through `executor` when delivering to another node.
+    pub(in crate::runtime) async fn ingest_stream_boundary_message_with_executor(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        services: &RelayBoundaryServices,
+        batch: &RelayRecordBatch,
+        executor: &Executor,
+    ) -> RelayDispatchResult {
+        let part = match services.bind_part(&batch.key, None) {
+            Ok(part) => part,
+            Err(cause) => return Err(RelayRejection::unplaced(batch, cause)),
+        };
+        services
+            .send(Sending {
+                runtime: self,
+                domain,
+                relay,
+                part: part.part(),
+                batch,
+                executor,
+                producer: None,
+                departure: None,
+            })
+            .await
     }
 
     /// Executes the collected ingest group, then builds one Arrow batch per (relay,

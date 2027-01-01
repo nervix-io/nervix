@@ -9,12 +9,14 @@
 //! while holding nothing, and runs the job again under it.
 
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_recovery::Discarded as _;
 
+#[cfg(doc)]
+use crate::AdmissionError;
 use crate::{
-    Cancellation, Charge, CpuForm, ExecutionFailure, Executor, INLINE_JOB_BYTES, Reservation,
-    Shortfall, memory::GrowthCeiling,
+    Cancellation, Charge, CpuForm, DataKind, ExecutionFailure, Executor, INLINE_JOB_BYTES,
+    Reservation, Shortfall, memory::GrowthCeiling,
 };
 
 /// How one attempt of a job run through [`Executor::run_growing`] ended.
@@ -39,6 +41,28 @@ impl<T, C, I> Attempt<Result<T, Report<C>>, I> {
             None => Self::Finished(outcome),
         }
     }
+}
+
+/// What a job run through [`Executor::run_growing_beside`] takes of its class.
+#[derive(Clone, Copy, Debug)]
+pub struct ChargeBeside {
+    /// What the job's owner goes on with once the job has ended.
+    pub kept: u64,
+    /// What the job's first attempt runs under.
+    pub initial: u64,
+    /// The largest charge the job waits for, with what its owner keeps. It takes a larger one only
+    /// when the class has the room at once. Without a limit it waits for any charge that the class
+    /// can grant.
+    pub longest_wait: Option<u64>,
+}
+
+/// What a job run through [`Executor::run_growing_beside`] left to its owner.
+#[derive(Debug)]
+pub struct GrownBeside<T> {
+    /// The job's outcome, which may itself be a failure of the job.
+    pub outcome: T,
+    /// The charge the owner goes on with.
+    pub kept: Reservation,
 }
 
 /// What an attempt hands back across the worker boundary: its outcome, and the job itself so the
@@ -144,29 +168,11 @@ impl Executor {
         let mut job = job;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let mut reservation = self
+            let reservation = self
                 .reserve(memory, charge)
                 .await
                 .change_context(ExecutionFailure::Admission)?;
-            // An attempt that runs inline because its charge is small may not grow beyond an
-            // inline job while it runs: past that it is short, and runs again behind its
-            // semaphore under the larger charge.
-            let ceiling = form
-                .inline_by_size(reservation.bytes())
-                .then(|| GrowthCeiling::new(INLINE_JOB_BYTES));
-            if let Some(ceiling) = &ceiling {
-                reservation.bound_growth(ceiling);
-            }
-            let ran = self
-                .run(form, reservation, move |reservation, cancellation| {
-                    let attempt = job(input, reservation, cancellation);
-                    RanAttempt { attempt, job }
-                })
-                .await;
-            if let Some(ceiling) = &ceiling {
-                ceiling.end();
-            }
-            let ran = ran.change_context(ExecutionFailure::Execution)?;
+            let ran = self.attempt_growing(form, reservation, input, job).await?;
             match ran.attempt {
                 Attempt::Finished(outcome) => return Ok(outcome),
                 Attempt::Short {
@@ -179,6 +185,111 @@ impl Executor {
                 }
             }
         }
+    }
+
+    /// [`Self::run_growing`] for a job whose owner goes on with more bytes of `memory` once the job
+    /// has ended, such as the records that wait for the answer to an encoded message.
+    ///
+    /// Each attempt takes both in one charge, so the owner never waits for room for one of them
+    /// while it holds the other. The job runs under its own part of the charge alone: what its
+    /// owner keeps is no work of the job, so it decides neither where the job runs nor how far the
+    /// job may grow while it runs inline.
+    ///
+    /// An owner that can go on with less instead, such as a sender with fewer rows, says how large a
+    /// charge the job waits for. The charge at the head of a class's line takes every byte that
+    /// comes back until it has them all, so a large one holds up everything behind it, and some of
+    /// that has to finish before it gives back what it holds. A charge beyond the limit that finds
+    /// no room at once fails with [`AdmissionError::BudgetExhausted`] and leaves nothing in line.
+    pub async fn run_growing_beside<I, T, J>(
+        &self,
+        form: CpuForm,
+        memory: DataKind,
+        charge: ChargeBeside,
+        input: I,
+        job: J,
+    ) -> Result<GrownBeside<T>, Report<ExecutionFailure>>
+    where
+        I: Send + 'static,
+        T: Send + 'static,
+        J: FnMut(I, Reservation, &Cancellation) -> Attempt<T, I> + Send + 'static,
+    {
+        let ChargeBeside {
+            kept,
+            initial,
+            longest_wait,
+        } = charge;
+        let mut charge = initial;
+        let mut input = input;
+        let mut job = job;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let both = nervix_primitives::expect_lint!(
+                nervix::clamped_arithmetic,
+                "a sum past what u64 holds is asked for as the largest share, which no class \
+                 grants",
+                kept.saturating_add(charge)
+            );
+            let reserved = match longest_wait {
+                Some(longest) if both > longest => self.try_reserve(memory, both),
+                Some(_) | None => self.reserve(memory, both).await,
+            };
+            let reservation = reserved.change_context(ExecutionFailure::Admission)?;
+            let (kept, reservation) = reservation
+                .split(kept)
+                .assured("the charge was taken for what is kept and the job together");
+            let ran = self.attempt_growing(form, reservation, input, job).await?;
+            match ran.attempt {
+                Attempt::Finished(outcome) => return Ok(GrownBeside { outcome, kept }),
+                Attempt::Short {
+                    input: returned,
+                    needed,
+                } => {
+                    // Whatever the job may grow to shares the class with what its owner keeps.
+                    let capacity = self
+                        .budget_capacity(memory)
+                        .checked_sub(kept.bytes())
+                        .assured("the class granted what is kept within its capacity");
+                    charge = next_charge(charge, needed, capacity);
+                    input = returned;
+                    job = ran.job;
+                }
+            }
+        }
+    }
+
+    /// One attempt of a growing job under `reservation`.
+    ///
+    /// An attempt that runs inline because its charge is small may not grow beyond an inline job
+    /// while it runs: past that it is short, and runs again behind its semaphore under the larger
+    /// charge.
+    async fn attempt_growing<I, T, J>(
+        &self,
+        form: CpuForm,
+        mut reservation: Reservation,
+        input: I,
+        mut job: J,
+    ) -> Result<RanAttempt<T, I, J>, Report<ExecutionFailure>>
+    where
+        I: Send + 'static,
+        T: Send + 'static,
+        J: FnMut(I, Reservation, &Cancellation) -> Attempt<T, I> + Send + 'static,
+    {
+        let ceiling = form
+            .inline_by_size(reservation.bytes())
+            .then(|| GrowthCeiling::new(INLINE_JOB_BYTES));
+        if let Some(ceiling) = &ceiling {
+            reservation.bound_growth(ceiling);
+        }
+        let ran = self
+            .run(form, reservation, move |reservation, cancellation| {
+                let attempt = job(input, reservation, cancellation);
+                RanAttempt { attempt, job }
+            })
+            .await;
+        if let Some(ceiling) = &ceiling {
+            ceiling.end();
+        }
+        ran.change_context(ExecutionFailure::Execution)
     }
 }
 

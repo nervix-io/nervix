@@ -1367,14 +1367,14 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 
 | Server option | Default | Meaning |
 | --- | --- | --- |
-| `--runtime-delivery-capacity` | 8192 | Maximum concurrent remote deliveries in each correlation lane |
+| `--runtime-delivery-capacity` | 8192 | How many deliveries to other nodes can wait at once for the answers to their rows, and as many again for their receiver's decision; further ones wait their turn |
 | `--runtime-ingest-group-max-rows` | 1024 | Decoded rows that close an ingest group |
 | `--runtime-ingest-group-idle-flush` | 5ms | Idle deadline of a partial ingest group |
 | `--runtime-unacknowledged-poll-batch` | 1 | Messages requested per unacknowledged broker poll |
 | `--connector-reconnect-initial-delay` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
 | `--connector-reconnect-max-delay` | 30s | Longest wait of host-owned retry, at least the first |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
-| `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered. The rows of a materialized relay and the positions of a Kafka ingestor [have a pace of their own](shutdown.md#how-copies-reach-the-replicas) |
+| `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered. With replicas, a [partition change waits for such offers](data-plane-concurrency.md#confirming-a-forget), so a longer interval keeps it open for longer. The rows of a materialized relay and the positions of a Kafka ingestor [have a pace of their own](shutdown.md#how-copies-reach-the-replicas) |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round; a catalog with more of them takes further rounds, one right after the other |
@@ -1402,8 +1402,9 @@ failure; none of them takes a cadence from the node's settings
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot
-that another node sends and that is larger than the whole staging area is refused at once, since it
-could never be staged. A node's own saves never depend on that area.
+that a node reads from another one through its staging area is refused at once when it is larger than
+the whole area, since it could never be staged. A node's own saves never depend on that area, and
+neither do the copies it keeps as a replica, except those of Kafka positions.
 The snapshot staging quota must fit the volume holding the temporary directory, independently of
 the restore-staging quota on the database volume.
 Group size controls decoded grouping; sequential broker intake still requests exactly one message.
@@ -1633,14 +1634,14 @@ node's memory, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults
 read and cache pools, independently. The encoded limit applies to a batch's body and, apart from it,
 to the request that describes the batch's rows to its receiver; a batch of several rows that exceeds
 either travels in parts ([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
-`--execution-resident-replication-batches` defaults
-to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`
-defaults to 64 KiB. It sizes archive reads, snapshot staging and outgoing transfer chunks.
-Restores and uploads admit each piece in Data. State captures admit their working memory in
-Data or the Quiesce Extra. State transfers use Data or the Transfer Extra on both nodes. A hash map that reads its resource file line by
-line reads it through a buffer of one chunk, and reserves a longer line in Data, as a source's new
-work, while it holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
-limits derive from these final limits before transport construction.
+`--execution-resident-replication-batches` defaults to at most four, retaining command-budget room
+for an answer. `--execution-bulk-chunk-bytes` defaults to 64 KiB. It sizes archive reads, snapshot
+staging and outgoing transfer chunks. Restores and uploads admit each piece in Data. State captures
+admit their working memory in Data or the Quiesce Extra. State transfers use Data or the Transfer
+Extra on both nodes. A hash map that reads its resource file line by line reads it through a buffer
+of one chunk, and reserves a longer line in Data, as a source's new work, while it holds it
+([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive limits
+derive from these final limits before transport construction.
 
 Client producers and consumers have no memory budget of their own. A producer's credit is reserved
 in Data batch by batch, as new work from a source, and a batch prepared for a consumer counts in the emitter's held memory until the emitter takes

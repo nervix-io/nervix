@@ -998,12 +998,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   unit with `SHOW CLUSTER STATUS` or the node's `DESCRIBE`; size branch retention and buffering for
   all declared partitions. The chapters own locality, materialized reads and whole-node relocation.
 - Treat every relay unit as scheduled work with one owner. A direct parametrizer's `PARTITIONS n`
-  gives its relay one unit per partition. `CAPACITY` bounds each unit's owner buffer, while each
-  producer node and remote consumer node contributes one fixed in-flight dispatch slot. Materialized
-  state adds state replicas to that relay; it does not add a
-  separate runtime-node kind. All relays are valid placement members and corridor hops.
-  On native 64-bit targets, `CAPACITY` accepts positive integers through `18446744073709551615`;
-  creation and alteration preserve the exact capacity through storage, replay, and restart.
+  gives its relay one unit per partition. `CAPACITY` is how many batches each branch can hold in the
+  relay, one when it is left out, whatever the partition count. A branch with a slow reader fills
+  its own places and holds back its own producers. Each other node that runs a reader of the relay
+  has as many places for the branch again. Read [Relay →
+  Capacity](../../../docs/src/relay.md#capacity) before raising it. Materialized state adds state
+  replicas to that relay; it does not add a separate runtime-node kind. All relays are valid
+  placement members and corridor hops. On native 64-bit targets, `CAPACITY` accepts positive
+  integers through `18446744073709551615`; creation and alteration preserve the exact capacity
+  through storage, replay, and restart.
 - Treat `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, and `SYSLOG LISTENER` ingestors as cluster-wide
   listeners and exclude them from placement members. Every other ingestor, a `WEBSOCKETS CONNECTION`
   included, keeps its existing live unit assignments across ordinary schedule recomputation.
@@ -1211,7 +1214,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   STRING expression>`, `MODE ACK RETRY POLICY` with a loss action, and literal field names in
   `VALUES`. Keep `_id` out of `VALUES`. Each emitter needs `BATCH` and `FLUSH`.
   A named `ELASTICSEARCH CLIENT` requires `MAX REQUESTS`, a pinned `MOUNT`, a verified HTTPS
-  `endpoint`, mounted `api_key_file`, `connect_timeout_ms`, and `EMITTER { timeout_ms = ... }`.
+  `endpoint`, `connect_timeout_ms`, and `EMITTER { timeout_ms = ... }`. In `CONFIG`, choose
+  either mounted `api_key_file`, `username` with mounted `password_file`, or
+  mounted `bearer_token_file` for a token issued outside Nervix. Upload a new resource version
+  and use `REBIND RESOURCE ... FOR CLIENT ...` to rotate it.
   See [Elasticsearch emission](../../../docs/src/emitters.md#elasticsearch) for field types and
   delivery behavior.
 - Append to a standard Elasticsearch data stream with `CREATE ELASTICSEARCH DATA STREAM EMITTER`

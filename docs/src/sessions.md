@@ -51,10 +51,11 @@ Current session behavior:
   sees the same instant, and a batch whose domain time cannot be read is skipped and reported
 - optional `BATCH SAMPLE RATE <rate>` samples each selected row, after `WHERE` has been evaluated,
   with a pseudo-random draw; a rate of `1` delivers every selected row and `0` delivers none
-- `BLOCKING` delivery waits for room in the session's subscription queue, which holds back the
-  relay it reads, while `DROPPING` discards rows when that queue is full and reports how many it
-  discarded before its next rows; the queue holds 16 frames shared by every subscription of the
-  session, and a count still outstanding when a `DROPPING` subscription ends is not reported
+- `BLOCKING` delivery waits for room in the session's subscription queue, which holds back every
+  branch of the relay that has no place left for its next batch, while `DROPPING` discards rows when
+  that queue is full and reports how many it discarded before its next rows; the queue holds 16
+  frames shared by every subscription of the session, and a count still outstanding when a
+  `DROPPING` subscription ends is not reported
 - a subscription keeps no branch alive. A `BLOCKING` subscription waits for room only while the
   branch of its rows takes records: once the branch's [`TTL`](relay.md#ttl) has passed or the branch
   limit has evicted it, the rows of that branch that find no room are discarded, and the session is
@@ -129,15 +130,15 @@ interest in a relay while at least one of its subscriptions holds it; see
 Subscriptions are live views. They do not replay rows, keep durable offsets, or deliver exactly
 once. A session is told of the rows it lost where the server knows of them: a `DROPPING`
 subscription reports the rows it discarded, a `BLOCKING` one the rows it had not read when their
-branch ended, and rows a filter could not evaluate, rows of a batch
-whose domain time could not be read, and every selected row of a batch the encoder could not fit
-into a frame are reported as skipped. A node the session is attached to that falls silent, frozen or
-overloaded, keeps its subscriptions and receives the rows of that time afterwards, unless it stays
-silent for `NODE_UNAVAILABILITY_TIMEOUT`, 10 seconds by default. The relay waits for it meanwhile, so
-its other readers wait too. Rows sent after that are lost to the subscription without a report, as
-rows in transit can be while relay ownership moves between nodes or a node-to-node delivery fails.
-[Row Subscriptions](./client-session-protocol.md#row-subscriptions) lists every gap and whether it is
-reported.
+branch ended, and rows a filter could not evaluate, rows of a batch whose domain time could not be
+read, and every selected row of a batch the encoder could not fit into a frame are reported as
+skipped. A node the session is attached to that falls silent, frozen or overloaded, keeps its
+subscriptions and receives the rows of that time afterwards, unless it stays silent for
+`NODE_UNAVAILABILITY_TIMEOUT`, 10 seconds by default. The branches of the relay wait for it
+meanwhile, so their other readers wait too. Rows sent after that are lost to the subscription
+without a report, as rows in transit can be while relay ownership moves between nodes or a
+node-to-node delivery fails. [Row Subscriptions](./client-session-protocol.md#row-subscriptions)
+lists every gap and whether it is reported.
 
 Typed Row subscription frames carry a `BYTES` field as raw octets in a `BytesCell`; clients read
 the value as borrowed bytes, including empty and non-UTF-8 sequences. JSON subscription views

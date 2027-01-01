@@ -1,6 +1,6 @@
 {
   "as_casts": 3,
-  "branch_inversions": 105,
+  "branch_inversions": 97,
   "files_over_3000_lines": 8,
   "functions_over_complexity_30": 100,
   "non_aws_lc_crypto": 60,
@@ -13,7 +13,6 @@
     "nervix_models::state_inspection_catalog::StateInspectionKeyCatalog::Direct::0",
     "nervix_models::state_inspection_catalog::StateInspectionKeyCatalog::Inherited::0",
     "nervix_models::state_inspection_catalog::{impl#1}::insert::positions",
-    "nervix_server::application::interconnect_relay::{impl#1}::run::queued",
     "nervix_server::application::observation::processor_state::partition::PartitionInspection::owners",
     "nervix_server::application::observation::processor_state::partition::{impl#0}::exclusions::excluded",
     "nervix_server::application::restore::materialized::RestoredRowOwners::holders",
@@ -45,13 +44,10 @@
     "nervix_server::runtime::branch_lifecycle_state::{impl#2}::purge_stale_passive_checkpoints::next",
     "nervix_server::runtime::branch_lifecycle_state::{impl#2}::take_passive_checkpoint::next",
     "nervix_server::runtime::branch_runtime::BranchDispatchLanes::active",
-    "nervix_server::runtime::branch_runtime::BranchDispatchLanes::queued",
     "nervix_server::runtime::branch_runtime::IngestorRouteTask::pending",
     "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",
     "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
-    "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
-    "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
-    "nervix_server::runtime::branch_runtime::{impl#5}::new::instances",
+    "nervix_server::runtime::branch_runtime::{impl#6}::new::instances",
     "nervix_server::runtime::ingest_group::IngestRouteCollector::routed",
     "nervix_server::runtime::ingest_group::{impl#14}::branch_selections::positions",
     "nervix_server::runtime::ingest_group::{impl#8}::drain_groups::routed",
@@ -87,10 +83,6 @@
     "nervix_server::runtime::partition_holdings::UnitHoldings::misplaced",
     "nervix_server::runtime::partition_holdings::{impl#7}::take_missing::gone",
     "nervix_server::runtime::reingestor::ReingestorOutputBuffers::routes",
-    "nervix_server::runtime::relay_boundary::RelayOwnerBranchState::instances",
-    "nervix_server::runtime::relay_boundary::channels::RelayChannels::branches",
-    "nervix_server::runtime::relay_boundary::channels::{impl#4}::bind::next",
-    "nervix_server::runtime::relay_boundary::channels::{impl#4}::retire::next",
     "nervix_server::runtime::state_replication::checkpoint_listing::{impl#1}::to_remote::removed",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::captured",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::deduplicators",
@@ -130,19 +122,17 @@
     "src/application/scheduling.rs | nervix_server::application::scheduling::{impl}::wait_for_shutdown_drain_leader | async::sleep | Stopping node polls for a leader before releasing its cordon. https://app.clickup.com/t/86bd72dnh",
     "src/application/start_placement.rs | nervix_server::application::start_placement::{impl}::wait_for_start_placement | async::sleep | START waits \"for the cluster to change\" by sleeping one scheduling interval. https://app.clickup.com/t/86bd72dxj",
     "src/cluster.rs | nervix_server::cluster::{impl}::let_terminating_advertisement_propagate | async::sleep | Stopping node keeps gossiping two rounds so peers hear terminating. https://app.clickup.com/t/86bd72dnh",
+    "src/runtime/relay_receiving.rs | nervix_server::runtime::relay_receiving::{impl}::look_again | async::sleep_until | Held delivery waits for its relay to be instantiated. https://app.clickup.com/t/86bd8220c",
     "src/runtime/remote_ack_owner.rs | nervix_server::runtime::remote_ack_owner::{impl}::run | async::sleep_until | Registrar sweep. membership poll and admission bound. https://app.clickup.com/t/86bd5uj3h",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_admitted_relay_payload | async::sleep_until | The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd8220c",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c",
-    "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::resolve_failed_relay_admission | async::sleep_until | Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c",
-    "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::wait_for_remote_stream_target | async::sleep_until | Held delivery waits for its relay to be instantiated. https://app.clickup.com/t/86bd8220c"
+    "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::resolve_failed_relay_admission | async::sleep_until | Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c"
   ],
   "branch_inversion_renames": {
     "nervix_models::quiesce::impact::ConcreteBranchCoverage::Selected::keys": "nervix_models::quiesce::impact::BranchCoverage::Selected::keys",
     "nervix_server::metrics::MetricSeries::branch_instance_references": "nervix_server::metrics::MetricSeries::branch_references",
     "nervix_server::runtime::backup_state::{impl#8}::capture_backup_state::needed": "nervix_server::runtime::backup_state::{impl#8}::captured_state::needed",
     "nervix_server::runtime::backup_state::{impl#8}::capture_backup_state::published": "nervix_server::runtime::backup_state::{impl#8}::captured_state::published",
-    "nervix_server::runtime::branch_runtime::evict_branch_instance_instances_to_capacity::evicted_keys": "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
-    "nervix_server::runtime::branch_runtime::expire_branch_instance_instances::expired_keys": "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_due::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::materialized_state::ReplicatedMaterializedRelayState::entries": "nervix_server::runtime::materialized_state::MaterializedPublications::entries",
@@ -152,6 +142,7 @@
   "timer_expectation_renames": {
     "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd7cnbk": "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd8220c",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_admitted_relay_payload | async::sleep_until | The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd7cnbk": "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_admitted_relay_payload | async::sleep_until | The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd8220c",
-    "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd7cnbk": "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c"
+    "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd7cnbk": "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c",
+    "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::wait_for_remote_stream_target | async::sleep_until | Held delivery waits for its relay to be instantiated. https://app.clickup.com/t/86bd8220c": "src/runtime/relay_receiving.rs | nervix_server::runtime::relay_receiving::{impl}::look_again | async::sleep_until | Held delivery waits for its relay to be instantiated. https://app.clickup.com/t/86bd8220c"
   }
 }

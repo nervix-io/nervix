@@ -41,7 +41,6 @@ use crate::{
         processor_unit_steps::{ChangingBranch, StepDone, stop_branches},
         test_fixtures::{install_committed_test_domain_revision, place_test_units},
     },
-    runtime_ack::AckRootTracker,
 };
 
 /// How long the window is in its domain's time, and how long a hold may take to be taken up.
@@ -120,32 +119,22 @@ impl OpenWindowFixture {
 
     /// Builds the relay the window writes to on `node` anew, as a build of the domain does.
     pub(super) fn build_output(&mut self, node: &Runtime, domain: &DomainName) -> WindowOutput {
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(RELAY_ROOM));
-        let results =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let fanout =
+            RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(RELAY_ROOM));
+        let results = fanout.register_reader(&test_reader("results"), AckMode::Attached);
         node.inner.relay_boundary_fanouts.insert(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, self.output_relay.clone()),
             fanout.clone(),
         );
-        let services = RelayBoundaryServices::new(
-            fanout,
-            1,
-            0,
-            Vec::new(),
-            None,
-            RelayPartitioning::Whole,
-            Arc::new(AckRootTracker::default()),
-        );
+        let services = test_services_of(fanout);
         self.template.relays.insert(
             self.output_relay.clone(),
             RelayProcessorRelayTemplate {
-                services: Arc::new(services),
+                services: services.clone(),
             },
         );
-        WindowOutput {
-            owner: self.start_output(node, domain),
-            results,
-        }
+        self.publish_schemas(node, domain);
+        WindowOutput { services, results }
     }
 
     /// A revision of `domain` that runs the window's unit on `node`.
@@ -196,48 +185,35 @@ impl OpenWindowFixture {
     }
 }
 
-/// The relay the window writes to: its owner, and the one consumer that reads the results.
+/// The relay the window writes to, and the one reader that takes the results.
 pub(super) struct WindowOutput {
-    owner: RelayOwnerTask,
+    services: Arc<RelayBoundaryServices>,
     results: RelayRuntimeFanIn,
 }
 
 impl WindowOutput {
-    /// Stops the relay and returns every result it handed on until then. The owner hands on one batch
-    /// at a time, so they are taken while it stops.
-    pub(super) async fn close(self) -> Vec<RuntimeValue> {
+    /// Ends the relay as the stop of its domain does, and returns every result it handed on until
+    /// then: it takes nothing more in, its reader takes what it holds, and then it ends.
+    pub(super) fn close(self) -> Vec<RuntimeValue> {
         self.close_by_branch()
-            .await
             .into_iter()
             .map(|(_, samples)| samples)
             .collect()
     }
 
-    /// Stops the relay and returns every emitted `(branch_key, samples)` pair.
-    pub(super) async fn close_by_branch(self) -> Vec<(Option<BranchKey>, RuntimeValue)> {
-        let Self { owner, mut results } = self;
-        let mut stopping = pin!(owner.stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        }));
+    /// Ends the relay as the stop of its domain does, and returns every emitted
+    /// `(branch_key, samples)` pair.
+    pub(super) fn close_by_branch(self) -> Vec<(Option<BranchKey>, RuntimeValue)> {
+        let Self {
+            services,
+            mut results,
+        } = self;
+        services.stop_taking();
         let mut counts = Vec::new();
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            nervix_primitives::select! {
-                biased;
-                batch = results.recv() => {
-                    let batch = batch.assured("the fixture's template keeps the relay open");
-                    counts.append(&mut Self::counted_branch_rows(batch));
-                }
-                stopped = &mut stopping => {
-                    stopped.assured("the relay owner hands on what it holds and stops");
-                    break;
-                }
-            }
-        }
-        // The owner can hand on its last batch between the two looks above.
         while let RelayTryRecv::Batch(batch) = results.try_recv() {
             counts.append(&mut Self::counted_branch_rows(batch));
         }
+        services.fanout.end_execution(RelayEnd::Stopped);
         counts
     }
 
@@ -822,7 +798,7 @@ impl ChangedWindow {
             output,
             mut counts,
         } = self;
-        let closing = nervix_primitives::task::spawn(output.close());
+        let closing = nervix_primitives::task::spawn(async move { output.close() });
         let branch = slot
             .live()
             .assured("the check runs the window's branch until it ends it");
@@ -835,7 +811,11 @@ impl ChangedWindow {
                 ProcessorBranchStopMode::Detach,
             )
             .await;
-        counts.append(&mut closing.await.assured("the relay's owner runs to its end"));
+        counts.append(
+            &mut closing
+                .await
+                .assured("the task that ends the relay runs to its end"),
+        );
         let output = fixture.build_output(&node, &domain);
         let slot = fixture
             .start_unit(&node, &domain, &acme, UnitCourse::Rests)
@@ -945,7 +925,6 @@ impl ChangedWindow {
             output,
             mut counts,
         } = self;
-        let closing = nervix_primitives::task::spawn(output.close());
         let branch = slot
             .live()
             .assured("the check runs the window's branch until it ends it");
@@ -958,7 +937,7 @@ impl ChangedWindow {
                 ProcessorBranchStopMode::Detach,
             )
             .await;
-        counts.append(&mut closing.await.assured("the relay's owner runs to its end"));
+        counts.append(&mut output.close());
         let output = fixture.build_output(&node, &domain);
         Self {
             fixture,
@@ -975,7 +954,7 @@ impl ChangedWindow {
     async fn results(self) -> Vec<RuntimeValue> {
         self.release().await;
         let mut counts = self.counts;
-        counts.append(&mut self.output.close().await);
+        counts.append(&mut self.output.close());
         counts
     }
 }

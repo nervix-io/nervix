@@ -174,10 +174,10 @@ Feature: A due result leaves once when its key changes partition while its old p
       """
     And these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA purchase ( tenant STRING, amount I64 );
+      CREATE SCHEMA purchase ( tenant STRING, amount I64, period_secs I64 );
       CREATE SCHEMA summary ( period_total I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE WIRE JSON SCHEMA purchase_wire MODE STRICT ( tenant string, amount integer );
+      CREATE WIRE JSON SCHEMA purchase_wire MODE STRICT ( tenant string, amount integer, period_secs integer );
       CREATE WIRE JSON CODEC purchase_codec FROM WIRE SCHEMA purchase_wire TO SCHEMA purchase;
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY purchases SCHEMA purchase PARAMETRIZED BY by_tenant;
@@ -199,25 +199,26 @@ Feature: A due result leaves once when its key changes partition while its old p
       """
     When these Plexus commands are executed on the leader node
       """
+      ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 60s;
       RELOCATE RELAY purchases, RELAY summaries ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE WASM PROCESSOR summarizing PARTITION 1 ONTO NODE node-3 IGNORE PREFERENCES;
       CREATE SUBSCRIPTION observed TO summaries;
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
       """
-      {"tenant":"beta","amount":3}
+      {"tenant":"beta","amount":3,"period_secs":30}
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
       """
-      {"tenant":"zeta","amount":100}
+      {"tenant":"zeta","amount":100,"period_secs":30}
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
       """
-      {"tenant":"beta","amount":1}
+      {"tenant":"beta","amount":1,"period_secs":30}
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
       """
-      {"tenant":"zeta","amount":50}
+      {"tenant":"zeta","amount":50,"period_secs":30}
       """
     And these Plexus commands are executed on the leader node
       """
@@ -232,20 +233,20 @@ Feature: A due result leaves once when its key changes partition while its old p
     Then the ownership handoff preparation pause for domain "{{domain}}" is reached
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
       """
-      {"tenant":"beta","amount":4}
+      {"tenant":"beta","amount":4,"period_secs":30}
       """
     And physical time passes for "<pause>"
     And the ownership handoff preparation pause for domain "{{domain}}" is released
     Then the background Plexus execution succeeds
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
       """
-      {"tenant":"beta","amount":0}
+      {"tenant":"beta","amount":0,"period_secs":30}
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
       """
-      {"tenant":"zeta","amount":0}
+      {"tenant":"zeta","amount":0,"period_secs":30}
       """
-    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
       """
       key={"tenant":"beta"} | "period_total":8
       key={"tenant":"zeta"} | "period_total":150
@@ -255,7 +256,7 @@ Feature: A due result leaves once when its key changes partition while its old p
     Examples:
       | pause |
       | 1ms   |
-      | 7s    |
+      | 31s   |
 
   # Interleaved records of two moving branches (beta and zeta) wait in partition 1's reorderer.
   # Partition 5 claims beta while partition 1 is frozen and moving to node-2. Every row of both

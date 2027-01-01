@@ -88,7 +88,7 @@ impl RuntimeIngestorHost {
         in_hand: NodeQuiesceWorkGuard,
     ) -> IngestorIntakeResult<ArrivingIntake> {
         // A paced ingestor's transport needs no service between polls.
-        let decided = self.decide_behind_retained(None).await?;
+        let decided = self.decide_behind_retained().await?;
         match self.quiesce.arriving_intake(&decided) {
             ArrivingQuiesceIntake::Stream => {
                 let taken = self.stream_arriving(answer).await;
@@ -333,7 +333,7 @@ impl RuntimeIngestorHost {
         // The pause may have ended while the answer arrived, so its payload can go on to the graph.
         let in_hand = self.count_in_hand();
         // A paced ingestor's transport needs no service between polls.
-        let entered = self.intake_unacknowledged_payload(payload, None).await;
+        let entered = self.intake_unacknowledged_payload(payload).await;
         self.collector.count_until_flushed(in_hand);
         Ok(ArrivingIntake {
             entered: entered?,

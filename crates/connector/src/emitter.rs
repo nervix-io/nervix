@@ -1301,6 +1301,13 @@ pub trait EmitterLifecycle: Send {
         EmitterLifecycleStep::ready(Ok(()))
     }
 
+    /// Whether this emitter currently retains connector-local state for an unsettled ambiguous
+    /// delivery (such as a statement handle or uncertain write) that must settle or be given up
+    /// under its current identity before the connector can be replaced in place.
+    fn has_unsettled_delivery(&self) -> bool {
+        false
+    }
+
     /// Sends what the transport client still holds of the records a publish reported delivered, by
     /// `deadline`, and answers with what that did.
     ///

@@ -42,14 +42,14 @@ impl<K: Clone + Eq + Hash> Default for InstalledPartitions<K> {
 }
 
 impl<K: Clone + Eq + Hash> InstalledPartitions<K> {
-    /// An empty services map. Under `shuttle`, uses a fixed hash seed so every replay of a
-    /// schedule visits and drops installed partition services in the exact same order.
+    /// An empty services map. Under `shuttle` and `turmoil`, uses a fixed hash seed so every replay
+    /// of a schedule visits and drops installed partition services in the exact same order.
     fn empty_services() -> Services<K> {
-        #[cfg(feature = "shuttle")]
+        #[cfg(any(feature = "shuttle", feature = "turmoil"))]
         {
             Services::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0))
         }
-        #[cfg(not(feature = "shuttle"))]
+        #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
         {
             Services::default()
         }

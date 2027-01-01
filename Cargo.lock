@@ -7545,6 +7545,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -9154,6 +9155,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-relay-channel",
  "nervix-relay-slicing",
  "nervix-revision-installation",
  "nervix-roto",

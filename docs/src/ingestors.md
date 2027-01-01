@@ -952,6 +952,12 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 | `REDIS PUBSUB` | Nothing is read and no idle probe is sent, so unread messages wait in the connection. Redis closes a subscriber whose output buffer passes its `client-output-buffer-limit`, and the ingestor subscribes again once its next read finds the connection closed. |
 | `WEBSOCKETS CONNECTION` | The connection keeps reading, so the client answers the server's pings and writes its own on their cadence, and it parks the first data frame it reads. Once a frame is parked it reads nothing further, so a server that pings with a deadline shorter than the rest of the wait closes the connection until the ingestor reconnects. |
 
+An ingestor keeps its transport the same way while the rows it took wait for a relay whose readers
+are behind, and while a pause, a retry or a stop hands on the last rows it took. In a mode that
+acknowledges, an ingestor waits for the acknowledgements of each batch before it reads on, and that
+wait is not one of these: a Kafka consumer group's member whose batch is not answered within
+`max.poll.interval.ms` leaves its group, and the group hands its partitions to another member.
+
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
 drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
 motion, because the payload counts as work its ingestor admitted. In `MODE NO ACK` they also wait
@@ -992,6 +998,9 @@ maximum branch count.
   root identifier
 - the parametrizer defines both the branch identity and its key shape; downstream relays and parametrization-preserving processors must reference that same parametrizer
 - decoded rows are appended to matching destination relays inside that group's branch
+- while a batch of one branch waits for its place in the destination relay, its route takes nothing
+  further, whatever the branch of the next row, and the ingestor reads nothing further from its
+  source; see [Capacity](relay.md#capacity)
 - downstream normal processors keep the same group until a `REINGESTOR` or `EMITTER` boundary
 
 Per-group behavior such as downstream deduplication, reordering, and window aggregation stays scoped to that branch.

@@ -51,17 +51,17 @@ use fjall::Database;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
-use nervix_branches::{BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch};
+use nervix_branches::{BranchRegistry, BranchSnapshotEntry};
 use nervix_checkpoint_replication::{
     Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch,
 };
 use nervix_dns::DnsResolver;
-use nervix_execution::{ChargedBytes, Executor};
+use nervix_execution::Executor;
 use nervix_interconnect::{
-    EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission, RelayAdmissionDecision,
-    RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery, RelayMessagePosition,
-    RelayMessageSpan, RelayPayload, RelayPayloadBranch, RelayPayloadKind, RelayPayloadRoute,
-    RelayRowsOrigin, Transport, WasmStateResetTarget,
+    EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission, RelayAdmissionStatus,
+    RelayCancellationGuard, RelayDelivery, RelayMessagePosition, RelayMessageSpan, RelayPayload,
+    RelayPayloadBranch, RelayPayloadKind, RelayPayloadRoute, RelayRowsOrigin, Transport,
+    WasmStateResetTarget,
 };
 use nervix_models::{
     AckMode, BranchKeyFingerprint, CheckpointLineage, ClientConfigEntry, ClientName,
@@ -167,8 +167,8 @@ use crate::{
         BatchMetricsHandle, BranchEvictionReason, ClientIngestorSeries, EmitterAttemptOperation,
         EmitterAttemptOutcome, EmitterFinishOutcome, EmitterInteractionMetrics, EmitterOpenOutcome,
         EmitterRetryCause, IngestorQuiesceMetrics, MessageMetricsHandle, NodeBatchMetricsSpec,
-        NodeInputMetricsHandle, NodeMessageErrors, RelayMetricRecorders, RelayMetricsHandle,
-        RuntimeMetrics, RuntimeMetricsSnapshot,
+        NodeInputMetricsHandle, NodeMessageErrors, RelayMetricsHandle, RuntimeMetrics,
+        RuntimeMetricsSnapshot,
     },
     registry::{
         BranchAckBoundary, ClientIngestorPlan, ClientIngestorStartPlan, DomainActivationPlan,
@@ -322,6 +322,7 @@ mod ingestion_time;
 mod ingestor_quiesce;
 mod ingestor_start;
 mod ingestors;
+mod installation_wait;
 #[cfg(test)]
 mod installed_revision_fixtures;
 mod internal_batch;
@@ -376,6 +377,7 @@ mod partition_key_offers;
 mod partition_retirement;
 mod planning;
 mod pooled_emitter_clients;
+mod processor_branch_activity;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
 pub mod processor_branch_benchmark;
@@ -400,23 +402,31 @@ mod reingestor;
 mod relay_batch;
 mod relay_batch_delivery;
 mod relay_batch_parts;
+mod relay_binding;
 mod relay_boundary;
+mod relay_branch_readers;
 mod relay_channel;
 mod relay_delivery_charge;
+mod relay_forwarding;
 mod relay_held_messages;
+mod relay_inputs;
 mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
-mod relay_owner_order;
+mod relay_part;
 mod relay_processor_node;
+mod relay_readers;
+mod relay_receiving;
 mod relay_refusal;
 mod relay_repartition;
 mod relay_send_attempts;
+mod relay_sending;
 mod relay_slicing;
 mod relay_state_task;
 mod relay_subscription;
 mod relay_transit;
+mod relay_unit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
 mod remote_ack_watcher;
@@ -700,7 +710,7 @@ use message_error_program::MessageErrorProgramScope;
 use nervix_connector::DomainOffsetPosition;
 pub(in crate::runtime) use nervix_models::IngestorMetadataDeclaration;
 use nervix_models::{DeduplicatorName, ReingestorName};
-pub(in crate::runtime) use node::{RuntimeInner, WeakRuntime};
+pub(in crate::runtime) use node::{RuntimeInner, RuntimeInnerHandle, WeakRuntime};
 use node_drop::NodeDrop;
 use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,
@@ -756,32 +766,32 @@ use processors::{
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
 use record_metadata::RecordMetadataColumns;
-use reingestor::{
-    PlannedReingestorInput, ReingestorInputConsumer, ReingestorRuntimes, ReingestorTask,
-};
+use reingestor::{PlannedReingestorInput, ReingestorRuntimes, ReingestorTask};
 use relay_batch::build_stream_record_batch_preserving_acks;
+use relay_binding::BranchesOwner;
 use relay_boundary::{
-    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
-    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
-    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
-    RemoteRuntimeConsumer, SwapHandoffGuard, UnplacedRuntimeConsumers, addressable_count,
+    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, ReadUnits,
+    RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap, RelayBoundaryServices,
+    RelayOutboundSlot, RelayOwnerRoutes, RelayShared, RelayUnitOwner, RemoteRuntimeConsumers,
+    SwapHandoffGuard, addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
-    OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
-    RelayTryRecv,
+    OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateLease,
 };
+use relay_inputs::UnitInputs;
 use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionFailure,
     RelayInteractionInput,
 };
-use relay_owner_order::{RelayOwnerHandOn, RelayOwnerOrder};
+use relay_part::{PartUse, RelayEnd};
 use relay_processor_node::RelayProcessorError;
+#[cfg(any(test, feature = "benchmarks"))]
+use relay_readers::ReadersOnlyRelay;
+use relay_readers::{ReaderBacklog, RelayRuntimeFanIn, RelayTryRecv};
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
-use relay_transit::{
-    RelayAdmissions, RelayDeferredAdmission, RelayOwnerAdmission, RelayOwnerBatchCompletion,
-    RelayOwnerSend, RelayReceivedAdmission, RelayTransit,
-};
+use relay_transit::{RelayAdmissions, RelayDeferredAdmission, RelayTransit};
+use relay_unit::{RelayHold, RouteChange};
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{
@@ -824,31 +834,32 @@ pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;
 use test_fixtures::single_unit_base;
 #[cfg(test)]
 use test_fixtures::{
-    EntrypointTestDomain, OptionalTestField, TOO_LONG_DURATION_TEXT,
+    EntrypointTestDomain, OptionalTestField, RoutedTestBatch, TOO_LONG_DURATION_TEXT,
     TWO_ITEM_TEST_CHANNEL_CAPACITY, TestIngestHeaders, TestWindow, accepted_large_value_batch,
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
-    branch_key, branch_lifecycle_snapshot, construction, course_that_runs_on, domain,
-    end_test_domain_stop, execute_filter_map_for_test, expression, forwarded_row, holder_start,
-    ingest_metadata_for_test, install_test_domain_execution, install_test_domain_revision,
-    install_test_domain_status, install_unpaced_test_domain, junction_branch_template, key_label,
-    named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,
-    parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
+    branch_key, branch_lifecycle_snapshot, construction, domain, end_test_domain_stop,
+    execute_filter_map_for_test, expression, forwarded_row, holder_start, ingest_metadata_for_test,
+    install_test_domain_execution, install_test_domain_revision, install_test_domain_status,
+    install_unpaced_test_domain, junction_branch_template, key_label, named, nonzero_capacity,
+    offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
+    parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
     row_value, runtime_with_dns, scheduled_model, scheduled_statement, scheduled_statements,
     scheduled_unit_without_reads, single_unit_forced_recovery_base, single_unit_target,
-    staying_unit, string_branch_key, tenant_parametrizer_schedule, test_correlation_key_plan,
+    source_answer, string_branch_key, tenant_parametrizer_schedule, test_correlation_key_plan,
     test_domain_clock, test_domain_clock_authority, test_event_relays, test_execution_revision,
     test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
     test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
-    test_relay_boundary_services, test_repartitioning_revision, test_schema, test_tenant_relay,
+    test_partitioned_services_of, test_reader, test_relay_boundary_services,
+    test_repartitioning_revision, test_schema, test_services_of, test_tenant_relay,
     test_topology_revision, u32_branch_key, unpaced_domain_state,
     unparametrized_subscription_definition, validate_wasm_test_output_groups,
-    validate_wasm_test_outputs, vm_input_from_schema_rows, vm_input_from_test_rows,
-    wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
-    wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
-    wasm_test_generated_output, wasm_test_output, window_aggregate, window_outputs, window_plan,
-    with_inherit_all,
+    validate_wasm_test_outputs, value_of, valued_batch, vm_input_from_schema_rows,
+    vm_input_from_test_rows, wait_for_persisted_runtime_state_lsm, wasm_generated_pool,
+    wasm_guest_column, wasm_guest_stream, wasm_input_acks, wasm_input_for_records,
+    wasm_input_for_values, wasm_test_generated_output, wasm_test_output, window_aggregate,
+    window_outputs, window_plan, with_inherit_all,
 };
 #[cfg(test)]
 pub(crate) use test_fixtures::{
@@ -939,6 +950,12 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 pub(crate) mod report_observer;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod running_graph;
 mod unit_course;
 mod unit_sync;
 mod unit_tenure;
@@ -1231,8 +1248,11 @@ pub(crate) use observability::{
 };
 pub(crate) use ownership_handoff_error::{OwnershipHandoffError, OwnershipHandoffResult};
 pub(crate) use relay_batch::{RelayMessage, RelayRecordBatch};
-pub(crate) use relay_channel::{RelayBroadcast, RelayReceiver as RelaySubscriptionReceiver};
-pub(crate) use relay_subscription::RelaySubscriptionDefinition;
+#[cfg(test)]
+pub(crate) use relay_subscription::SessionsOnlyRelay;
+pub(crate) use relay_subscription::{
+    RelaySubscriptionDefinition, RelaySubscriptionReceiver, SubscribedBatch,
+};
 use relay_subscription::{RelaySubscriptionRefusal, RelaySubscriptions};
 pub(crate) use remote_dispatch::trace_relay_admission_step;
 pub(crate) use runtime_settings::RuntimeEnvironment;
@@ -1247,9 +1267,9 @@ pub(crate) use state_store::{
     restored_uploads::{RestoredUploadIdentity, UploadStart},
     staging_signals::RestoreStagingWork,
 };
-pub(crate) use subscription_interests::{
-    AdvertisedSubscriptionInterest, SubscriptionInterestIndex,
-};
+#[cfg(test)]
+pub(crate) use subscription_interests::AdvertisedSubscriptionInterest;
+pub(crate) use subscription_interests::SubscriptionInterestIndex;
 pub(crate) use subscription_predicate::{
     CompiledSubscriptionPredicate, SubscriptionPredicateCompileContext,
     compile_subscription_predicate, execute_subscription_predicate_on_record,

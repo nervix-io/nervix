@@ -35,8 +35,9 @@ pub(crate) struct RelayRecordBatch {
     pub(super) batch: Arc<RuntimeRecordBatch>,
     pub(super) metadata: RecordMetadataColumns,
     pub(super) acks: RowAcks,
-    /// Lives across the owner buffer, dispatch and runtime consumer queues. The consumer drops
-    /// its share of this hold when it takes the batch.
+    /// Names the batch's messages in the relay that holds it, until the last reader on this node
+    /// took the batch and its last delivery to another node ended. A reader drops its share of
+    /// this hold when it takes the batch.
     pub(super) relay_hold: Option<Arc<RelayMessageHold>>,
     /// Whether the batch's buffers and watermark columns count in the node's total already,
     /// through the claim of the holder that took them first. A batch built anew, or from rows of
@@ -156,6 +157,15 @@ pub(super) struct CutRelayBatch {
     pub(super) first: RelayRecordBatch,
     /// The rows after them.
     pub(super) rest: RelayRecordBatch,
+}
+
+impl CutRelayBatch {
+    /// Drops the prefix half (releasing its hold and shares) and returns the remaining rows.
+    pub(super) fn into_rest(self) -> RelayRecordBatch {
+        let Self { first, rest } = self;
+        drop(first);
+        rest
+    }
 }
 
 impl RelayRecordBatch {
@@ -792,37 +802,6 @@ impl RelayRecordBatch {
         }
     }
 
-    /// Another share of the batch for a relay that only sessions read. The batch's source waits
-    /// until the relay has handed it on, but the batch does not keep its branch alive.
-    pub(super) fn attached_for_sessions(&self) -> Self {
-        Self {
-            key: self.key.clone(),
-            keys: self.keys.clone(),
-            batch: self.batch.clone(),
-            metadata: self.metadata.clone(),
-            acks: self.acks.attached_for_readers(),
-            relay_hold: None,
-            claimed: self.claimed,
-        }
-    }
-
-    /// Whether the batch is left to sessions alone.
-    pub(super) fn is_left_to_sessions(&self) -> bool {
-        self.acks.are_left_to_readers()
-    }
-
-    /// Puts a batch that was left to sessions back in motion in its branch, for a runtime consumer
-    /// that takes it after all.
-    pub(super) fn return_to_branch(&mut self) {
-        self.acks.return_to_branch();
-    }
-
-    /// Leaves the batch to sessions, once every runtime consumer has it. From here on the batch
-    /// keeps no branch alive, and its source goes on waiting for the answer.
-    pub(super) fn leave_to_sessions(&mut self) {
-        self.acks.leave_to_readers();
-    }
-
     /// Completes once the branch of these rows is draining or removed, and never for rows of no
     /// branch. A session holds nobody back for such rows any more: what a draining branch still has
     /// in motion could otherwise wait behind them for as long as the session does not read.
@@ -835,6 +814,7 @@ impl RelayRecordBatch {
 
     /// The copy of this batch a relay hands its detached runtime consumers, which stays in the
     /// relay until each of them has taken it.
+    #[cfg(all(test, feature = "testing"))]
     pub(super) fn detached_for_consumers(&self) -> Self {
         let mut detached = self.detached();
         detached.relay_hold = self.relay_hold.clone();
@@ -957,11 +937,6 @@ impl RelayRecordBatch {
 
     pub(super) fn merged_acks(&self) -> AckSet {
         self.acks.merged()
-    }
-
-    /// Whether a row of this batch carries an acknowledgement that a consumer must complete.
-    pub(super) fn carries_record_acknowledgements(&self) -> bool {
-        self.acks.iter().any(|acks| !acks.is_empty())
     }
 
     /// The batch as a node input that accepted it at `delivered_at` observes it: every row's

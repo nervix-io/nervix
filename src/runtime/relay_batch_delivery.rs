@@ -34,7 +34,6 @@ use super::{
     relay_delivery_charge::{
         DeliveryCourse, DeliveryPreparation, PayloadOf, PreparationStep, PreparedDelivery,
     },
-    relay_refusal::RelayRefusal,
     relay_slicing::OutboundRelayBody,
     remote_ack_owner::RecordsReturn,
     remote_dispatch::{PendingRemoteAckDelivery, RemoteDispatchError, RemoteDispatcher},
@@ -140,26 +139,6 @@ pub(super) enum DeliveryEnd {
     },
     /// Rows were sent and their receiver did not admit all of them.
     Refused(Report<RemoteDispatchError>),
-}
-
-impl DeliveryEnd {
-    /// What the sources of the rows left to send are told.
-    pub(super) fn reason(&self) -> String {
-        match self {
-            Self::Cancelled => RelayRefusal::ChannelLifetimeEnded.to_string(),
-            Self::Unprepared { failure, .. } => format!("{failure:#}"),
-            Self::Refused(failure) => format!("{failure:#}"),
-        }
-    }
-
-    /// Why the rows left to send are refused.
-    pub(super) fn into_refusal(self) -> Report<RelayRefusal> {
-        match self {
-            Self::Cancelled => Report::new(RelayRefusal::ChannelLifetimeEnded),
-            Self::Unprepared { failure, step } => failure.change_context(step.refusal()),
-            Self::Refused(failure) => failure.change_context(RelayRefusal::RemoteAdmission),
-        }
-    }
 }
 
 /// How sending rows in one delivery ended.

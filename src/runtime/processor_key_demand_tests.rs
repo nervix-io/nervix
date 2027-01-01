@@ -176,7 +176,7 @@ impl DrivenClaims<'_> {
             holder: HOLDER,
         };
         self.moves
-            .take_demand(&self.context, &self.template, &self.instances, demanded);
+            .take_demand(&self.context, &self.template, &self.parts, demanded);
     }
 
     /// Tells the unit that the lookup of `key` found it in `holder`.
@@ -186,7 +186,7 @@ impl DrivenClaims<'_> {
             result: Ok(Some(LocatedKey::only_in(holder))),
             offer,
         });
-        assert!(outcome.released.is_empty() && outcome.install.is_none());
+        assert!(outcome.refused.is_none() && outcome.install.is_none());
     }
 
     /// Waits until the lookup of an offered key reported, which failed since no holder runs on the
@@ -207,13 +207,13 @@ impl DrivenClaims<'_> {
     }
 
     /// Takes the branch of `key`, whose lookup is under way, over from the holder, up to the point
-    /// where the holder is asked to forget it. Returns the rows of the key that waited here.
-    async fn take_over_demanded(&mut self, key: &BranchKey) -> Vec<i64> {
+    /// where the holder is asked to forget it.
+    async fn take_over_demanded(&mut self, key: &BranchKey) {
         self.find(key, HOLDER, None);
         self.install(key, INCARNATION).await;
         self.store_owed();
         self.saved().await;
-        self.settle(key).await
+        self.settle(key).await;
     }
 
     /// Waits until `holder` has forgotten `key` alone, and returns the name of the request that
@@ -258,13 +258,10 @@ async fn a_demanded_key_is_claimed_and_stored_without_a_record_of_it() {
     claims.store_owed();
     claims.saved().await;
     assert_eq!(new.unit.stored(), named_branches(&[&new.beta]));
-    assert_eq!(claims.settle(&new.beta).await, Vec::<i64>::new());
+    claims.settle(&new.beta).await;
     claims.asked_to_forget(&new.beta).await;
     assert_eq!(new.unit.counts(), Some(SETTLED));
-    assert!(
-        claims.admit(&new.beta, 20).is_some(),
-        "the key's next record runs at once"
-    );
+    assert!(claims.runs(&new.beta), "the key's next record runs at once");
 }
 
 /// The holder's offer brought the branch, and nothing waited for it since, so the unit had no reason
@@ -284,7 +281,7 @@ async fn a_key_that_an_offer_brought_is_stored_on_demand() {
     claims.assert_unsettled().await;
     claims.store_owed();
     claims.saved().await;
-    assert_eq!(claims.settle(&new.beta).await, Vec::<i64>::new());
+    claims.settle(&new.beta).await;
     claims.asked_to_forget(&new.beta).await;
     assert_eq!(new.unit.counts(), Some(SETTLED));
 }
@@ -314,7 +311,7 @@ async fn a_demand_keeps_an_offered_claim_going_whose_step_failed() {
     claims.install(&new.beta, INCARNATION).await;
     claims.store_owed();
     claims.saved().await;
-    assert_eq!(claims.settle(&new.beta).await, Vec::<i64>::new());
+    claims.settle(&new.beta).await;
     claims.asked_to_forget(&new.beta).await;
 }
 
@@ -329,7 +326,7 @@ async fn the_holder_of_a_settled_key_is_asked_again_to_forget_it() {
     claims.install(&new.beta, INCARNATION).await;
     claims.store_owed();
     claims.saved().await;
-    assert_eq!(claims.settle(&new.beta).await, Vec::<i64>::new());
+    claims.settle(&new.beta).await;
     claims.asked_to_forget(&new.beta).await;
 
     claims.demand(&new.beta);
@@ -351,7 +348,7 @@ async fn the_holder_of_a_settled_key_is_asked_again_to_forget_it() {
 async fn a_demand_for_a_key_that_a_record_waits_for_changes_nothing() {
     let new = NewUnit::new();
     let mut claims = new.claims();
-    assert!(claims.admit(&new.beta, 20).is_none());
+    assert!(!claims.runs(&new.beta));
     claims.find(&new.beta, HOLDER, None);
     assert_eq!(new.unit.counts(), Some(ONE_CLAIM));
     claims.demand(&new.beta);
@@ -361,7 +358,7 @@ async fn a_demand_for_a_key_that_a_record_waits_for_changes_nothing() {
     claims.demand(&new.beta);
     claims.store_owed();
     claims.saved().await;
-    assert_eq!(claims.settle(&new.beta).await, vec![20]);
+    claims.settle(&new.beta).await;
     claims.asked_to_forget(&new.beta).await;
     claims.assert_unsettled().await;
 }
@@ -386,7 +383,7 @@ async fn a_restarted_unit_looks_a_demanded_key_up_and_keeps_it() {
     );
     claims.find(&new.beta, CLAIMANT, None);
     assert_eq!(new.unit.counts(), Some(NOTHING));
-    assert!(claims.admit(&new.beta, 20).is_some());
+    assert!(claims.runs(&new.beta));
 }
 
 /// A unit that restarted with a key already settled in the current epoch does not count it as
@@ -404,7 +401,7 @@ async fn a_restarted_unit_with_a_current_epoch_key_asks_the_demanding_holder_to_
     claims.demand(&new.beta);
     claims.asked_to_forget(&new.beta).await;
     assert_eq!(new.unit.counts(), Some(NOTHING));
-    assert!(claims.admit(&new.beta, 20).is_some());
+    assert!(claims.runs(&new.beta));
 }
 
 /// The holder waited in another epoch, which this unit's part does not belong to.
@@ -431,8 +428,8 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
     let mut holder = HolderBeside::of(&new.unit).await;
     let mut claims = new.claims();
 
-    assert!(claims.admit(&alpha, 10).is_none());
-    assert_eq!(claims.take_over_demanded(&alpha).await, vec![10]);
+    assert!(!claims.runs(&alpha));
+    claims.take_over_demanded(&alpha).await;
     assert_eq!(
         claims.forgotten_by(&mut holder, &alpha).await,
         ProcessorForgetRequest::NAME,
@@ -440,10 +437,7 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
     );
 
     claims.demand(&new.beta);
-    assert_eq!(
-        claims.take_over_demanded(&new.beta).await,
-        Vec::<i64>::new()
-    );
+    claims.take_over_demanded(&new.beta).await;
     assert_eq!(
         claims.forgotten_by(&mut holder, &new.beta).await,
         ProcessorClaimRequest::NAME,
@@ -451,9 +445,9 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
     );
     holder.settlement_after_local_save().await;
 
-    assert!(claims.admit(&gamma, 30).is_none());
+    assert!(!claims.runs(&gamma));
     claims.demand(&gamma);
-    assert_eq!(claims.take_over_demanded(&gamma).await, vec![30]);
+    claims.take_over_demanded(&gamma).await;
     assert_eq!(
         claims.forgotten_by(&mut holder, &gamma).await,
         ProcessorClaimRequest::NAME,
@@ -469,8 +463,8 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
     );
     holder.settlement_after_local_save().await;
 
-    assert!(claims.admit(&delta, 40).is_none());
-    assert_eq!(claims.take_over_demanded(&delta).await, vec![40]);
+    assert!(!claims.runs(&delta));
+    claims.take_over_demanded(&delta).await;
     assert_eq!(
         claims.forgotten_by(&mut holder, &delta).await,
         ProcessorForgetRequest::NAME,

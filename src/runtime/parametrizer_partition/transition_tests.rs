@@ -728,7 +728,7 @@ impl TestNode {
 
     /// Brings every follower of partition `unit` to its owner's table, as the owner's maintenance
     /// does.
-    async fn bring_followers_up_to_date(&self, unit: Unit) {
+    pub(super) async fn bring_followers_up_to_date(&self, unit: Unit) {
         let service = self.service(unit);
         let mut guard = service.owner.lock().await;
         let owner = guard.as_mut().expect("this node owns the partition");

@@ -296,8 +296,10 @@ impl RunningReader {
             source.clone(),
         )
         .assured("the row matches the schema of the relay");
-        let taken = relay_services(&self.runtime, &self.domain, "incoming")
-            .enqueue_owner_batch(&batch, Unit::SINGLE)
+        let services = relay_services(&self.runtime, &self.domain, "incoming");
+        let taken = self
+            .runtime
+            .ingest_stream_boundary_message(&self.domain, &named("incoming"), &services, &batch)
             .await;
         assert!(
             taken.is_ok(),
@@ -502,8 +504,10 @@ fn a_guest_that_was_reset_sends_rows_back_too() {
 }
 
 /// Node-2 took over while node-1 could not be reached. As node-1 hears of it, a row is still in the
-/// relay in front of the reader. It goes on to the reader, whose state nobody continues, so its
-/// source has to send it again.
+/// relay in front of the reader. For attached readers, it goes on to the reader whose state nobody
+/// continues, so its source has to send it again. For a detached reader, the relay already
+/// confirmed the row upon entry before the swap began, while rows arriving once the swap starts
+/// are refused (covered by `rows_are_sent_back_while_the_state_they_end_in_is_left_behind`).
 #[rstest::rstest]
 fn a_row_on_its_way_into_state_left_behind_goes_back_to_its_source(
     #[values(Reader::Window, Reader::DetachedWindow, Reader::Guest)] reader: Reader,
@@ -512,18 +516,24 @@ fn a_row_on_its_way_into_state_left_behind_goes_back_to_its_source(
         let counts = RunningReader::start(reader).await;
         assert!(counts.confirms(1).await);
         let on_its_way = counts.send(2).await;
-        assert_eq!(
-            relay_services(&counts.runtime, &counts.domain, "incoming")
-                .fanout
-                .owner_buffer_len(Unit::SINGLE),
-            Some((1, 2)),
-            "the row is still in the relay as the swap begins"
+        let usage = relay_services(&counts.runtime, &counts.domain, "incoming")
+            .bind_part(&None, None)
+            .assured("an unparametrized relay has its one part")
+            .part()
+            .usage();
+        assert!(
+            usage.taken >= 1,
+            "the row is still in the relay as the swap begins: {usage:?}"
         );
         counts
             .give_up(TakenOver::TheReaderAndItsRelay)
             .await
             .expect("nothing fails the swap");
-        assert!(!counts.is_confirmed(on_its_way).await);
+        if reader == Reader::DetachedWindow {
+            assert!(counts.is_confirmed(on_its_way).await);
+        } else {
+            assert!(!counts.is_confirmed(on_its_way).await);
+        }
     });
 }
 

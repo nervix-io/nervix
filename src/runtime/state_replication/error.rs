@@ -63,6 +63,10 @@ pub(crate) enum StateReplicationError {
         placement: RuntimeStatePlacement,
         lsm: u64,
     },
+    #[error("failed to open the stored copy of {placement}")]
+    OpenStoredCopy { placement: RuntimeStatePlacement },
+    #[error("failed to take the stored copy of {placement} into memory")]
+    InstallStoredCopy { placement: RuntimeStatePlacement },
     #[error(
         "failed to commit {connector} offset {next_offset} for topic '{topic}' partition \
          {partition} in {placement}",

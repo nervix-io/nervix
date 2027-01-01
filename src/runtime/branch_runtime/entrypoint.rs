@@ -138,7 +138,9 @@ impl IngestorRouteTask {
         prepared
     }
 
-    pub(super) async fn flush_key(&mut self, key: &Option<BranchKey>) {
+    /// Hands the buffer of `key` to its branch, once the branch supervisor can take it. A supervisor
+    /// that an enforced stop ended takes nothing more, so the batch is refused for that stop.
+    async fn flush_key(&mut self, key: &Option<BranchKey>, ending: &watch::Receiver<RouteEnding>) {
         let Some(pending) = self.pending.remove(key) else {
             return;
         };
@@ -169,12 +171,17 @@ impl IngestorRouteTask {
             .await
         {
             let BranchHandOver { batch, work } = *error.0;
-            self.handle_batch_failure(
-                &batch.acks,
-                &Report::new(RouteOutputError::Forward {
-                    relay: self.template.branch.root_relay.clone(),
-                }),
-            );
+            let enforced = ending.borrow().stop() == Some(RouteStop::Now);
+            if enforced {
+                refuse_batch_for_stop(&batch);
+            } else {
+                self.handle_batch_failure(
+                    &batch.acks,
+                    &Report::new(RouteOutputError::Forward {
+                        relay: self.template.branch.root_relay.clone(),
+                    }),
+                );
+            }
             // The refused batch leaves the node's count only once its refusal is reported.
             drop(work);
         }
@@ -226,10 +233,12 @@ impl IngestorRouteTask {
         while let Some(batch) = prepared.next() {
             nervix_primitives::task::consume_budget().await;
             match self.admit(batch, domain_clock, ending).await {
-                AdmittedBatch::Buffer(batch) => self.accept_prepared(batch, domain_clock).await,
+                AdmittedBatch::Buffer(batch) => {
+                    self.accept_prepared(batch, domain_clock, ending).await;
+                }
                 AdmittedBatch::Answered => {}
                 AdmittedBatch::Carry(batches) => {
-                    self.flush_all().await;
+                    self.flush_all(ending).await;
                     self.carrying = true;
                     self.carried.extend(
                         batches
@@ -263,12 +272,12 @@ impl IngestorRouteTask {
         }
         match self.admit(batch, domain_clock, ending).await {
             AdmittedBatch::Buffer(batch) => {
-                self.accept_prepared(batch, domain_clock).await;
+                self.accept_prepared(batch, domain_clock, ending).await;
                 true
             }
             AdmittedBatch::Answered => true,
             AdmittedBatch::Carry(batches) => {
-                self.flush_all().await;
+                self.flush_all(ending).await;
                 self.carrying = true;
                 self.carried
                     .extend(batches.into_iter().map(CarriedRouteItem::Prepared));
@@ -395,7 +404,12 @@ impl IngestorRouteTask {
         AdmittedBatch::Buffer(batch)
     }
 
-    async fn accept_prepared(&mut self, mut batch: RelayRecordBatch, domain_clock: &DomainClock) {
+    async fn accept_prepared(
+        &mut self,
+        mut batch: RelayRecordBatch,
+        domain_clock: &DomainClock,
+        ending: &watch::Receiver<RouteEnding>,
+    ) {
         let key = batch.key.clone();
         let estimated_bytes = batch.estimated_bytes();
         if !self.pending.contains_key(&key) {
@@ -457,13 +471,14 @@ impl IngestorRouteTask {
             .flush_policy
             .size_boundary_reached(buffered_bytes)
         {
-            self.flush_key(&key).await;
+            self.flush_key(&key, ending).await;
         }
     }
 
-    pub(super) async fn flush_due(
+    async fn flush_due(
         &mut self,
         domain_clock: &DomainClock,
+        ending: &watch::Receiver<RouteEnding>,
     ) -> BranchBufferTimingResult<()> {
         let snapshot = domain_clock
             .snapshot()
@@ -483,12 +498,12 @@ impl IngestorRouteTask {
         }
         for key in keys {
             nervix_primitives::task::consume_budget().await;
-            self.flush_key(&key).await;
+            self.flush_key(&key, ending).await;
         }
         Ok(())
     }
 
-    pub(super) async fn flush_all(&mut self) {
+    async fn flush_all(&mut self, ending: &watch::Receiver<RouteEnding>) {
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -499,7 +514,7 @@ impl IngestorRouteTask {
         let keys = self.pending.keys().cloned().collect::<Vec<_>>();
         for key in keys {
             nervix_primitives::task::consume_budget().await;
-            self.flush_key(&key).await;
+            self.flush_key(&key, ending).await;
         }
     }
 
@@ -526,7 +541,7 @@ impl IngestorRouteTask {
                 return false;
             }
         }
-        self.flush_all().await;
+        self.flush_all(ending).await;
         true
     }
 
@@ -550,7 +565,7 @@ impl IngestorRouteTask {
                 return;
             }
         }
-        self.flush_all().await;
+        self.flush_all(ending).await;
     }
 
     /// Refuses, for an enforced stop, every batch this route buffered and every one it has not
@@ -780,23 +795,23 @@ impl IngestorRouteTask {
                             &acks,
                             &error.change_context(RouteOutputError::WaitFlushDeadline),
                         );
-                        self.flush_all().await;
+                        self.flush_all(&ending).await;
                         break;
                     }
-                    if let Err(error) = self.flush_due(&domain_clock).await {
+                    if let Err(error) = self.flush_due(&domain_clock, &ending).await {
                         let acks = self.pending_acks();
                         let relay = self.template.branch.root_relay.clone();
                         self.handle_batch_failure(
                             &acks,
                             &error.change_context(RouteOutputError::InspectFlushDeadline { relay }),
                         );
-                        self.flush_all().await;
+                        self.flush_all(&ending).await;
                         break;
                     }
                 }
                 message = input.recv() => {
                     let Some(message) = message else {
-                        self.flush_all().await;
+                        self.flush_all(&ending).await;
                         let stop = ending.borrow().stop().unwrap_or(RouteStop::Finish);
                         self.finish_carried(stop);
                         break;
@@ -890,16 +905,21 @@ impl IngestorRouteRuntime {
     /// limit of its own.
     ///
     /// A planned stop hands what the route task buffered to the branches before they finish, so
-    /// the route task ends first. An enforced stop tells the branches first, so their deliveries
+    /// the route task ends first. An enforced stop asks both at once, so the branches' deliveries
     /// end while the route task refuses what it held.
     pub(in crate::runtime) async fn stop(&self, stop: RouteStop) {
         match stop {
             RouteStop::Finish | RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain => {
-                self.branch_runtime.begin_stop(stop)
+                self.branch_runtime.begin_stop(stop);
+                self.ending.send_replace(RouteEnding::Ending(stop));
             }
-            RouteStop::Now => self.branch_runtime.request_stop(stop),
+            RouteStop::Now => {
+                // The route task learns of the stop first, so it knows why its branches take
+                // nothing more.
+                self.ending.send_replace(RouteEnding::Ending(stop));
+                self.branch_runtime.request_stop(stop);
+            }
         }
-        self.ending.send_replace(RouteEnding::Ending(stop));
         let task = self.task.lock().take();
         if let Some(task) = task {
             task.join_after_shutdown("branch entrypoint").await;

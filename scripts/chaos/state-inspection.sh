@@ -3,12 +3,12 @@
 # inspection statement family through the packaged CLI four times: at the durability milestone,
 # right after the state owner is killed, once the survivors have taken its state over while it is
 # still down, and after recovery. Each typed answer is kept as an observation, and
-# verify-inspection-evidence.sh judges them: every report must name the unit's current owner as the
-# node and process that served it, and a read of the outage must be refused with a typed reason or
-# be answered by a live owner.
+# verify-inspection-evidence.sh judges them: every table must hold the state the run knows of, and a
+# read of the outage must be answered or be refused with a typed reason.
 
 # The families and the statement that reads each of them. A read selects every branch under the
-# serving node's default row bound, which the fixtures stay far below, so a page is complete.
+# serving node's default row bound, which the fixtures stay far below, so one answer is the whole
+# table.
 inspection_families=(
     'relay|SHOW RELAY chaos_profiles MATERIALIZED STATE record'
     'deduplicator|SHOW DEDUPLICATOR chaos_dedup STATE keys'
@@ -46,22 +46,13 @@ inspection_statement() {
     return 1
 }
 
-# Prints the typed refusal a WASM read reported in ERRORS, its stderr. A JSON Lines read refused
-# after it wrote records reports the refusal there, after them, beside the report of the failed
-# command and any unrelated events, which are not answers.
-inspection_stderr_refusal() {
-    local errors="$1"
-    jq -cR 'fromjson? | objects | select(.outcome == "rejected")' "${errors}" 2>/dev/null || true
-}
-
 # Reads FAMILY through HOST with optional CLAUSES and writes the normalized observation, labeled
 # READ_PHASE, to OUTPUT.json. The CLI's stdout stays in OUTPUT.txt, its stderr in OUTPUT.stderr and
 # the answer in OUTPUT.document.json. The answer comes from stdout alone: Docker keeps no order
 # between the two streams, so in one merged transcript the report a refused read prints on stderr
-# could land anywhere in the answer. Only a WASM read refused after it wrote records reports its
-# typed refusal on stderr, after them, and the answer takes that refusal from there. A refusal is an
-# observation like a page; an answer the normalizer cannot read ends the controller, because it is
-# neither product state nor a product refusal.
+# could land anywhere in the answer. A refusal is an observation like a table; an answer the
+# normalizer cannot read ends the controller, because it is neither product state nor a product
+# refusal.
 inspection_read() {
     local family="$1"
     local host="$2"
@@ -185,7 +176,6 @@ inspection_startup() {
 inspection_milestone() {
     local case_dir="$1"
     local host="$2"
-    local owner="$3"
     local dir="${case_dir}/inspection/milestone"
     mkdir -p "${dir}"
     phase 'stateful: inspection at the milestone'
@@ -194,7 +184,6 @@ inspection_milestone() {
         || stateful_fail product 'the reorderer and the correlator did not report the rows they hold'
     inspection_cluster_incarnations "${host}" "${dir}/cluster" "${node_names[@]}" \
         || stateful_fail product 'DESCRIBE CLUSTER did not name the incarnation of every node at the milestone'
-    inspection_owner_incarnation="$(jq -r --arg owner "${owner}" '.[$owner]' "${dir}/cluster.json")"
     stateful_placement "${host}" "${dir}/placement" \
         || stateful_fail product 'the stateful entities could not be described at the milestone'
     inspection_round milestone "${host}" "${dir}/reads"
@@ -231,8 +220,8 @@ inspection_outage_join() {
 }
 
 # Once the survivors have taken the killed owner's state over, and while it is still down: reads
-# every family through HOST until it answers a page, keeping every refused attempt, then the
-# incarnations and the placement the pages must name.
+# every family through HOST until it answers, keeping every refused attempt, then the incarnations
+# and the placement.
 inspection_after_failover() {
     local case_dir="$1"
     local host="$2"
@@ -253,7 +242,7 @@ inspection_after_failover() {
         attempt=1
         while true; do
             inspection_read "${family}" "${host}" "${dir}/reads/${family}-${attempt}" failover
-            if jq -e '.status == "page" or .status == "table"' "${dir}/reads/${family}-${attempt}.json" >/dev/null; then
+            if jq -e '.status == "table"' "${dir}/reads/${family}-${attempt}.json" >/dev/null; then
                 break
             fi
             ((SECONDS < deadline && SECONDS < overall_deadline)) || break
@@ -302,13 +291,11 @@ inspection_verify() {
     local dir="${case_dir}/inspection"
     jq -n \
         --arg state_owner "${state_owner}" \
-        --argjson owner_incarnation "${inspection_owner_incarnation}" \
         --argjson partitions "${stateful_partitions}" \
         --argjson profile_milestone "${stateful_profile_milestone}" \
         --slurpfile held "${dir}/held.ndjson" \
         --slurpfile recovered "${dir}/recovered-batch.ndjson" \
-        '{state_owner: $state_owner, killed: $state_owner, owner_incarnation: $owner_incarnation,
-          partitions: $partitions, profile_milestone: $profile_milestone,
+        '{state_owner: $state_owner, partitions: $partitions, profile_milestone: $profile_milestone,
           batches: {held: $held, recovered: $recovered}}' \
         >"${dir}/context.json"
     local status=0

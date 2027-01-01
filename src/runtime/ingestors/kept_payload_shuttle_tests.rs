@@ -252,7 +252,7 @@ fn the_end_of_a_pause_meets_a_batch<E: FakeIngestorEntity>() {
                 metadata: IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(0)),
             });
         }
-        host.intake_acknowledged(batch, None)
+        host.intake_acknowledged(batch)
             .await
             .assured("the host takes the batch in");
         assert!(ending.await.assured("nothing cancels the end of the pause"));

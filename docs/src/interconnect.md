@@ -1851,33 +1851,36 @@ with one owner, or the partition of a partitioned relay that owns the batch's ke
 Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once, when it
 binds the channel for a branch, and the owner routes of that relay are a table of one owner per unit
 that a schedule replaces whole. The table keeps the committed runtime revision that installed it,
-and every payload sent to a unit's owner along it names that revision; see [Cancellation And Branch
-Changes](#cancellation-and-branch-changes). A schedule that moves one partition's owner retires only
-the channels of that partition's branches; the producers of every other partition keep delivering on
-the channels they hold, and each partition has its own routing generation that a forced recovery
-fences on its own. A node admits a payload sent to a unit's owner only for a unit it owns. Once it
-has installed the route such a payload followed, the receiver refuses one for a unit another node
-owns. Once it has decoded the key it refuses, as `RemoteRelayDecodeError::Unit`, a payload whose key
-lands in a partition other than the one the payload names. A subscription or consumer payload
-carries the unit of the partition owner that fanned it out.
+and every payload sent to a unit's owner along it names that revision or a later one that kept the
+owner; see [Cancellation And Branch Changes](#cancellation-and-branch-changes). A schedule that
+moves one partition's owner retires only the channels of that partition's branches; the producers of
+every other partition keep delivering on the channels they hold, and a forced recovery of one
+partition ends the routes of that partition alone. A node admits a payload sent to a unit's owner
+only for a unit it owns. One that reaches a node whose graph gives the unit to another node goes
+back to its sender as owned elsewhere. Once the receiver has decoded the key it refuses, as
+`RemoteRelayDecodeError::Unit`, a payload whose key lands in a partition other than the one the
+payload names. A subscription or consumer payload carries the unit of the partition owner that
+fanned it out.
 
-For fan-out, the source encodes an Arrow batch once and shares those immutable encoded bytes across
-destinations and transport retries. Delivery metadata, admission state, and attached record
+An Arrow batch that goes to several nodes is encoded once for the deliveries that overlap: an ask
+that begins while another one still has the encoded batch shares those immutable bytes. They go with
+the last ask that carries them, so a batch that waits for its turn, or that its receiver holds back,
+keeps none. A send repeated because its answer was lost carries the same bytes, and an ask made anew
+after a refusal encodes the batch again. Delivery metadata, admission state, and attached record
 acknowledgements remain specific to each destination channel.
 
 Each admitted relay batch occupies a range of message positions under its originating relay
 instance's ID. Runtime fan-out sends the ID and first position to each destination. When a delivery
-splits, to fit a peer's receive bounds or because its rows take too much to describe at once, each
-piece keeps its position in that range. The receiver uses the number of rows to recover the piece's
-span. The DROP report collects these spans and counts their union, so different copies and different
-splits of a message contribute once.
+splits because the batch is too much for one ask, each piece keeps its position in that range. The
+receiver uses the number of rows to recover the piece's span. The DROP report collects these spans
+and counts their union, so different copies and different splits of a message contribute once.
 
 A destination receives one consumer delivery for a relay batch even when it runs both consumers of
-that batch's partition and consumers shared by all partitions. Its local fan-out selects both from
-one registration snapshot, so attached acknowledgement shares match those deliveries. A processor
-unit receives only its partition's batches; a shared consumer retains one bounded queue across all
-partitions. A handoff fences the selected unit's delivery while sibling units keep their channels
-and consumers.
+that batch's partition and consumers shared by all partitions. The delivery names every reader it is
+for, by the reader's graph node and by whether its work is awaited. The destination hands the batch
+to exactly those readers, so its acknowledgement shares match them, and it answers an awaited reader
+that it does not run as not processed. A processor unit receives only its partition's batches. A
+handoff fences the selected unit's delivery while sibling units keep their channels and consumers.
 
 The node's committed `PeerReceiveBounds` cap its encoded and decoded relay body independently.
 The sender reads the claim through its already leased peer pool, without another routing-map
@@ -1907,29 +1910,24 @@ does on a node with a very small one, fails with `RowAboveDescriptionLimit`, whi
 The sending node's own memory can be too small for all rows of a batch as well. That node keeps a
 record of every row whose acknowledgement it waits for, about 100 bytes a row, until the receiver
 has reported the row's outcome. When the records of a batch, together with its body and its
-question, take more than the node's whole relay budget, the node sends some of its rows at a time.
-A batch the budget could hold goes in smaller deliveries too, while other work leaves too little
-room for all of it, and so does one whose body is longer than the sender encodes for one message.
-The bounds and descriptions above can divide each of these deliveries further.
+question, take more than transfer work may hold, the node sends some of its rows at a time.
+A batch the room could hold goes in smaller deliveries too, while other work leaves too little room
+for all of it, and so does one whose body is longer than the sender encodes for one message. The
+bounds and descriptions above can divide each of these deliveries further.
 [Held Deliveries](#held-deliveries) describes how they follow each other.
 
-A definitive refusal of a batch's size, for its bounds or for its descriptions, advances
-no sequence: the sender can re-encode a smaller contiguous row prefix at that unused position.
-Each admitted prefix advances the channel once and transfers only its own row registrations to
-the admission owner. Later refusals shrink only the remaining suffix; they never resend an admitted
+A definitive refusal of a batch's size, for its bounds or for its descriptions, advances no
+sequence: the sender can re-encode a smaller contiguous row prefix at that unused position. Each
+admitted prefix advances the channel once and transfers only its own row registrations to the
+admission owner. Later refusals shrink only the remaining suffix; they never resend an admitted
 prefix. A single row above the bound has a typed capacity failure. Until an admission attempt takes
 ownership, the held channel gate returns an abandoned unused position, so a failed encode, an
-unsendable row or cancellation during sizing cannot leave a sequence gap for the next batch.
-It never returns an admitted position or a position of a different channel incarnation.
-Ordinary unchanged-bound fanout
-keeps its one shared encoded allocation. A destination that asks for the batch in parts gives that
-allocation back before its first part waits for relay memory of its own, because deliveries that
-kept whole bodies through such waits could keep the memory from one another for good. The fan-out's
-next destination encodes the batch again. If an earlier attempt that reached the receiver had an
-uncertain outcome, the sender uses its existing cancellation/reconciliation path instead of treating
-a later refusal as proof that the delivery was unused. An attempt that failed before it asked the
-receiver for anything leaves nothing uncertain. These cursors, attempts and acknowledgement prefixes
-remain in memory.
+unsendable row or cancellation during sizing cannot leave a sequence gap for the next batch. It
+never returns an admitted position or a position of a different channel incarnation. If an earlier
+attempt that reached the receiver had an uncertain outcome, the sender uses its existing
+cancellation/reconciliation path instead of treating a later refusal as proof that the delivery was
+unused. An attempt that failed before it asked the receiver for anything leaves nothing uncertain.
+These cursors, attempts and acknowledgement prefixes remain in memory.
 
 A delivery proceeds as follows:
 
@@ -1981,8 +1979,8 @@ A delivery proceeds as follows:
    delivery keeps only its body, its decoded columns and its acknowledgement watches charged and
    returns the rest of its grant's reservation, the decode room it did not need, before the runtime
    takes the batch in.
-8. When the concrete runtime branch accepts the batch, the receiver sends a terminal admission
-   outcome on its acknowledgement stream to the sender, as [The Acknowledgement
+8. When the branch's part of the relay on the receiving node has taken the batch, the receiver sends
+   a terminal admission outcome on its acknowledgement stream to the sender, as [The Acknowledgement
    Stream](#the-acknowledgement-stream) describes. The sender can then release the channel for the
    next batch, whose grant can reach the receiver before the delivery of that outcome returns there
    and takes the channel's next position all the same, as
@@ -1996,34 +1994,33 @@ A delivery proceeds as follows:
 These steps expose three intentionally different outcomes:
 
 - **Body received** means the complete Arrow body reached the receiving process.
-- **Admitted** means the intended concrete runtime branch accepted the batch.
+- **Admitted** means the intended branch's part of the relay on the receiving node took the batch.
 - **Acknowledged** means the downstream work represented by an attached record acknowledgement
   completed.
 
 While admission or an attached acknowledgement is unresolved, the receiver sends coalesced progress
-events through the reserved management quota. Progress is not what keeps a delivery going: no
-timer on the sender declares a receiver that stops reporting gone. A delivery waits for its
-receiver for as long as liveness and membership keep the receiver run that granted it, as
-[Liveness And Deadlines](#liveness-and-deadlines) states, and ends only at the receiver's verdict, a
-permanent refusal, its route changing, its receiver leaving the cluster, the receiver run that
-granted it ending, which a connection binding a newer run of the node shows, or the delivery's
-admission bound, `REMOTE_RELAY_TOTAL_TIMEOUT` (five minutes by default) from storing its records to
-its admission. A delivery whose receiver left before any of its sends reached that receiver is not
-ended by the departure: it waits for the route that replaces the receiver, as [Cancellation And
-Branch Changes](#cancellation-and-branch-changes) describes. Once the delivery is admitted, the
-sender waits for an attached record
-acknowledgement for as long as the receiver run that admitted it lives, as
-[Record Acknowledgements Follow The Receiver Run](#record-acknowledgements-follow-the-receiver-run)
-describes. Progress keeps the records' ingestors informed; it does not change the delivery outcome.
-For an attached acknowledgement, progress also carries a monotonic sequence and whether all of its
-remaining handoff shares are parked on `REQUIRED WAIT`. Each upstream node parks or reactivates its
-own attached share in sequence order, so a domain drain excludes a parked chain across relay hops.
-The eventual terminal acknowledgement still resolves every share; parking does not acknowledge the
-ingestor or persist an acknowledgement. A terminal acknowledgement can reach the upstream node while
-it still holds its share parked, when the receiver released the share and resolved it before
-reporting the release, as a dropped entity's release of what it held does. The upstream node then
-reactivates its share before resolving it, as every holder does. Admission progress carries no
-parked state.
+events through the reserved management quota. Progress is not what keeps a delivery going: no timer
+on the sender declares a receiver that stops reporting gone. A delivery waits for its receiver for
+as long as liveness and membership keep the receiver run that granted it, as [Liveness And
+Deadlines](#liveness-and-deadlines) states, and ends only at the receiver's verdict, a permanent
+refusal, its route changing, its receiver leaving the cluster, the receiver run that granted it
+ending, which a connection binding a newer run of the node shows, or the delivery's admission bound,
+`REMOTE_RELAY_TOTAL_TIMEOUT` (five minutes by default) from its turn on the channel to its
+admission. A delivery whose receiver left before any of its sends reached that receiver is not ended
+by the departure: it waits for the route that replaces the receiver, as [Cancellation And Branch
+Changes](#cancellation-and-branch-changes) describes. Once the delivery is admitted, the sender
+waits for an attached record acknowledgement for as long as the receiver run that admitted it lives,
+as [Record Acknowledgements Follow The Receiver
+Run](#record-acknowledgements-follow-the-receiver-run) describes. Progress keeps the records'
+ingestors informed; it does not change the delivery outcome. For an attached acknowledgement,
+progress also carries a monotonic sequence and whether all of its remaining handoff shares are
+parked on `REQUIRED WAIT`. Each upstream node parks or reactivates its own attached share in
+sequence order, so a domain drain excludes a parked chain across relay hops. The eventual terminal
+acknowledgement still resolves every share; parking does not acknowledge the ingestor or persist an
+acknowledgement. A terminal acknowledgement can reach the upstream node while it still holds its
+share parked, when the receiver released the share and resolved it before reporting the release, as
+a dropped entity's release of what it held does. The upstream node then reactivates its share before
+resolving it, as every holder does. Admission progress carries no parked state.
 
 Before admission the receiver reports nothing about a delivery's records: their acknowledgement
 watches start only once it has admitted them. Until then the sending node holds the records on their
@@ -2031,15 +2028,18 @@ ingestors' behalf, so it reports them alive to their ingestors itself, every com
 `REMOTE_ACK_ALIVE_INTERVAL` (100 milliseconds by default) the delivery is still under way, whether
 it waits for the relay's dispatch gate, its channel, the storage of its records, a grant or the
 receiver's admission. This applies to a delivery to the relay's owner and to one from the owner to a
-consumer on another node. A delivery admitted within its first interval reports nothing. A batch
-that goes to the relay's owner in parts, as [Held Deliveries](#held-deliveries) describes, is one
-delivery here: every row of it is reported until the owner admitted the last part. A delivery reads
-the interval once it waits and keeps it until it ends, as the receiver keeps the interval the
-delivery carries, so a committed change reaches the next delivery. An ingestor's `ACK TIMEOUT`
-therefore measures how long its records make no progress, not how long their delivery takes to reach
-the next node. A record still on its way when that timeout would have passed is not read again and
-emitted twice. The endings above still end a delivery: when its receiver leaves or its granting run
-ends, or five minutes after it stored its records without being admitted, it fails, and the
+consumer on another node. A delivery admitted within its first interval reports nothing. When a
+batch goes in parts, as [Held Deliveries](#held-deliveries) describes, the two differ in the rows a
+receiver has already admitted. The relay's owner leaves them to the node of the consumer, which
+reports them from then on. A producer that sends to an owner on another node answers its own share
+of every row only once the whole batch is in the relay, so its node goes on reporting all of them
+until then, also when the relay's unit moves to that very node meanwhile and the rest of the batch
+waits there for its place. A delivery reads the interval once it waits and keeps it until it ends, as
+the receiver keeps the interval the delivery carries, so a committed change reaches the next
+delivery. An ingestor's `ACK TIMEOUT` therefore measures how long its records make no progress, not
+how long their delivery takes to reach the next node. A record still on its way when that timeout
+would have passed is not read again and emitted twice. The endings above still end a delivery: when
+its receiver leaves or its granting run ends, or when its admission bound passes, it fails, and the
 ingestor's retry takes over.
 
 Progress and terminal acknowledgements share the bounded application receive queue. The application
@@ -2230,33 +2230,39 @@ logs, at `warn`, one line per receiver with the number it failed.
 
 ### Bounded Correlation And Peer Owners
 
-By default the sender has 8,192 delivery positions and a separate 8,192 admission positions. One delivery
-owns all its record rows, with independent outcomes; filling delivery capacity therefore leaves
-room to register its runtime admission. The opaque acknowledgement number encodes a position,
+By default the sender has 8,192 positions for the records of deliveries and a separate 8,192 for
+their admissions. One delivery owns all its record rows, with independent outcomes, in one position.
+A delivery that finds every position of the kind it needs in use waits for one, and the positions
+that come back go to the deliveries in the order they asked. No delivery is refused for their
+number. A record can keep its position for as long as the rest of the graph takes to answer it,
+while an admission needs only the receiver's decision, so full record positions never hold up a
+delivery whose rows nobody waits for. The opaque acknowledgement number encodes a position,
 generation and row. Resolution validates all three, together with the registrar's full discovery
-identity. An exhausted generation is sealed permanently. A delayed report, terminal reply or
-cleanup cannot change a replacement occupying the same position.
-Unused positions are claimed on demand; only retired positions enter the bounded free queues.
-Shutdown seals fresh claims before scanning positions that were ever claimed, so a concurrent
-registrar either occupies a position shutdown visits or finds it closed. The once-a-second
-acknowledgement sweep scans the same claimed positions and no others: a share whose first claim
-races a sweep is seen by that sweep or by the first one after its registration, and a node that has
-forwarded nothing sweeps nothing.
+identity. A position that has used every generation is sealed permanently, and the delivery that
+found it takes another. Only once every position is sealed do deliveries fail, as
+`CorrelationIdentityExhausted`. A delayed report, terminal reply or cleanup cannot change a
+replacement occupying the same position. Unused positions are claimed on demand; only retired
+positions enter the bounded free queues. Shutdown seals fresh claims and ends the waits for a
+position before it scans the positions that were ever claimed, so a concurrent registrar either
+occupies a position shutdown visits or finds it closed. The once-a-second acknowledgement sweep
+scans the same claimed positions and no others: a share whose first claim races a sweep is seen by
+that sweep or by the first one after its registration, and a node that has forwarded nothing sweeps
+nothing.
 
 Record storage and receiver ACK watches are reserved in the node's total as transfer work. One task per
 admitted batch multiplexes its row watches, with a fixed charge of 1 KiB per row plus 4 KiB for the
 task; a wide frame therefore does not allocate one task per acknowledgement. Pending rows report
-progress every 100 milliseconds. The same committed interval keeps local emitter and
-message-error acknowledgements alive while a connector request is pending, giving a one-second
-ingestor `ACK TIMEOUT` multiple chances to observe progress. Record storage takes its part of the
-delivery's one charge, which the delivery waits for before it encodes its body or stores anything, as
-[Held Deliveries](#held-deliveries) describes; refusing it is typed and occurs before the delivery is
-sent. A delivery stores the records of the rows it carries and of no other: the rows of a later part
-of their batch have none yet. Cancellation before admission resolves every held share
-negatively and returns its position, except that a delivery a route change carries on to the
-unit's new owner, because its former one never admitted it, releases its held shares and leaves its
-rows' acknowledgements to that next delivery. The records of one delivery are one allocation, so the
-end of the last record returns the storage of all of them and its charge at once.
+progress every 100 milliseconds. The same committed interval keeps local emitter and message-error
+acknowledgements alive while a connector request is pending, giving a one-second ingestor `ACK
+TIMEOUT` multiple chances to observe progress. Record storage takes its part of the delivery's one
+charge, which the delivery waits for before it encodes its body or stores anything, as
+[Held Deliveries](#held-deliveries) describes; refusing it is typed and occurs before the delivery
+is sent. A delivery stores the records of the rows it carries and of no other: the rows of a later
+part of their batch have none yet. Cancellation before admission resolves every held share
+negatively and returns its position, except that a delivery a route change carries on to the unit's
+new owner, because its former one never admitted it, releases its held shares and leaves its rows'
+acknowledgements to that next delivery. The records of one delivery are one allocation, so the end
+of the last record returns the storage of all of them and its charge at once.
 
 The receiver reserves a batch's watches in the grant's one charge in Data, together with everything
 else the delivery needs, and takes that charge as an arriving batch while the delivery holds nothing
@@ -2348,22 +2354,24 @@ unless the continuation captured a longer budget than every delivery that channe
 covers such a continuation, which was never granted, so it is refused as `channel_unopened` and
 reopened the same way.
 
-If the receiver's body stream breaks before the complete body arrives, it records
-`BodyInterrupted` as a terminal pre-admission outcome. A later grant or cancellation of that exact
-position returns the typed outcome, so the sender can distinguish it from a runtime rejection and
-from a body whose admission remains uncertain. The sender retains the batch and its record
-acknowledgements under the channel gate, waits at its captured retry cadence, and offers it at the
-next sequence position within the original admission deadline. A cancelled producer or an expired
-deadline stops that retry. The receiver never admits the interrupted position, and a repeated grant
-for it returns the same outcome. This typed outcome is part of the one wire contract and requires
-the fingerprint in the authenticated handshake to change with it. A later receiver run's
-interruption verdict cannot decide a body an earlier run may have admitted. That earlier outcome
-remains indeterminate and the sender does not replay it.
-The same pre-admission outcome applies if the sender resets a complete body while it is still
-waiting to enter a full application queue; the receiver has not delivered that body.
-If the sender's cancellation reaches the receiver before it classifies a broken body, the
-`Cancelled` outcome also proves this position admitted nothing. A live sender retries that held
-batch at the next position; a cancelled producer or channel ends without a retry.
+If the receiver's body stream breaks before the complete body arrives, it records `BodyInterrupted`
+as a terminal pre-admission outcome. A later grant or cancellation of that exact position returns
+the typed outcome, so the sender can distinguish it from a runtime rejection and from a body whose
+admission remains uncertain. The sender retains the batch and its record acknowledgements under the
+channel gate, waits at its captured retry cadence, and offers it at the next sequence position
+within the original admission deadline. A cancelled producer or an expired deadline stops that
+retry. The receiver never admits the interrupted position, and a repeated grant for it returns the
+same outcome. This typed outcome is part of the one wire contract and requires the fingerprint in
+the authenticated handshake to change with it. A later receiver run's interruption verdict cannot
+decide a body an earlier run may have admitted. That earlier outcome remains indeterminate and the
+sender does not replay it. The same pre-admission outcome applies if the sender resets a complete
+body while it is still waiting to enter a full application queue; the receiver has not delivered
+that body. A receiver that gives a batch back, because another node owns its unit by a newer graph
+than its sender follows, records the typed outcome `OwnedElsewhere` for that position in the same
+way. [Cancellation And Branch Changes](#cancellation-and-branch-changes) describes when it does and
+how the batch goes on. If the sender's cancellation reaches the receiver before it classifies a
+broken body, the `Cancelled` outcome also proves this position admitted nothing. A live sender
+retries that held batch at the next position; a cancelled producer or channel ends without a retry.
 
 Lost terminal replies remain reconcilable while their watermark is retained. Every attempt and
 outbound correlation keeps the retention of its own delivery: twice the
@@ -2389,17 +2397,77 @@ committed `REMOTE_RELAY_TOTAL_TIMEOUT`, ten minutes by default, and closes its b
 connections. Routing publication holds one relay owner for each peer the node keeps; normal frame
 and ACK operations use retained owners rather than a node-wide shared-map guard.
 
+### Asking For A Batch
+
+A delivery asks its receiver for one batch, or for one part of it, at a time, and an ask is one
+whole. Everything it takes belongs to that one question and goes back when the receiver refuses it.
+An ask takes what it needs in one order:
+
+1. A position for the records of its rows, when the source of some row waits for an answer.
+2. A turn towards the receiver. A node has as many turns towards a peer as it keeps relay streams to
+   it, two connections of 64 streams. A peer whose endpoint is not known yet has none.
+3. A position for the receiver's decision.
+4. The encoded batch, when another ask for the whole batch still has it or is encoding it now.
+5. One charge of relay memory for the stored acknowledgements, the encoded body and the encoded
+   request together, less a body that another ask already pays for.
+
+One job then encodes the body and the request, the acknowledgements are stored, and the sender asks.
+
+Each of these waits is first come, first served, and nothing that ends one of them waits for the ask
+that is waiting. An ask waits for relay memory while it holds none of it, and one that has its
+memory waits only for streams and for the receiver's answer. So deliveries can together want more
+than the class has, and they take it one after the other. A receiver that takes nothing ties up its
+own turns and no more, and asks for other nodes go past it. An ask waits for its record position
+before it has a turn that a delivery without acknowledgements could use, because that position can
+depend on how long a whole graph takes.
+
+The first in line for relay memory takes every byte that comes back, so it holds up everything
+behind it. Some of that has to finish before the memory comes back: rows this node took from another
+node keep their part of it until they are answered, and evaluating them can need a little more. An
+ask therefore waits in the line only for what comes back without any such work, and that is what the
+node takes to decode one batch: `--execution-relay-decoded-bytes` and
+`--execution-relay-scratch-bytes` together. Several rows that need more than that are asked for only
+when the class has room for all of it at once. Otherwise the delivery asks for half of the rows, and
+halves them again until their charge finds room or is small enough to wait. Nothing of the refused
+ask is sent, and the parts go one right after another. A single row waits for whatever it needs,
+because it has no smaller part.
+
+All of these waits lie within the delivery's one admission bound. Each also ends when the delivery's
+channel ends and when membership removes the receiver, and an ask that is given up returns whatever
+it had. Once the receiver has the whole body, the sender keeps the stored acknowledgements and the
+two positions until the decision, and nothing of the encoded body or the request. An ask whose
+answer was lost keeps all it has and is repeated as it was.
+
+An ask can be too large for its own node. The encoded batch or the encoded request outgrows the
+node's `--execution-relay-encoded-bytes`, or all of the ask together needs more relay memory than
+the whole class has, which no wait would give it. Nothing of such an ask is sent. The delivery asks
+for half of the rows instead, as it does when the receiver wants fewer. Only a single row that large
+fails: as `ExceedsEncodedLimit` for its encoded form, as `RowAboveDescriptionLimit` for its request,
+and as `ExceedsRelayMemory` for the whole ask, with the budget's typed `AdmissionError` beneath it.
+
+A batch above the whole class goes in parts that follow each other, because this node could not keep
+the records of all its rows at once. A part has no more rows than have their records in what an ask
+may wait for in the line, and at least one. The delivery asks for the next part once every row of
+the one before was answered, whatever the answers were, and the memory of their records is back.
+Until then it keeps the rows and the turn on its channel, so no later batch of the branch passes it,
+and nothing else: no position, no turn towards the receiver, no relay memory, no place in the line
+for it and no permit of a dispatch gate. How long the graph behind the receiver takes to answer a
+part does not count towards the delivery's admission bound: each part has a bound of its own, and
+the wait between two of them ends only with the last of these records, the delivery's channel or
+this node. A part that fails fails its own rows and those after it. The rows before it are the
+receiver's.
+
 ### Held Deliveries
 
 A delivery is held back rather than failed while the total on either end has no room for it at the
 moment, because that lack of room ends as the node's other work resolves.
 
 A refusal of a batch's size, by receive bounds or by a request that describes too many rows, creates
-no receiver attempt and holds nothing back. The sender can slice the body again at the
-same unused channel position. If one row cannot fit, the current delivery's unadmitted suffix
-fails; an admitted prefix retains its acknowledgement owners. A later fitting delivery can reuse
-the unused position. Producer submissions are not route-buffer boundaries: rows from separate
-submissions can be collected into the same branch delivery under `FLUSH EACH`.
+no receiver attempt and holds nothing back. The sender can ask for fewer rows at the same unused
+channel position. If one row cannot fit, the current delivery's unadmitted suffix fails; an admitted
+prefix retains its acknowledgement owners. A later fitting delivery can reuse the unused position.
+Producer submissions are not route-buffer boundaries: rows from separate submissions can be
+collected into the same branch delivery under `FLUSH EACH`.
 
 A delivery that needs more than all of the receiver's Data is not held back, because no room that
 returns would be enough for it. A batch with very many acknowledged rows is one, since each row adds
@@ -2475,21 +2543,23 @@ therefore asks at most once every 2.5 seconds, and each ask holds one of the fou
 the management connection reserves until it is answered. A held sender keeps its encoded body, its
 question and its channel, and holds no grant and no memory on the receiver. The hold ends when the
 receiver grants the delivery, refuses it permanently, leaves the cluster, or the delivery's route
-changes or its admission bound passes. A subscriber node that holds a subscription fan-out back
-therefore holds the relay owner's fan-out back with it, as a `BLOCKING` session's full queue does. A
-held subscription fan-out also ends once the subscription interest the owner sees published no
-longer lists that node for the relay, as when the node's last subscription to the relay is deleted:
-nothing there takes the batch any more. The owner gives that delivery up where it stands, without
-waiting for room on the node, the transport asks the node to cancel whatever the delivery started
-there, and the fan-out goes on to the next interested node. The publication puts each index in place
-before it announces it, and the owner marks the announcements it saw before it reads the index, so
-no withdrawal is missed; the production-owner Shuttle check
+changes or its admission bound passes. A subscriber node that holds a subscription's batches back
+holds their branches back with them, as a `BLOCKING` session that does not read does: the batch on
+its way waits for the node, the batch after it keeps its place in the branch's part of the relay,
+and the branch's senders wait behind it, while other branches go on. A held subscription fan-out
+also ends once the subscription interest the owner sees published no longer lists that node for the
+relay, as when the node's last subscription to the relay is deleted: nothing there takes the batch
+any more. The owner gives that delivery up where it stands, without waiting for room on the node,
+and the transport asks the node to cancel whatever the delivery started there. The publication puts
+each index in place before it announces it, and the owner marks the announcements it saw before it
+reads the index, so no withdrawal is missed; the production-owner Shuttle check
 `shuttle_a_withdrawal_racing_a_relay_owners_wait_is_never_missed` races a withdrawal with that wait.
 A subscriber node that falls silent is not taken off that list by gossip alone. It is held for until
 it answers or has failed this node's probes for `NODE_UNAVAILABILITY_TIMEOUT`, so a node that is
 only frozen or overloaded for less than that loses no row. The owner cannot tell it from a crashed
-node meanwhile: a crash of a subscriber's node therefore holds the relay, and with it every other
-reader of the relay, until the node is found unavailable.
+node meanwhile: a crash of a subscriber's node therefore holds the branches whose batches that node
+was to read until the node is found unavailable. The relay's other readers take what those branches
+already hold, and other branches go on.
 
 A sender takes everything a delivery holds of its own node's total as one charge, as transfer work
 (within Data and the Transfer Extra, and the Quiesce Extra while a quiesce holds the sending unit),
@@ -2611,29 +2681,27 @@ them, and the bound has to leave time for that. When it passes before the last p
 parts admitted until then stay delivered and only the other rows fail. An ingestor that then reads
 its whole batch again repeats the delivered rows too.
 
-A receiver keeps a granted delivery's reservation until the runtime has taken the batch in, and a
-relay owner's runtime takes a batch in only once its buffer has room. Two relay owners that fan out
-to each other's consumers could therefore pin each other's Data: each owner's buffer waits on a
-fan-out delivery the other node holds back, while the deliveries filling the other node's Data wait
-on that node's own full buffer. A received batch therefore returns the decode
-room of its grant as soon as it is decoded, keeping only its body, its decoded columns and its
-rows' watches charged.
-Such a cycle then needs the decoded data of the deliveries waiting on full buffers, together with
-the encoded bodies of held senders, to fill Data on both nodes. The five-minute
+A receiver keeps a granted delivery's reservation until the branch's part of the relay has taken the
+batch, which waits for its place there while a reader of the branch has not taken the batch before
+it. Two nodes that deliver to each other could therefore pin each other's Data: a place on one node
+becomes free only through a delivery to the other node, which holds that delivery back because
+deliveries that wait for places there fill its Data. A received batch therefore returns the decode
+room of its grant as soon as it is decoded, keeping only its body, its decoded columns and its rows'
+watches charged. Such a cycle then needs the decoded data of the deliveries waiting for places,
+together with the encoded bodies of held senders, to fill Data on both nodes. The five-minute
 admission bound ends it, failing the held deliveries. The rows of a batch that went whole can also
-come back to its sender in one delivery that needs nearly all of Data, of which the records of
-those rows keep a part. Such a delivery waits for itself, and the same bound ends it.
+come back to its sender in one delivery that needs nearly all of Data, of which the records of those
+rows keep a part. Such a delivery waits for itself, and the same bound ends it.
 
-A batch routed to another node's consumers counts as held relay work there before the receiver
-acknowledges runtime admission. That count spans the admission response, local subscription fan-out
-and delivery to the attached consumers, so a concurrent alteration cannot overlook work between
-the relay owner and its consumers. Completion or cancellation releases the count once. A batch
-delivered to the relay's owner on another node counts there the same way, from before the receiver
-acknowledges admission until the owner's buffer takes it or it moves on to the owner a route change
-installed, so an alteration cannot overlook work between a producer and the relay's owner either.
-The relay already accepted that batch, so it passes a hold that waits for the relay to empty, as
-the owner's fan-out does, and only a hold that changes the relay's routes keeps it out of the owner's
-buffer.
+A batch counts as held relay work on the receiving node from the moment that node admits it, which
+is the moment it enters the branch's part of the relay there. It counts first as a batch in transit,
+until its sender was told and the delivery's own share of each row is answered, and then once for
+each reader that has not taken it. So a concurrent alteration cannot overlook work between a
+producer and the relay's owner, or between the owner and its readers. A batch that waits to enter is
+still its sender's and counts there. The relay already accepted a batch that its owner routed here,
+so that batch passes a hold that waits for the relay to empty, since the relay empties by handing it
+on. Only a hold that replaces the readers here keeps it waiting, unadmitted, until they are
+replaced.
 
 `nervix_interconnect_relay_grant_refusals_total` counts the refusals a node answered and the ones it
 received, by direction and reason; a rising count of capacity refusals received means held
@@ -2723,42 +2791,44 @@ before admission permanently fences that delivery identity, including when cance
 receiver before the original grant request. If admission has already won, cancellation returns the
 known admitted result and does not undo work handed to the runtime.
 
-Removing or evicting a relay owner's branch ends the channels through which that relay's owner
-routes the branch. Removing or evicting an ingestor's, reingestor's or processor's branch cancels
-only that producer's work still waiting for admission. Producers of one relay on one node share a
-channel for a key. A sibling producer can finish a delivery in flight and keep sending through
-that channel. The producer-side channel is retired when its last producer ends. Channels used by
-the relay itself follow the relay owner's branch lifetime, which also covers work the owner has
-already admitted. When a retired channel's key appears again, it opens a fresh incarnation at
-sequence zero. An ended channel's watermark stays on its receiver, reserved in its total, for
-the retention that [Ordering, Retry, And Reconciliation](#ordering-retry-and-reconciliation)
-describes. A burst of returning branches costs no channel its position: a thousand branches that
-expire after a pause and then return open a thousand new channels, and their grants each reserve a
-watermark's charge. While Data has no room for them, their senders hold the deliveries back until
-the watermarks of the channels that ended expire or other work returns room.
+Every channel belongs to the branch's part of the relay on the sending node: at the relay's owner
+the part has one for each node that reads the branch, and on any other node one to the relay's
+owner. Removing or evicting the branch ends the channels of its part with it. Producers of one relay
+on one node share the part's channel for a key, and when a single ingestor, reingestor or processor
+ends its own branch, only that producer's work still waiting for admission is cancelled. A sibling
+producer can finish a delivery in flight and keep sending through the channel. The part of a relay's
+owner stays until what it already accepted is delivered. When a removed branch's key appears again,
+its new part opens fresh channels at sequence zero. An ended channel's watermark stays on its
+receiver, reserved in its total, for the retention that [Ordering, Retry, And
+Reconciliation](#ordering-retry-and-reconciliation) describes. A burst of returning branches costs
+no channel its position: a thousand branches that expire after a pause and then return open a
+thousand new channels, and their grants each reserve a watermark's charge. While Data has no room
+for them, their senders hold the deliveries back until the watermarks of the channels that ended
+expire or other work returns room.
 
-A committed forced ownership change also retires changing relay routes' preceding channel
-generation before the local graph installer waits for dispatch quiescence. The sender interrupts
-its admission wait. A delivery to the fenced former owner whose sends never started an exchange,
-typically because each was still waiting for a connection to a node that stopped, left nothing on
-that owner. It ends at once, releasing its channel position and dispatch permits without a
-cancellation request, and its producer delivers the rows again to the unit's owner on the route the
-installer publishes, so they arrive there exactly once. A producer whose own branch ended meanwhile
-fails those rows instead, as it fails its other work still waiting for admission. Membership can
-also remove the former owner before this node installs the forced change, so that a delivery learns
-its receiver left while the route that names it is still in force. If that owner was not handed the
-delivery's body, the delivery is not failed then either, even though it may have asked for its grant
-already: it releases its channel position, its channel and its dispatch permits, which the installer
-and any other change take without waiting for it, and waits until the installation retires its
-channel, until a forced-recovery swap on this node arms deferred lost-owner handoff for that unit,
-until membership lists the former owner live again, as a voter that returns within the
-failover grace keeps its work, or until its admission bound passes. When a forced-recovery swap arms
-deferred lost-owner handoff, unadmitted rows destined for the departed owner are handed over to the
-relay's services on this node (`DeferredOwnerDeliveries`) so the producer finishes immediately
-without stalling upstream swap stages, and the relay's drainer delivers them once in per-branch FIFO
-order as soon as the swap publishes the replacement owner. Otherwise its producer delivers the
-rows to the unit's owner on the current route, which is the returned owner when the route never
-changed, and only the admission bound or this node's own stop fails them.
+A committed forced ownership change also ends every channel along a relay route it replaces. The
+local graph installer installs the next route first, while it holds the relay's gates, and then ends
+the former one, which interrupts the admission wait of its senders. A delivery to the former owner
+whose sends never started an exchange, typically because each was still waiting for a connection to
+a node that stopped, left nothing on that owner. It ends at once, releasing its channel position
+without a cancellation request, and its producer delivers the rows again to the unit's owner on the
+route the installer put in place, so they arrive there exactly once. A producer whose own branch
+ended meanwhile fails those rows instead, as it fails its other work still waiting for admission.
+Membership can also remove the former owner before this node installs the forced change, so that
+such a delivery learns its receiver left while the route that names it is still in force. If that
+owner was not handed the delivery's body, the delivery is not failed then either, even though it may
+have asked for its grant already: it releases its channel position and its channel, holds no
+dispatch permit that the installer or any other change would wait for, and waits until the
+installation replaces its route, until a forced-recovery swap on this node arms deferred lost-owner
+handoff for that unit, until membership lists the former owner live again, as a voter that returns
+within the failover grace keeps its work, or until its admission bound passes. When a
+forced-recovery swap arms deferred lost-owner handoff, unadmitted rows destined for the departed
+owner are handed over to the relay's services on this node (`DeferredOwnerDeliveries`) so the
+producer finishes immediately without stalling upstream swap stages, and the relay's drainer
+delivers them once in per-branch FIFO order as soon as the swap publishes the replacement owner.
+Otherwise its producer delivers the rows to the unit's owner on the current route, which is the
+returned owner when the route never changed, and only the admission bound or this node's own stop
+fails them.
 
 A node that stops awaits no such route: when every node stops, failover publishes none, and the
 node's save would wait for it without end. Once the node's intake closes, a delivery that finds its
@@ -2770,97 +2840,106 @@ membership removes it. Its admission bound does not end the asking, because whet
 admitted the rows decides whether anything is lost. The forced change follows the cluster's loss
 verdict on that owner, which membership need not share: while the packets this node sends the former
 owner are lost and every other link works, gossip still lists the owner live, and no answer comes.
-The installer therefore withdraws the route of each unit whose owner it moves before it retires that
-route, and a delivery whose route was withdrawn also ends, still unconfirmed, once this node's own
-health probes of the former owner's run fail, the evidence placement acts on for a run recorded
-lost. It gives its channel position and dispatch permits back, so the installer never waits for an
-owner the cluster replaced and this node cannot reach, and its cancellation guard goes on cancelling
-it on the former owner in the background. A former owner this node still reaches answers as before.
-An admitted result keeps the receiver's record-ACK obligation. A confirmed cancellation says that
-the former owner admitted none of the rows and no longer can, so it is not a failure of the rows:
-their producer delivers them again to the unit's owner on the published route, exactly as it does
-the rows of a delivery that never reached the former owner. A live owner that [runs no
+The installer therefore ends the route of each unit whose owner it moves as one whose node was given
+up, and a delivery along such a route also ends, still unconfirmed, once this node's own health
+probes of the former owner's run fail, the evidence placement acts on for a run recorded lost. It
+gives its channel position back, so the installer never waits for an owner the cluster replaced and
+this node cannot reach, and its cancellation guard goes on cancelling it on the former owner in the
+background. A former owner this node still reaches answers as before. An admitted result keeps the
+receiver's record-ACK obligation. A confirmed cancellation says that the former owner admitted none
+of the rows and no longer can, so it is not a failure of the rows: their producer delivers them
+again to the unit's owner on the published route, exactly as it does the rows of a delivery that
+never reached the former owner. A live owner that [runs no
 graph](./control-plane.md#a-node-that-runs-no-graph) gives back everything it was sent this way. The
 same holds for an unconfirmed delivery whose body no run was handed. Only an unconfirmed delivery
 whose body the former owner was handed fails its held record ACKs for ingestor retry, with possible
-replay duplicates. The automatic replay contract does not change. The installer publishes successor
-routes only after completing the local swap, so another dispatch cannot open a fresh channel toward
-a preceding consumer while that fence is held.
+replay duplicates. The automatic replay contract does not change. The gates stay closed until the
+local swap is complete, so no sender opens a channel along a route the change replaces.
 
 Each node installs a route change independently, so an ingress batch can reach a unit's new owner
-before that node has installed the change. The batch's ingress route therefore names the committed
-runtime revision that installed the route its sender followed, and the receiver looks at the
-revision that installed its own owner table and at the newest one it has applied in full:
+before that node installed the change, or the former owner after that node has. The batch's ingress
+route therefore names the newest committed runtime revision known to install the route its sender
+followed: the one that made the route, or a later one that kept its owner. A receiver that does not
+own the unit compares it with the revision of its own route and with the newest one it has applied
+in full:
 
 - While neither reaches the sender's, the receiver is the node behind. It holds the batch under its
-  existing grant while the change installs, and admits it once it owns the unit, within the
-  delivery's admission bound and while the sender keeps the delivery open.
+  existing grant until the change is installed here, within the delivery's admission bound and while
+  the sender keeps the delivery open. It then admits the batch if it owns the unit, and gives it
+  back if it does not.
 - While its own route names a member the transport has removed, it holds the batch in the same way,
-  because the failover that replaces that member is still to come.
-- Otherwise a route that names a different live owner refuses the batch at once. The sender is the
-  node behind, and a batch held for it would keep it from installing the change that ends the
-  delivery.
+  because the failover that replaces that member is still to come. It does so as well while the
+  relay's execution has just begun here and no route is installed yet.
+- Otherwise the sender is the node behind, and the receiver gives the batch back at once. A part
+  that a change replaces delivers what it has left before it stops, so a batch held until its sender
+  has its next route could keep that route from being installed.
 
-The first hold always waits for a node that has yet to install the revision the batch names, while
-every delivery that node still has on its way names an earlier one, so two such holds never wait for
-each other. Full buffers can still tie a hold to a longer wait, whichever rule holds the batch: the
-receiver's swap first waits for the deliveries that took their dispatch permits before it, and one
-of them can wait for room that only the held batch's sender frees. That swap then ends at
-`ENTITY_GATE_DEADLINE` and is tried again, and the hold ends with the delivery's admission bound.
-[Relay Capacity 02](https://app.clickup.com/t/86bd1z226) removes this wait, because no delivery then
-holds a dispatch permit while it waits. A route no committed revision installed names none, and its
-receiver has nothing to wait for.
+A batch given back ends its admission as `RelayAdmissionStatus::OwnedElsewhere`: the receiver holds
+nothing of it, and this position cannot admit it any more. No row fails for that. The sender keeps
+the batch and its turn on the branch's channel, holds no dispatch gate and no room on the receiver,
+and waits until its own route stands under a later revision than the one the batch named. Another
+route has then taken its place, or the sender's node has applied a later revision that keeps it. A
+revision that leaves the relay's domain as it is installs no route, so the sender reads the newest
+revision its node has applied as well. The batch then goes along the route in force and names that
+later revision, so two nodes that follow different graphs never pass a batch to and fro. The wait
+ends with the delivery's admission bound, and at once when the sender's node stops or the batch's
+producer ends. It also ends at once while an installation of the sender's node in that domain waits
+for work in hand, because the installation brings the next route only after that work, and the work
+can stand behind this batch. In each of these cases the rows fail. Such a wait arises where a node
+catches up on a change it had missed, ends an entity a statement drops while it works, or stops the
+domain's whole execution. A coordinated change commits once the parts it ends hold nothing, so its
+installation has none ([Dispatch-gate
+engagement](data-plane-concurrency.md#dispatch-gate-engagement)).
+
+Two such holds never wait for each other: a receiver holds a batch for a revision it has yet to
+install, while every delivery its own node still has on its way names an earlier one. No delivery
+holds a dispatch permit while it waits, so neither a held batch nor one that was given back keeps a
+gate from closing. A route no committed revision installed names none, and its receiver has nothing
+to wait for.
 
 ### Consumers That Leave The Receiver
 
-The relay owner also fences the start of each buffered batch's fan-out against its local schedule
-swap. It acquires a dispatch permit before reading the local and remote consumer sets, and keeps
-that permit through fan-out, attachment of the consumer ACK shares, and resolution of the owner's
-share. A swap closes the gate
-and waits for existing permits before changing those sets. If the gate is already closed when a
-buffered batch starts fan-out, the batch waits for the swap and then fans out along the routes the
-swap published. A coordinated hold that waits for relays to empty holds producers only, so the
-drain completes by delivering what the owner buffered rather than refusing it. In particular, an
-attached sibling on the old destination cannot acknowledge a batch while another attached consumer
-moves to a new destination before the owner selected routes for that batch.
+A relay's owner decides who reads a batch as it stores the batch in its branch's part. The sender
+first waits for its turn there. It then takes a dispatch permit, reads the local and remote reader
+sets, divides the batch's acknowledgements among them, stores the batch and gives the permit back. A
+swap closes the gate and waits for existing permits before it changes those sets. A sender that has
+its turn and finds the gate closed keeps the turn through the hold, and stores its batch for the
+readers the swap published. In particular, an attached sibling on the old destination cannot
+acknowledge a batch while another attached consumer moves to a new destination before the owner
+selected routes for that batch. A routed delivery that reaches a node while that node's swap
+replaces the batch's readers waits there, unadmitted, until the swap is over. A delivery on its way
+to another node holds no permit on the sending node, so two nodes that swap at once never wait for
+each other.
 
-A routed delivery that reaches a node while that node's swap replaces a consumer of the relay waits
-there, already admitted, and then goes to the replacement. One that reaches a node while that node's
-swap holds its partition still fails its record acknowledgements: the owner's next batch of the
-branch would wait behind it under the owner's permit, and two nodes swapping at once must not wait
-for each other. [The holds of a schedule
-swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap) describes both.
-
-The receiver decides admission before it hands the batch to the runtime consumers of the relay, and
-it hands the batch to the consumers that run on the node at that moment. An owner routes an attached
-batch to a node because its schedule places an attached consumer of the relay there. During a
-partition transition, a unit retained only to hold old branch state takes no new input and is not
-a remote consumer route. A retained single unit does not become a whole-relay destination for the
-new partition units.
+The receiver admits a routed batch by handing it to the readers the delivery names, as they run on
+the node at that moment. An owner routes an attached batch to a node because its schedule places an
+attached consumer of the relay there. During a partition transition, a unit retained only to hold
+old branch state takes no new input and is not a remote consumer route. A retained single unit does
+not become a whole-relay destination for the new partition units.
 
 A consumer can leave the node after the owner routed the batch: a forced recovery moves every
 runtime node off a node that application health or gossip judged unavailable, including one that is
-still running. The node stops the moved consumer when it applies the published schedule. The gap
-between admission and dispatch can be long: the receiver sends the terminal admission outcome to
-the owner before it dispatches the batch, and that send waits, and is sent again, until it reaches
-the owner or membership removes the owner.
+still running. The node stops the moved consumer when it applies the published schedule. The time
+between the owner's choice and the hand-over can be long, because the delivery waits for its place
+in the branch's part of the relay on the receiving node.
 
-When a relay keeps its owner during forced recovery, the swap withdraws its removed remote
-consumer routes before waiting for fan-out to finish. If the owner's probes cannot reach the old destination,
-an already-started delivery stops waiting for its admission answer and gives back its dispatch
-permits. Cancellation continues in the background. An indeterminate admission fails the held
-record acknowledgements so the ingestor can send the records again. A destination still serving
-the unit keeps its settlement obligation, including when its acknowledgement mode changes. A
-reachable former destination can still settle deliveries it had begun receiving.
+When a relay keeps its owner during forced recovery, the swap withdraws its removed remote consumer
+routes and then waits for the deliveries under way on them to settle. If the owner's probes cannot
+reach the old destination, an already-started delivery stops waiting for its admission answer.
+Cancellation continues in the background. An indeterminate admission fails the held record
+acknowledgements so the ingestor can send the records again. A destination still serving the unit
+keeps its settlement obligation, including when its acknowledgement mode changes. A reachable former
+destination can still settle deliveries it had begun receiving.
 
-When forced recovery takes the owner itself from a node that still runs, the swap there keeps that
-owner's routes open until the owner has handed on what its buffer holds. Before it stops or holds
-anything, it withdraws every destination of those routes: the nodes of the relay's consumers and
-those of its subscribers. A delivery to one of them ends in the same way once the destination has
-failed the node's own probes for `NODE_UNAVAILABILITY_TIMEOUT`, so the owner's end never waits for a
-node that only membership still lists. Fewer failed probes do not end it, neither while it is on its
-way nor while the owner asks what became of it. A node that wakes after it was frozen may see its
-first probes fail although no other node is gone, and what its owner holds would be lost.
+When forced recovery takes the owner itself from a node that still runs, the swap there keeps the
+departing owner's delivery routes open until what its parts hold has been handed on. Before it stops
+or holds anything, it withdraws every destination of those routes: the nodes of the relay's
+consumers and those of its subscribers. A delivery to one of them ends in the same way once the
+destination has failed the node's own probes for `NODE_UNAVAILABILITY_TIMEOUT`, so the owner's end
+never waits for a node that only membership still lists. Fewer failed probes do not end it, neither
+while it is on its way nor while the owner asks what became of it. A node that wakes after it was
+frozen may see its first probes fail although no other node is gone, and what its parts hold would
+be lost.
 
 That node also lists every other one as gone until it hears from each again. By then it may already
 have the schedule that takes its work away. An owner that stays refuses a batch at once when
@@ -2873,13 +2952,14 @@ probes for the whole `NODE_UNAVAILABILITY_TIMEOUT` or is no member of the cluste
 route ends, when its own node stops, and when the delivery's admission bound passes. A subscriber's
 node gets no such wait.
 
-A routed batch that carries record acknowledgements and finds no attached consumer of its relay on
-the receiving node fails those acknowledgements. Its admission stands, so the transport does not
-send it again, but the owner receives a failed record acknowledgement and fails its ingestor attempt.
-The ingestor then redelivers the record along the owner's current routes. The receiver never reports
-an attached record acknowledged when no attached consumer took the batch, so an attached record
-cannot be committed at its ingestor without a consumer having completed it. A batch without record
-acknowledgements, such as a detached send, completes at admission as before.
+A routed batch that names an attached consumer the receiving node does not run is refused before its
+admission when none of the readers it names is there. When another reader it names is there, that
+reader gets the batch, the admission stands, and the receiver answers the batch's record
+acknowledgements as failed. Either way the owner fails its ingestor attempt. The ingestor then
+redelivers the record along the owner's current routes. The receiver never reports an attached
+record acknowledged when an attached consumer the batch was sent for did not take it, so an attached
+record cannot be committed at its ingestor without that consumer having completed it. A detached
+consumer that is gone does not count as missing.
 
 When an internal reconfiguration leaves an active, non-dropped consumer (processor, emitter or
 reingestor) assigned to no cluster node (`owner=-`), the relay's owner does not omit it and
@@ -3608,19 +3688,19 @@ branch, and [WASM Processor Description Operation](#wasm-processor-description-o
 them. Neither makes a save, has one offered or written, or takes ownership.
 
 A replica acknowledges a checkpoint of what a processor keeps for its branches, of the branch
-lifecycle that names the branches, and of a graph node's metric totals only after it has written the
-checkpoint to its own stable storage and synchronized it, never on receipt. A replica that already
-holds the announced revision of that state, or a newer one, synchronizes and acknowledges what it
-holds again. An acknowledgement that ended because the owner left sets out again once the owner is
-back, so the owner learns of the copy without another announcement. A node without stable storage
-acknowledges nothing. No processor waits for these acknowledgements before it answers a source or
-takes its next input: a replica that is unreachable, lagging, or failing to install only keeps an
-older copy until it takes the newest one. The owner announces the branch of an unparametrized
-processor to its replicas as soon as it appears, and, at most once every
-`--runtime-state-publication-interval`, the new branches of every other processor whose branches
-publish state and the branches a parametrizer partition creates, storing each lifecycle before it
-offers it. A processor unit that restores its branches announces the lifecycle it restored the same
-way, at once unless it may have given keys away ([Naming a new branch to its
+lifecycle that names the branches, of a relay's materialized rows and of a graph node's metric
+totals only after it has written the checkpoint to its own stable storage and synchronized it, never
+on receipt. A replica that already holds the announced revision of that state, or a newer one,
+synchronizes and acknowledges what it holds again. An acknowledgement that ended because the owner
+left sets out again once the owner is back, so the owner learns of the copy without another
+announcement. A node without stable storage acknowledges nothing. No processor waits for these
+acknowledgements before it answers a source or takes its next input: a replica that is unreachable,
+lagging, or failing to install only keeps an older copy until it takes the newest one. The owner
+announces the branch of an unparametrized processor to its replicas as soon as it appears, and, at
+most once every `--runtime-state-publication-interval`, the new branches of every other processor
+whose branches publish state and the branches a parametrizer partition creates, storing each
+lifecycle before it offers it. A processor unit that restores its branches announces the lifecycle
+it restored the same way, at once unless it may have given keys away ([Naming a new branch to its
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
 
 Before a forced takeover reads its first copy, its coordinator closes the confirmation gate on the
@@ -3651,12 +3731,12 @@ owner's branch lifecycle before it installs any branch checkpoint, and the repli
 checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
 [WASM State And Recovery](./wasm-state.md#copies) describes how a guest's saves reach the replicas.
 
-A replica takes Kafka offsets and a relay's materialized rows into memory, acknowledges them then,
-and stores them on its own snapshot schedule. [How Copies Reach The
-Replicas](./shutdown.md#how-copies-reach-the-replicas) compares all kinds of state. A
-[`SYNC`](./domains-and-time.md#saving-a-domain-on-request) counts none of these acknowledgements. It
-asks each replica for its [copy](#drain-exchange) of a whole unit instead, and [the replica stores
-its copy](./data-plane-concurrency.md#copies-a-sync-follows) before it answers. The ordinary
+A replica takes Kafka offsets into memory, acknowledges them then, and stores them on its own
+snapshot schedule. [How Copies Reach The Replicas](./shutdown.md#how-copies-reach-the-replicas)
+compares all kinds of state. A [`SYNC`](./domains-and-time.md#saving-a-domain-on-request) counts
+none of the ordinary acknowledgements. It asks each replica for its [copy](#drain-exchange) of a
+whole unit instead, and [the replica stores its
+copy](./data-plane-concurrency.md#copies-a-sync-follows) before it answers. The ordinary
 acknowledgements, and the commits that wait for them, are the same with and without a `SYNC`.
 
 A replica catches the branch-keyed entities it replicates up in rounds, one replica task for each
@@ -3816,7 +3896,9 @@ start of its next round and fetches or acknowledges each announced revision then
 offers `BranchCheckpointsChanged`, the revision of the lifecycle it tells its replicas of and how
 far its catalog of the entity's branch checkpoints reached, to each replica that takes the entity's
 offers, at most once every `--runtime-state-publication-interval` while the entity's branches
-change or it begins to wait for its replicas to have one, keeping at most one in-flight offer and
+change, it begins to wait for its replicas to have one, or it saves a lifecycle that they have to
+confirm before [a moved key's claim is
+settled](./data-plane-concurrency.md#confirming-a-forget), keeping at most one in-flight offer and
 at most one return-wait per `(entity, replica)` so repeated publications coalesce onto the newest
 offer and end when the replica leaves the schedule or the lifecycle ends; a round it alone starts
 asks for the lifecycle or reads the catalog only when the replica
@@ -3865,8 +3947,11 @@ while the node keeps one and otherwise seals the kept rows again, which gives th
 releases each bounded chunk before the next. Local periodic persistence writes the same container as
 64 KiB segments, synchronizes data before replacing the header, and retains the namespace selected
 before executor admission. An ownership handoff saves the relay the same way and describes the copy
-its store then holds. No path requires a reservation proportional to container length, and neither a
-save nor an answer to another node waits for staging room.
+its store then holds. A replica writes the chunks it receives into its own state store. The store
+selects the copy once its length and digest are those of the description, and the replica forces it
+to disk before it takes the rows into memory and acknowledges them. No path requires a reservation
+proportional to container length, and neither a save nor an answer to another node waits for staging
+room.
 
 Kafka offset replica catch-up first asks `describe_kafka_offsets` on the Commands pool whether
 the owner's revision advanced. Its typed answer distinguishes an unchanged revision, a newer

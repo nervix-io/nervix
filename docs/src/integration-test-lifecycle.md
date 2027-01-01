@@ -915,21 +915,19 @@ arrived. The deduplicator forgets a key whose summary it could not forward and
 drops one it already forwarded, so a repeated payment yields its summary exactly once.
 
 The web console's busy relay tab outline and the CLI's high-volume subscription outline post their
-270 metrics through an acknowledged HTTP endpoint, `MODE ACK MAX 8 ACK TIMEOUT 60s` with `ON
-QUIESCE REJECT RETRY AFTER 1s`. They keep four posts in flight, half the window, through one
-client. Each post repeats a 503 until the endpoint answers 200 with a completed outcome, for at
-most 300 seconds per metric, and the step ends when every post is answered. The endpoint answers
-only after the relay owner has handed the row to the subscriber's node, so the 30-second wait for
-the final row then covers only the subscriber's node, the session and the client. Under `MODE NO
-ACK` the endpoint answered 202 as soon as the row was queued on the intake node. That node's branch
-runtime keeps queuing a branch's rows while one of them is in flight to the relay's owner, so
-posting does not wait for delivery at all. In a loaded three-node run both relay hops of each row
-were slow, and posting finished while most rows were still queued. The console held rows 1 to 135
-when its wait ended, and the outline failed on rows the relay was still delivering. `relay owner
-fan-out for domain ... waits ... before each batch` makes every owner fan-out of a domain wait
-first. The slow busy relay outline uses it to post 20 metrics one at a time while each fan-out
-waits three seconds, so the relay needs a minute to deliver them. An unacknowledged post of the
-same rows finishes within seconds and leaves most of them queued past the console's wait.
+270 metrics through an acknowledged HTTP endpoint, `MODE ACK MAX 8 ACK TIMEOUT 60s` with `ON QUIESCE
+REJECT RETRY AFTER 1s`. They keep four posts in flight, half the window, through one client. Each
+post repeats a 503 until the endpoint answers 200 with a completed outcome, for at most 300 seconds
+per metric, and the step ends when every post is answered. The endpoint answers only after the relay
+owner has handed the row to the subscriber's node, so the 30-second wait for the final row then
+covers only the subscriber's node, the session and the client. Under `MODE NO ACK` the endpoint
+answers 202 as soon as the ingestor's route took the row. The last rows can then still wait on the
+intake node, each behind the one before it, and on a loaded host each of a row's relay hops can be
+slow, so the wait for the final row would have to cover them as well. `relay owner fan-out for
+domain ... waits ... before each batch` makes every owner fan-out of a domain wait first. The slow
+busy relay outline uses it to post 20 metrics one at a time while each fan-out waits three seconds,
+so the relay needs a minute to deliver them, and the step ends only once the last of them was
+delivered.
 
 The fixture for large guest saves feeds its WASM processor from a Kafka ingestor in
 `MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest save in the owner's memory. The disk
@@ -1741,24 +1739,23 @@ arrive exactly once from the new owner. The rows that follow the duplicate check
 nothing before them: a branch keeps its rows in order, so a repeated row that a slow host delivers
 after the check's five silent seconds still fails the scenario.
 
-The paced branch-buffering outline runs its domain at rate 1200 with one-minute logical input
-flush and collection, a six-second period and skew, and a five-hour branch TTL. Each of these is
-sixty times the physical time it takes, so the flush and the collection each still close 50 ms
-after they open, while a physical clock would hold each for a minute. The receive budget is ten
-seconds: six times shorter than the wrong clock's first window, and longer than relay delivery
-takes on a loaded runner. With one-second windows at rate 20, the budget had to stay below a
-one-second physical cadence, and its 800 ms then measured relay delivery as much as the clock. A
-relay owner fans out one batch at a time, across every branch of the relay, and waits
-for each remote receiver to admit the batch before it takes the next one. On three nodes the
+The paced branch-buffering outline runs its domain at rate 1200 with one-minute logical input flush
+and collection, a six-second period and skew, and a five-hour branch TTL. Each of these is sixty
+times the physical time it takes, so the flush and the collection each still close 50 ms after they
+open, while a physical clock would hold each for a minute. The receive budget is ten seconds: six
+times shorter than the wrong clock's first window, and longer than relay delivery takes on a loaded
+runner. With one-second windows at rate 20, the budget had to stay below a one-second physical
+cadence, and its 800 ms then measured relay delivery as much as the clock. A relay sends the next
+batch of a branch to another node only after that node admitted the one before. On three nodes the
 placement puts other nodes between a row's ingestor, both relay owners, the reingestor and the
-session, so each owner fan-out and each delivery to a remote owner waits for an admission between
-nodes; on one node every hop is local. In a loaded parallel run the first rows of the two tenants
-arrived 269 ms apart and both second rows missed the 800 ms deadline. A relay owner that spends
-that long on each batch produces exactly that pattern. A companion outline makes every relay owner
-wait 250 ms before each batch: at the 800 ms budget that wait failed the same way on one and three
-nodes, while the outline requires every row within the ten-second budget. A five-second budget
-held at 48 run slots on 16 runtime workers, with last receipts up to 3.4 seconds, but not in a
-full CI shard, where the first row took 3.6 seconds and the other three missed the deadline.
+session, so a tenant's second row can wait for an admission between nodes at each hop; on one node
+every hop is local. In a loaded parallel run, with relay owners that handed on one batch at a time
+for all branches together, the first rows of the two tenants arrived 269 ms apart and both second
+rows missed the 800 ms deadline. A companion outline makes every batch wait 250 ms before it enters
+a relay at its owner: at the 800 ms budget that wait failed the same way on one and three nodes,
+while the outline requires every row within the ten-second budget. A five-second budget held at 48
+run slots on 16 runtime workers, with last receipts up to 3.4 seconds, but not in a full CI shard,
+where the first row took 3.6 seconds and the other three missed the deadline.
 
 Each outline's bounded payload sample owns the raw session on a runtime task and records every
 receipt instant, while Cucumber only awaits the completed sample. Checking the deadline between

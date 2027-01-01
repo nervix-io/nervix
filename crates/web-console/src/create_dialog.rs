@@ -1452,8 +1452,38 @@ impl CreateSignals {
         if !self.is_active_attempt(attempt, revision) {
             return false;
         }
+        if self.open.get_untracked() == Some(CreateKind::User) {
+            self.user
+                .update(|draft| zeroize::Zeroize::zeroize(&mut draft.password));
+        }
         self.progress.set(CreateProgress::Completed);
         true
+    }
+
+    /// Clears every open form, pending attempt, label edit, and sensitive draft value when the
+    /// operator signs out or authentication is revoked.
+    pub(crate) fn clear_for_sign_out(self) {
+        self.user.update(|draft| {
+            zeroize::Zeroize::zeroize(&mut draft.password);
+            *draft = UserDraft::default();
+        });
+        self.client.update(|draft| {
+            for entry in &mut draft.config {
+                zeroize::Zeroize::zeroize(&mut entry.value);
+            }
+            *draft = ClientDraft::default();
+        });
+        self.open.set(None);
+        self.return_focus.set(None);
+        self.captured_domain.set(None);
+        self.captured_scopes.set(BTreeMap::new());
+        self.active_attempt.set(None);
+        self.progress.set(CreateProgress::Editing);
+        self.validation.set(None);
+        self.creation_labels.set(BTreeMap::new());
+        self.label_edit.set(LabelEditDraft::default());
+        self.endpoint_pause.set(None);
+        self.advance_revision();
     }
 
     /// Records that the attempt's command waits in the attached transaction, and returns whether
