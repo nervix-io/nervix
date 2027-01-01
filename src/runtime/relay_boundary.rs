@@ -450,7 +450,7 @@ impl RelayShared {
     pub(super) fn outstanding_len(&self) -> usize {
         self.transit
             .held()
-            .checked_add(self.unread.read())
+            .checked_add(self.unread.load(Ordering::Acquire))
             .assured("both counts total batches this node already holds in memory")
     }
 
