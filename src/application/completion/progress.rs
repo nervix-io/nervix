@@ -202,6 +202,18 @@ impl ApplicationProgressState {
         self.inner.local.borrow().identity.clone()
     }
 
+    /// Records that this incarnation entered a strictly newer `admission_generation` within the
+    /// same process run, resetting runtime phases while keeping monotonic authoritative progress.
+    pub(in crate::application) fn begin_admission_generation(
+        &self,
+        admission_generation: nervix_models::AdmissionGeneration,
+    ) {
+        self.inner
+            .local
+            .send_if_modified(|progress| progress.reset_for_admission(admission_generation));
+        self.follow_local_graphs();
+    }
+
     /// Records that this incarnation reached `revision` in `phase`. A revision at or before the one
     /// already recorded changes nothing and wakes no one.
     pub(in crate::application) fn advance(&self, phase: ApplicationProgressPhase, revision: u64) {

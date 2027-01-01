@@ -1121,13 +1121,20 @@ impl SessionServiceImpl {
             .owner_for(domain_id)
     }
 
-    /// Installs the authority fences of the committed `state` ahead of graph installation, then
-    /// records its runtime revision once every domain clock on this node matches it. Receiver
-    /// attachment reconciliation reads that installed phase independently of graph readiness.
+    /// Installs the authority fences of the committed `state` once this run holds a valid
+    /// scheduler admission decision, then records its runtime revision once every domain clock on
+    /// this node matches it. Receiver attachment reconciliation reads that installed phase
+    /// independently of graph readiness.
     pub(in crate::application) fn install_committed_domain_clocks(
         &self,
         state: &ConsensusRuntimeState,
     ) {
+        let Some(decision) = self.inner.runtime_admission.active_decision() else {
+            return;
+        };
+        if state.revision < decision.basis.runtime_revision {
+            return;
+        }
         let installation = self.inner.runtime.install_committed_clock_authorities(
             state.revision,
             &state.domains,

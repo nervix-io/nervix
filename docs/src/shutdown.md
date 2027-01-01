@@ -2521,19 +2521,30 @@ durability when destructors have no opportunity to run.
 ### Recovered Ownership Is Fenced
 
 A restarting node does not execute the ownership recorded in its own database until it has proven it
-is caught up with the cluster. On each process start it asks consensus for an admitted runtime state
-through a linearizable read, which confirms the leader's authority with a quorum and returns a
-committed log boundary. The node applies through exactly that boundary before it reads the domain,
-clock-authority, and schedule state it installs. It asks again after a failed read once the
-leadership changes and, when it could not reach the leader, once a node's availability or a
+is caught up with the cluster **and received an explicit, run-bound scheduler admission decision
+for this run**. On each process start — and whenever consensus revokes a previously held grant
+within the same process (for example after `RecordNodeLoss`) — it waits for its own `NodeRecord` to
+commit, asks consensus for a linearizable strict quorum read (confirming leader authority and
+applying locally through the committed boundary), commits a `RequestRunAdmission` bound to its
+exact `ClusterNodeIdentity` and `AdmissionGeneration`, and waits event-driven for the leader
+scheduler's matching `CommitRunAdmissionDecision` committed strictly after that request. A positive
+reaffirmation is required even when placement, revision, and model digest are unchanged; a server
+may also be authorized for zero units. If a previously held grant is revoked in consensus within
+the same process, `AdmissionGeneration` advances and `ApplicationProgress` resets so late reports
+from the earlier admission cannot satisfy a later barrier. It asks again after a failed read once
+the leadership changes and, when it could not reach the leader, once a node's availability or a
 connection changes. No timer paces it.
 
-After admission, the control plane converts the committed schedule into a complete typed execution
-revision before runtime installation. Running and stopped domains use that same revision for local
-placement, state identities, passive recovery, and ownership handoff. The ownership fingerprints it
-carries are those of the committed Models and unit records. If an installation fails, the failed revision is not recorded
-as applied, and the next attempt plans each domain's change from the schedule that domain's
-execution runs, including a domain the failed attempt had already brought to the revision.
+After admission, every local publication and execution boundary — registry view publication, route
+installation, passive recovery, prepared and ready progress reports, ingestor activation, domain
+clock installation and tick publication, planned move activation, and WASM state resets — rechecks
+that the locally held admission grant still matches consensus. The control plane converts the
+committed schedule into a complete typed execution revision before runtime installation. Running
+and stopped domains use that same revision for local placement, state identities, passive recovery,
+and ownership handoff. The ownership fingerprints it carries are those of the committed Models and
+unit records. If an installation fails, the failed revision is not recorded as applied, and the
+next attempt plans each domain's change from the schedule that domain's execution runs, including a
+domain the failed attempt had already brought to the revision.
 
 The background installation supervisor retries an application that failed on this node on the
 admission loop's half-second cadence without requiring another committed change. When this node did

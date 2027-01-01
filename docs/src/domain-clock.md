@@ -191,8 +191,11 @@ An obsolete producer is cancelled and retired before that node starts a successo
 domain. The old task retains its immutable fence while it exits, so even an in-flight delivery
 cannot impersonate the replacement authority.
 
-Every node installs a committed reassignment ahead of its graph installation. The node's domain
-clock owner applies each committed revision directly: when a domain's installed generation, status,
+Every node installs a committed reassignment ahead of its graph installation, **only once this
+server run holds an active, verified run-bound scheduler admission decision authorizing that
+domain's clock**. Until that post-return decision commits (or while a revoked grant is being
+re-established within the same process), the node installs no committed domain clock authority and
+emits no clock ticks. Once admitted, the node's domain clock owner applies each committed revision directly: when a domain's installed generation, status,
 configuration, start point and mapping already equal the committed ones, it installs the committed
 authority fence at once, which starts or retires the local producer and fences received progress.
 Graph installation can wait on a node that left, for example while a forced failover drains a relay

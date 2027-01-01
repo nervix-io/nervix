@@ -85,8 +85,11 @@ impl<'a> Generator<'a> {
 
     fn progress(&mut self) -> ApplicationProgress {
         let identity = self.arbitrary.node_identity();
+        let admission_generation =
+            nervix_models::AdmissionGeneration::new(self.arbitrary.positive_u64());
         ApplicationProgress {
             identity,
+            admission_generation,
             authoritative: self.phase(),
             runtime_prepared: self.phase(),
             runtime_ready: self.phase(),

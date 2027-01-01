@@ -20636,6 +20636,72 @@ async fn when_node_announces_its_record_again(world: &mut ScenarioWorld, node_id
         .release_node_record_announcement(&crate::common::cluster::node_name(&node_id));
 }
 
+#[when(expr = "node {string} holds back the scheduler admission decision")]
+async fn when_node_holds_back_scheduler_admission_decision(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .hold_run_admission_decision(crate::common::cluster::node_name(&node_id));
+}
+
+#[when(expr = "node {string} releases the scheduler admission decision")]
+async fn when_node_releases_scheduler_admission_decision(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .release_run_admission_decision(&crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "node {string} stays not ready for {string}")]
+async fn then_node_stays_not_ready_for(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    duration: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        assert!(
+            !world.cluster().node_is_ready(&node_id).await,
+            "node '{node_id}' unexpectedly became ready while waiting for scheduler admission"
+        );
+        if Instant::now() >= deadline {
+            return;
+        }
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(expr = "within {string} node {string} reports readiness as ready")]
+async fn then_within_node_reports_readiness_as_ready(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if world.cluster().node_is_ready(&node_id).await {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' did not become ready within {duration:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Every node applies the moves the committed state records each time it applies that state,
 /// keeping what a recorded move left on it and discarding what an ended one left. A restarted node
 /// first rejoins and catches up, which takes a while on a loaded machine.

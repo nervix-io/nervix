@@ -189,6 +189,7 @@ fn bolero_consensus_raft_records_round_trip_through_the_storage_codec() {
                 last_applied_log_id: optional_log_id(&mut arbitrary),
                 last_membership: Arc::new(stored_membership(&mut arbitrary)),
                 runtime_revision: arbitrary.entropy().any_u64(),
+                placement_generation: arbitrary.entropy().any_u64(),
                 command_retry_fence: if arbitrary.entropy().flag() {
                     Some(arbitrary.timestamp())
                 } else {
@@ -203,6 +204,7 @@ fn bolero_consensus_raft_records_round_trip_through_the_storage_codec() {
             assert_eq!(restored.last_applied_log_id, metadata.last_applied_log_id);
             assert_eq!(restored.last_membership, metadata.last_membership);
             assert_eq!(restored.runtime_revision, metadata.runtime_revision);
+            assert_eq!(restored.placement_generation, metadata.placement_generation);
             assert_eq!(restored.parameters, metadata.parameters);
             assert_eq!(restored.cluster_identity, metadata.cluster_identity);
             assert_eq!(restored.password_work, metadata.password_work);

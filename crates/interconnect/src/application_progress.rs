@@ -16,7 +16,7 @@
     )
 )]
 
-use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
+use nervix_models::{AdmissionGeneration, ClusterNodeIdentity, ClusterNodeName};
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{InterconnectRequest, PoolClass, RequestAnswer, RequestSubquota};
@@ -30,6 +30,10 @@ use crate::{InterconnectRequest, PoolClass, RequestAnswer, RequestSubquota};
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplicationProgress {
     pub identity: ClusterNodeIdentity,
+    /// The admission lifecycle within this process incarnation that this progress belongs to.
+    /// A newer admission generation within the same process starts fresh runtime phases and
+    /// ignores late reports from earlier generations.
+    pub admission_generation: AdmissionGeneration,
     /// The authoritative revision the incarnation applied.
     pub authoritative: Option<u64>,
     /// The runtime revision the incarnation prepared.
@@ -72,8 +76,17 @@ pub enum ApplicationProgressPhase {
 impl ApplicationProgress {
     /// The progress of an incarnation that has reached no phase.
     pub const fn new(identity: ClusterNodeIdentity) -> Self {
+        Self::for_admission(identity, AdmissionGeneration::FIRST)
+    }
+
+    /// The progress of an incarnation starting a specific `admission_generation`.
+    pub const fn for_admission(
+        identity: ClusterNodeIdentity,
+        admission_generation: AdmissionGeneration,
+    ) -> Self {
         Self {
             identity,
+            admission_generation,
             authoritative: None,
             runtime_prepared: None,
             runtime_ready: None,
@@ -82,6 +95,22 @@ impl ApplicationProgress {
             https_listener: None,
             refused_graphs: None,
         }
+    }
+
+    /// Resets runtime progress for a strictly newer `admission_generation` within the same
+    /// process incarnation, keeping the monotonic `authoritative` Raft log revision.
+    pub fn reset_for_admission(&mut self, admission_generation: AdmissionGeneration) -> bool {
+        if admission_generation <= self.admission_generation {
+            return false;
+        }
+        self.admission_generation = admission_generation;
+        self.runtime_prepared = None;
+        self.runtime_ready = None;
+        self.domain_clock_installed = None;
+        self.runtime_failure = None;
+        self.https_listener = None;
+        self.refused_graphs = None;
+        true
     }
 
     /// The newest revision the incarnation reached in `phase`, absent until it reached one.
@@ -247,10 +276,15 @@ impl ApplicationProgress {
 
     /// Takes every phase `report`, a later report of the same incarnation, reached beyond this
     /// progress, its newer runtime failure, its newer HTTPS listener installation and its newer
-    /// refusal of the committed graphs, and answers whether anything advanced. A report that arrives
-    /// late moves nothing back.
+    /// refusal of the committed graphs, and answers whether anything advanced. Reports are scoped
+    /// to `admission_generation`: a report from an earlier admission generation is ignored, and a
+    /// report from a newer admission generation resets runtime phases to that admission while
+    /// preserving the greatest applied `authoritative` revision.
     pub fn absorb(&mut self, report: &Self) -> bool {
-        let mut advanced = false;
+        if report.admission_generation < self.admission_generation {
+            return false;
+        }
+        let mut advanced = self.reset_for_admission(report.admission_generation);
         for phase in [
             ApplicationProgressPhase::Authoritative,
             ApplicationProgressPhase::RuntimePrepared,
@@ -469,6 +503,7 @@ mod tests {
 
         let late = ApplicationProgress {
             identity: identity.clone(),
+            admission_generation: AdmissionGeneration::FIRST,
             authoritative: Some(9),
             runtime_prepared: Some(4),
             runtime_ready: None,
@@ -482,6 +517,7 @@ mod tests {
             progress,
             ApplicationProgress {
                 identity,
+                admission_generation: AdmissionGeneration::FIRST,
                 authoritative: Some(9),
                 runtime_prepared: Some(5),
                 runtime_ready: None,
@@ -496,6 +532,37 @@ mod tests {
             !progress.absorb(&late),
             "absorbing the same report again advances nothing"
         );
+    }
+
+    #[test]
+    fn admission_generation_scopes_runtime_progress_within_one_process_run() {
+        let identity = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-a")
+                .assured("the test node name follows the public node-name grammar"),
+            nervix_models::ClusterNodeIncarnation::new(7),
+        );
+        let gen1 = AdmissionGeneration::FIRST;
+        let gen2 = gen1.next().assured("generation 2 exists");
+        let mut held = ApplicationProgress::for_admission(identity.clone(), gen1);
+        assert!(held.advance(ApplicationProgressPhase::Authoritative, 20));
+        assert!(held.advance(ApplicationProgressPhase::RuntimePrepared, 20));
+        assert!(held.advance(ApplicationProgressPhase::RuntimeReady, 20));
+
+        let mut fresh = ApplicationProgress::for_admission(identity.clone(), gen2);
+        assert!(fresh.advance(ApplicationProgressPhase::Authoritative, 22));
+        assert!(held.absorb(&fresh));
+        assert_eq!(held.admission_generation, gen2);
+        assert_eq!(held.authoritative, Some(22));
+        assert_eq!(held.runtime_prepared, None);
+        assert_eq!(held.runtime_ready, None);
+
+        // A late report from gen1 with a high revision cannot advance gen2.
+        let mut late_gen1 = ApplicationProgress::for_admission(identity, gen1);
+        assert!(late_gen1.advance(ApplicationProgressPhase::RuntimePrepared, 99));
+        assert!(late_gen1.advance(ApplicationProgressPhase::RuntimeReady, 99));
+        assert!(!held.absorb(&late_gen1));
+        assert_eq!(held.runtime_prepared, None);
+        assert_eq!(held.runtime_ready, None);
     }
 
     #[test]

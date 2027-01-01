@@ -119,6 +119,7 @@ pub use licensing::{
 mod membership_retry;
 mod node_losses;
 mod node_records;
+mod run_admissions;
 #[cfg(any(test, feature = "testing"))]
 pub use append_submission_fault::AppendSubmissionFailure;
 use append_submission_fault::AppendSubmissionFault;
@@ -138,6 +139,7 @@ use local_database::LocalDatabaseResultExt as _;
 pub use membership_retry::MembershipRetry;
 pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
+pub use run_admissions::{RunAdmissionDecisionFence, RunAdmissionRefusal};
 mod committed_domain;
 pub use committed_domain::CommittedDomain;
 mod connectivity_fault;
@@ -742,6 +744,17 @@ pub enum ConsensusCommand {
         run: ClusterNodeIdentity,
         tenure: LeaderTenure,
     },
+    /// Records a returning or starting node's request for a fresh run-bound scheduler admission
+    /// decision after its local strict quorum read applied.
+    RequestRunAdmission {
+        request: Box<nervix_models::ProposeRunAdmissionRequest>,
+    },
+    /// Commits the leader scheduler's run-bound admission decision for one pending request,
+    /// fenced by leader tenure, placement generation, runtime revision, and node-record revision.
+    CommitRunAdmissionDecision {
+        fence: RunAdmissionDecisionFence,
+        decision: Box<nervix_models::ProposeRunAdmissionDecision>,
+    },
     OpenTransaction {
         transaction: Box<ReplicatedTransaction>,
         #[rkyv(with = nervix_models::CountAsU64)]
@@ -914,6 +927,8 @@ pub enum ConsensusConflict {
     DomainStart { refusal: DomainStartRefusal },
     #[error("{refusal}")]
     NodeLoss { refusal: NodeLossRefusal },
+    #[error("{refusal}")]
+    RunAdmission { refusal: RunAdmissionRefusal },
     /// A node paid the MQTT session retirement of an ingestor instance the committed placement does
     /// not run there.
     #[error("node '{}' does not run the MQTT ingestor instance whose session retirement it paid", .payer.as_str())]
@@ -1220,6 +1235,12 @@ impl std::fmt::Display for ConsensusCommand {
             }
             Self::RecordNodeLoss { run, .. } => write!(f, "record-node-loss:{run}"),
             Self::WithdrawNodeLoss { run, .. } => write!(f, "withdraw-node-loss:{run}"),
+            Self::RequestRunAdmission { request } => {
+                write!(f, "request-run-admission:{}", request.admission)
+            }
+            Self::CommitRunAdmissionDecision { decision, .. } => {
+                write!(f, "commit-run-admission-decision:{}", decision.admission)
+            }
             Self::PayMqttSessionRetirement { domain, unit, .. } => write!(
                 f,
                 "pay-mqtt-session-retirement:{}:{}:{}",
@@ -1595,6 +1616,11 @@ pub struct AutomaticScheduleInput {
     planning_inputs: BTreeMap<DomainName, DomainPlanningInputs>,
     topology: ScheduleTopologyInputs,
     fence: AutomaticScheduleFence,
+    placement_generation: u64,
+    last_applied_log_index: u64,
+    pending_run_admissions: BTreeMap<ClusterNodeName, nervix_models::CommittedRunAdmissionRequest>,
+    unit_records:
+        BTreeMap<DomainName, BTreeMap<nervix_models::NodeUnitRef, nervix_models::UnitRecord>>,
 }
 
 impl AutomaticScheduleInput {
@@ -1612,6 +1638,27 @@ impl AutomaticScheduleInput {
 
     pub fn topology(&self) -> &ScheduleTopologyInputs {
         &self.topology
+    }
+
+    pub fn placement_generation(&self) -> u64 {
+        self.placement_generation
+    }
+
+    pub fn last_applied_log_index(&self) -> u64 {
+        self.last_applied_log_index
+    }
+
+    pub fn pending_run_admissions(
+        &self,
+    ) -> &BTreeMap<ClusterNodeName, nervix_models::CommittedRunAdmissionRequest> {
+        &self.pending_run_admissions
+    }
+
+    pub fn unit_records(
+        &self,
+    ) -> &BTreeMap<DomainName, BTreeMap<nervix_models::NodeUnitRef, nervix_models::UnitRecord>>
+    {
+        &self.unit_records
     }
 }
 
@@ -2132,6 +2179,7 @@ struct StateMachineData {
     // Independently retained revisions share unchanged membership.
     last_membership: Arc<StoredMembershipOf>,
     runtime_revision: u64,
+    placement_generation: u64,
     schedule: ScheduleRecords,
     domains: Records<DomainName, DomainState>,
     domain_clock_authorities: Records<DomainName, DomainClockAuthority>,
@@ -2142,6 +2190,8 @@ struct StateMachineData {
     node_admission_fences: Records<ClusterNodeName, ClusterNodeIncarnation>,
     node_records: Records<ClusterNodeName, CommittedNodeRecord>,
     node_losses: Records<ClusterNodeName, nervix_models::NodeLoss>,
+    run_admission_requests: Records<ClusterNodeName, nervix_models::CommittedRunAdmissionRequest>,
+    run_admission_decisions: Records<ClusterNodeName, nervix_models::RunAdmissionDecision>,
     domain_mutations: Records<DomainName, DomainMutationLease>,
     domain_restore_installations: Records<DomainName, restore::DomainRestoreInstallation>,
     transactions: transaction_records::TransactionRecords,
@@ -2172,6 +2222,7 @@ impl StateMachineData {
             last_applied_log_id: None,
             last_membership: Arc::default(),
             runtime_revision: 0,
+            placement_generation: 0,
             schedule: ScheduleRecords::default(),
             domains: Records::default(),
             domain_clock_authorities: Records::default(),
@@ -2182,6 +2233,8 @@ impl StateMachineData {
             node_admission_fences: Records::default(),
             node_records: Records::default(),
             node_losses: Records::default(),
+            run_admission_requests: Records::default(),
+            run_admission_decisions: Records::default(),
             domain_mutations: Records::default(),
             domain_restore_installations: Records::default(),
             transactions: transaction_records::TransactionRecords::default(),
@@ -3142,6 +3195,10 @@ pub enum ConsensusError {
     NodeRecordAnnouncementPending,
     #[error("the node record announcement does not name its authenticated sender")]
     NodeRecordSenderMismatch,
+    #[error("the current leader has not committed this node's run-admission request")]
+    RunAdmissionRequestPending,
+    #[error("the run-admission request does not name its authenticated sender")]
+    RunAdmissionSenderMismatch,
     #[error("cluster identity operation failed")]
     ClusterIdentity,
     #[error("consensus storage failed")]
@@ -4218,6 +4275,7 @@ impl Consensus {
 
     fn register_protocol_handlers(&self) -> Result<(), Report<HandlerRegistrationError>> {
         self.register_node_record_announcement_handler()?;
+        self.register_run_admission_request_handler()?;
         let receiver = self.protocol_receiver();
         self.inner
             .interconnect
@@ -5577,6 +5635,13 @@ impl Proposer {
             .map(|domain| (domain.clone(), state.domain_planning_inputs(domain)))
             .collect();
         let topology = state.schedule_topology_inputs();
+        let placement_generation = state.placement_generation;
+        let last_applied_log_index = match &state.last_applied_log_id {
+            Some(log_id) => log_id.index,
+            None => 0,
+        };
+        let pending_run_admissions = (&state.run_admission_requests).into();
+        let unit_records = state.schedule.all_unit_records();
         Ok(AutomaticScheduleInput {
             runtime_state,
             planning_inputs,
@@ -5587,6 +5652,10 @@ impl Proposer {
                     term: before.current_term,
                 },
             },
+            placement_generation,
+            last_applied_log_index,
+            pending_run_admissions,
+            unit_records,
         })
     }
 
@@ -8593,6 +8662,7 @@ fn apply_consensus_command_at(
             {
                 state.node_records.remove(identity.node_id());
                 node_losses::end(state, identity.node_id());
+                run_admissions::end(state, identity.node_id());
                 changes.placement_changed = true;
             }
             let replace = match state.node_admission_fences.get(identity.node_id()) {
@@ -8610,6 +8680,12 @@ fn apply_consensus_command_at(
         }
         ConsensusCommand::WithdrawNodeLoss { run, tenure } => {
             return node_losses::withdraw(state, run, tenure, context);
+        }
+        ConsensusCommand::RequestRunAdmission { request } => {
+            return run_admissions::request(state, request);
+        }
+        ConsensusCommand::CommitRunAdmissionDecision { fence, decision } => {
+            return run_admissions::commit_decision(state, fence, decision, context);
         }
         ConsensusCommand::PayMqttSessionRetirement {
             domain,

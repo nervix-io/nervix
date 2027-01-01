@@ -384,6 +384,7 @@ struct EntityGateEngagement<'a> {
     purpose: EntityGatePurpose,
     deadline: nervix_primitives::time::Instant,
     reason: &'a str,
+    required_revision: Option<u64>,
 }
 
 /// The nodes an entity gate asks to hold it. A node the cluster marks unavailable is never asked:
@@ -829,6 +830,7 @@ impl SessionServiceImpl {
             purpose,
             deadline,
             reason,
+            required_revision: _,
         } = engagement;
         if node_id == self.inner.consensus.local_node_id() {
             return match self
@@ -912,6 +914,7 @@ impl SessionServiceImpl {
             purpose,
             deadline,
             reason,
+            required_revision,
         } = engagement;
         let remaining = deadline.saturating_duration_since(nervix_primitives::time::Instant::now());
         let deadline_millis = u64::try_from(remaining.as_millis().max(1)).unwrap_or(u64::MAX);
@@ -982,6 +985,7 @@ impl SessionServiceImpl {
                     purpose,
                     deadline_millis,
                     reason: reason.to_string(),
+                    required_revision,
                 },
                 ExchangeDeadline::OperationCeiling(deadline),
             )
@@ -1469,6 +1473,8 @@ impl SessionServiceImpl {
             }));
         }
         let reason = engagement_reason(purpose);
+        let base_revision = self.inner.consensus.current_runtime_revision().await;
+        let required_revision = (base_revision > 0).then_some(base_revision);
         let mut engaged_node = false;
         for node in &nodes {
             nervix_primitives::task::consume_budget().await;
@@ -1484,6 +1490,7 @@ impl SessionServiceImpl {
                         purpose,
                         deadline,
                         reason,
+                        required_revision,
                     },
                 )
                 .await;
@@ -1569,6 +1576,8 @@ impl SessionServiceImpl {
         gate.skipped_lost.extend(skipped_lost);
         let nodes = engagement_order.arrange(&selected, relays);
         let held_for = gate.held_for.clone();
+        let base_revision = self.inner.consensus.current_runtime_revision().await;
+        let required_revision = (base_revision > 0).then_some(base_revision);
         for node in &nodes {
             nervix_primitives::task::consume_budget().await;
             gate.record_attempt(node.clone());
@@ -1583,6 +1592,7 @@ impl SessionServiceImpl {
                         purpose,
                         deadline,
                         reason: engagement_reason(purpose),
+                        required_revision,
                     },
                 )
                 .await;
@@ -2681,6 +2691,7 @@ mod tests {
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     deadline,
                     reason: "test",
+                    required_revision: None,
                 },
             )
             .await;

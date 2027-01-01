@@ -518,6 +518,7 @@ async fn only_the_leading_leadership_engages_and_takes_up_the_hold_of_a_recorded
         purpose: EntityGatePurpose::OwnershipHandoff,
         deadline_millis: 60_000,
         reason: "a recorded move of a leadership that is over".to_string(),
+        required_revision: None,
     };
     let lease = |lasting: Duration| EntityGateLease {
         deadline: Instant::now() + lasting,
@@ -745,4 +746,70 @@ async fn a_leader_only_question_waits_until_its_asker_is_seen_leading() {
     drop(service);
     drop(registry);
     std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
+}
+
+/// A remote entity gate request that names a `required_revision` waits until this node has
+/// prepared at least that revision before closing relays, preventing a returning server from
+/// closing relays in front of an ingestor that a newer committed revision already dropped.
+#[nervix_primitives::test]
+async fn a_remote_entity_gate_waits_for_its_required_revision_before_closing_relays() {
+    let fixture = HeldJunction::build().await;
+    let service = &fixture.service;
+    let local = service.inner.consensus.local_node_id().clone();
+    let current = service.inner.application_progress.local().runtime_prepared;
+    let future_revision = current
+        .unwrap_or(0)
+        .checked_add(1)
+        .assured("test revision fits in u64");
+
+    let gate_id = CoordinationIdentity::new(local, 1, 1);
+    let request = EntityGateRequest {
+        operation: GateOperation::Coordination(gate_id),
+        domain: fixture.domain.clone(),
+        relays: Vec::new(),
+        targets: fixture.targets.clone(),
+        purpose: EntityGatePurpose::ModelAlteration,
+        deadline_millis: 5_000,
+        reason: "test required_revision gate".to_string(),
+        required_revision: Some(future_revision),
+    };
+
+    let service_for_gate = service.clone();
+    let engage = nervix_primitives::task::spawn(async move {
+        let lease = EntityGateLease {
+            deadline: Instant::now() + Duration::from_secs(5),
+            reason: "test required_revision gate",
+        };
+        service_for_gate
+            .engage_requested_entity_gate(&request, lease)
+            .await
+    });
+
+    // While this node has not yet prepared `future_revision`, the gate engagement must stay
+    // waiting rather than closing relays on stale installed state.
+    assert!(
+        timeout(STILL_WAITING, async {
+            while !engage.is_finished() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_err(),
+        "entity gate must wait until required_revision is prepared"
+    );
+
+    // Once this node prepares `future_revision`, the gate engagement completes immediately.
+    service
+        .inner
+        .application_progress
+        .record_runtime_prepared(future_revision, None);
+    let engaged = timeout(SERVICE_STEP, engage)
+        .await
+        .assured("entity gate completes after required_revision is prepared")
+        .assured("entity gate task joins cleanly");
+    assert!(
+        engaged.is_ok(),
+        "entity gate succeeds once required_revision is prepared: {engaged:?}"
+    );
+    fixture.remove();
 }

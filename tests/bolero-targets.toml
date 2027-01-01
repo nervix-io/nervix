@@ -9221,6 +9221,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/models/src/__fuzz__/run_admission__tests__bolero_run_admission_boundaries_match_reference/corpus"
+domain_version = 1
+features = []
+id = "run-admission-boundaries"
+invariant = "Run-admission boundary validation accepts a decision if and only if incarnation, admission generation, and request log index match exactly and scheduler-basis and decision log indices satisfy strict post-request ordering."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-models"
+random_iterations = 256
+source = "crates/models/src/run_admission.rs"
+test = "run_admission::tests::bolero_run_admission_boundaries_match_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/consensus/src/__fuzz__/run_admissions__tests__bolero_run_admissions_preserve_every_request_decision_and_refusal/corpus"
+domain_version = 1
+features = []
+id = "run-admissions"
+invariant = "Every bounded run-admission request and fenced scheduler decision preserves exact identity, generation, and basis indices through consensus application and canonical storage encoding, while fencing stale placement generations."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-consensus"
+random_iterations = 128
+source = "crates/consensus/src/run_admissions.rs"
+test = "run_admissions::tests::bolero_run_admissions_preserve_every_request_decision_and_refusal"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/snowflake/src/__fuzz__/key_pair__tests__bolero_snowflake_claim_window_is_bounded_within_one_hour_for_valid_timestamps/corpus"
 domain_version = 1
 features = []

@@ -88,6 +88,9 @@ pub(super) fn record(
                 term: tenure.term,
             },
         );
+        // Recording a run lost revokes any active admission grant or pending request for that
+        // node so returning after loss requires a fresh scheduler admission decision.
+        run_admissions::end(state, run.node_id());
     }
     AppliedConsensusCommand::applied(StateMachineChanges {
         placement_changed: changed,

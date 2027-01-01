@@ -1208,6 +1208,11 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     GateOperation::Move(messages.move_step()),
                 ),
             };
+            let required_revision = messages
+                .arbitrary
+                .entropy()
+                .flag()
+                .then(|| messages.number());
             let gate = EntityGateRequest {
                 operation: operation.clone(),
                 domain: domain.clone(),
@@ -1216,6 +1221,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 purpose,
                 deadline_millis: messages.number(),
                 reason: messages.arbitrary.string(),
+                required_revision,
             };
             // Each drain question has its own identity, whatever the hold it asks about is kept for.
             let coordination = CoordinationIdentity::new(

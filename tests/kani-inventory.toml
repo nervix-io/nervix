@@ -991,6 +991,42 @@ timeout_seconds = 45
 witnesses = 3
 
 [[proof]]
+assumptions = "each admission generation within a single process run is a non-zero 64-bit integer incremented sequentially when a previously held grant is revoked"
+bound = "every non-zero u64 admission generation, including FIRST and u64::MAX"
+harness = "run_admission::kani_proofs::admission_generation_is_strictly_monotonic_and_reports_exhaustion"
+id = "run-admission-generation-monotonic"
+invariant = "next admission generation allocation is strictly increasing without wraparound and reports AdmissionGenerationExhausted at u64::MAX"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/run_admission.rs"
+timeout_seconds = 30
+witnesses = 2
+
+[[proof]]
+assumptions = "node name matching has already selected the candidate decision for this node before full-width incarnation, generation, and log-index boundary validation"
+bound = "every pair of u64 node incarnations, every pair of non-zero u64 admission generations, and every full-width u64 request, scheduler-basis, decision, runtime-revision, placement-generation, and leader-term index"
+harness = "run_admission::kani_proofs::run_admission_decision_requires_exact_identity_generation_and_strict_log_order"
+id = "run-admission-decision-boundaries"
+invariant = "a run-admission decision is accepted if and only if its incarnation, admission generation, and request log index match exactly, its scheduler basis is at or after the request log index, and its decision log index is strictly after the request log index and at or after the scheduler basis"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/run_admission.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "the committed unit record has resolved local placement, active move phase, source/destination membership, and whether the scheduler explicitly revalidated the returning source"
+bound = "every combination of local placement, optional MovePhase (None, Preparing, Switched), source/destination roles, and revalidation flag"
+harness = "run_admission::kani_proofs::switched_move_never_authorizes_former_source_and_preparing_requires_revalidation"
+id = "run-admission-move-phase-authorization"
+invariant = "a primary unit is never authorized when not placed locally, a Switched move never authorizes the former source and authorizes only the destination, and a Preparing move authorizes a returning source only when explicitly revalidated"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/run_admission.rs"
+timeout_seconds = 30
+witnesses = 4
+
+[[proof]]
 assumptions = "rows are in the table only once Snowflake may have taken a request for them, which the emitter notes before it sends one; Snowflake documents that it does not run a statement again under a request ID under which it succeeded, so a repeat gets the first outcome; an earlier request of the write has ended when the next one runs, since the emitter manual names a request overtaken by its repeat as a way to store a row twice"
 bound = "every NonZeroU64 number of rows and every u64 number of rows an answer can state, from every state earlier attempts can leave, for a request that is not taken, appends its rows, is held back by its guard or fails, and an answer that arrives, is lost or states an impossible number"
 harness = "settlement::kani_proofs::a_write_is_settled_only_by_what_proves_its_outcome"

@@ -611,6 +611,45 @@ fn whole_nodes_finish_a_move_whose_leader_is_lost_after_its_switch() {
 }
 
 #[test]
+fn whole_nodes_require_a_fresh_decision_for_a_returning_source_across_leader_change_before_switch()
+{
+    Scenario {
+        name: "a returning source across leader change before switch",
+        fault_plan: "hold the source's run-bound scheduler decision, restart the source and crash \
+                     the leader before the relocation switches; the next leader settles the move \
+                     once the fresh decision is released",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(
+                run,
+                Check::Move(MoveFault::ReturningSourceAcrossLeaderChangeBeforeSwitch),
+            )
+    });
+}
+
+#[test]
+fn whole_nodes_refuse_a_returning_former_source_across_leader_change_after_switch() {
+    Scenario {
+        name: "a returning former source across leader change after switch",
+        fault_plan: "hold the former source's run-bound scheduler decision, restart it and crash \
+                     the leader after the relocation switched; the next leader activates the \
+                     destination and never lets the returning former source reclaim the unit",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(
+                run,
+                Check::Move(MoveFault::ReturningSourceAcrossLeaderChangeAfterSwitch),
+            )
+    });
+}
+
+#[test]
 fn whole_nodes_keep_the_copy_of_a_destination_restarted_before_the_switch() {
     Scenario {
         name: "a move whose destination restarts before its switch",
@@ -1534,6 +1573,8 @@ enum DomainDrainFault {
 enum MoveFault {
     LeaderLostBeforeSwitch,
     LeaderLostAfterSwitch,
+    ReturningSourceAcrossLeaderChangeBeforeSwitch,
+    ReturningSourceAcrossLeaderChangeAfterSwitch,
     DestinationRestartedBeforeSwitch,
     SourceCutOffDuringPreparation,
 }
@@ -6521,6 +6562,12 @@ impl MoveRoles {
         })
     }
 
+    fn source_node(&self) -> ClusterNodeName {
+        self.source
+            .parse()
+            .assured("the source is a valid node name")
+    }
+
     fn destination_node(&self) -> ClusterNodeName {
         self.destination
             .parse()
@@ -6549,6 +6596,11 @@ async fn move_plan(
         .zip(sessions)
         .find(|(name, _)| *name == roles.source)
         .assured("the fixture opened one client session on the source host");
+    let (_, destination_session) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(name, _)| *name == roles.destination)
+        .assured("the fixture opened one client session on the destination host");
     let coordinator = ready(roles.coordinator).await?;
     coordinator.set_domain(Some(domain())).await;
     let relocation = coordinator
@@ -6601,6 +6653,62 @@ async fn move_plan(
             abandon(moving).await?;
             pauses.release_ownership_handoff_activation_pause(&domain);
             resume(&trace, survivor, &relocation, roles.coordinator).await?
+        }
+        MoveFault::ReturningSourceAcrossLeaderChangeBeforeSwitch => {
+            pauses.pause_ownership_handoff_commit(domain.clone());
+            let moving = AbortOnDropHandle::new(spawn(async move {
+                coordinator.execute_prepared(&attempt).await
+            }));
+            timeout(
+                READY,
+                pauses.wait_for_ownership_handoff_commit_pause(&domain),
+            )
+            .await
+            .map_err(|_| io::Error::other("the relocation never reached its switch"))?;
+            expect_move_line(destination_session, roles.source, "preparing").await?;
+            pauses.hold_run_admission_decision(roles.source_node());
+            request(&faults, Fault::Crash(roles.source)).await?;
+            request(&faults, Fault::Restart(roles.source)).await?;
+            request(&faults, Fault::Crash(roles.coordinator)).await?;
+            abandon(moving).await?;
+            pauses.release_ownership_handoff_commit_pause(&domain);
+            pauses.release_run_admission_decision(&roles.source_node());
+            trace.record(
+                "observer",
+                format!(
+                    "{} returned and leader {} crashed before the switch",
+                    roles.source, roles.coordinator
+                ),
+            );
+            resume(&trace, destination_session, &relocation, roles.coordinator).await?
+        }
+        MoveFault::ReturningSourceAcrossLeaderChangeAfterSwitch => {
+            pauses.pause_ownership_handoff_activation(domain.clone());
+            let moving = AbortOnDropHandle::new(spawn(async move {
+                coordinator.execute_prepared(&attempt).await
+            }));
+            timeout(
+                READY,
+                pauses.wait_for_ownership_handoff_activation_pause(&domain),
+            )
+            .await
+            .map_err(|_| io::Error::other("the relocation never reached its activation"))?;
+            expect_move_line(destination_session, roles.destination, "switched").await?;
+            pauses.hold_run_admission_decision(roles.source_node());
+            request(&faults, Fault::Crash(roles.source)).await?;
+            request(&faults, Fault::Restart(roles.source)).await?;
+            request(&faults, Fault::Crash(roles.coordinator)).await?;
+            abandon(moving).await?;
+            pauses.release_ownership_handoff_activation_pause(&domain);
+            pauses.release_run_admission_decision(&roles.source_node());
+            trace.record(
+                "observer",
+                format!(
+                    "{} returned and leader {} crashed after the switch",
+                    roles.source, roles.coordinator
+                ),
+            );
+            resume(&trace, destination_session, &relocation, roles.coordinator).await?
         }
         MoveFault::DestinationRestartedBeforeSwitch => {
             pauses.pause_ownership_handoff_commit(domain.clone());
@@ -6666,8 +6774,13 @@ async fn move_plan(
         "observer",
         "the relocation answered once with the move it made",
     );
-    wait_for_dedupe_line(survivor, |line| !line.contains("move=")).await?;
-    wait_for_state(survivor, Some(&roles.destination_node())).await?;
+    let observer = match fault {
+        MoveFault::ReturningSourceAcrossLeaderChangeBeforeSwitch
+        | MoveFault::ReturningSourceAcrossLeaderChangeAfterSwitch => destination_session,
+        _ => survivor,
+    };
+    wait_for_dedupe_line(observer, |line| !line.contains("move=")).await?;
+    wait_for_state(observer, Some(&roles.destination_node())).await?;
     trace.record(
         "observer",
         format!(
@@ -6675,7 +6788,7 @@ async fn move_plan(
             roles.destination
         ),
     );
-    publish(survivor, EVENT_KEY).await?;
+    publish(observer, EVENT_KEY).await?;
     trace.record("observer", "admission is open again after the move");
     Ok(())
 }

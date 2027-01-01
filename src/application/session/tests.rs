@@ -1135,6 +1135,7 @@ async fn admit(service: &SessionServiceImpl) {
             &service.inner.consensus,
             &service.inner.cluster,
             &service.inner.interconnect,
+            &service.inner.application_progress,
             &CancellationToken::new(),
         )
         .await;
@@ -1584,5 +1585,78 @@ async fn a_request_that_asked_for_progress_is_reported_until_its_terminal_reply(
     );
 
     progress.abort();
+    std::fs::remove_dir_all(&path).assured("the test database directory is removable");
+}
+
+#[nervix_primitives::test]
+async fn same_process_readmission_after_node_loss_advances_generation_and_resets_progress() {
+    let TestService {
+        service,
+        registry: _registry,
+        path,
+    } = build_test_service(true).await;
+    admit(&service).await;
+    let first = service
+        .inner
+        .runtime_admission
+        .active_decision()
+        .assured("first admission stores its decision");
+    assert_eq!(first.admission.generation.get(), 1);
+    service
+        .inner
+        .application_progress
+        .record_runtime_prepared(5, None);
+    assert_eq!(
+        service.inner.application_progress.local().runtime_prepared,
+        Some(5)
+    );
+
+    // Recording this run lost revokes its committed admission decision immediately.
+    let tenure = service
+        .inner
+        .consensus
+        .current_leader_tenure()
+        .assured("test service leads");
+    let run = first.admission.run.clone();
+    service
+        .inner
+        .consensus
+        .record_node_loss(run.clone(), nervix_models::Timestamp::now(), tenure.clone())
+        .await
+        .assured("node loss records");
+    assert!(
+        !service
+            .inner
+            .runtime_admission
+            .verify_still_admitted(&service.inner.consensus),
+        "revoked decision must fail verify_still_admitted immediately"
+    );
+
+    // Once the loss verdict is withdrawn and this same process re-enters admission, it advances
+    // its admission generation, resets runtime progress for the new generation, and requires a
+    // fresh scheduler decision.
+    service
+        .inner
+        .consensus
+        .withdraw_node_loss(run, tenure)
+        .await
+        .assured("node loss withdraws");
+    admit(&service).await;
+    let second = service
+        .inner
+        .runtime_admission
+        .active_decision()
+        .assured("re-admission stores a fresh decision");
+    assert_eq!(second.admission.generation.get(), 2);
+    assert!(
+        second.basis.decision_log_index > first.basis.decision_log_index,
+        "re-admission must require a strictly newer scheduler decision"
+    );
+    let snapshot = service.inner.application_progress.local();
+    assert_eq!(snapshot.admission_generation.get(), 2);
+    assert_eq!(snapshot.runtime_prepared, None);
+    assert_eq!(snapshot.runtime_ready, None);
+
+    drop(service);
     std::fs::remove_dir_all(&path).assured("the test database directory is removable");
 }
