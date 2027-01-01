@@ -151,16 +151,6 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     )
     .expect("a published reset recovers its key from the owner when the local branch is absent");
     assert_eq!(targets, vec![Some(alpha.clone())]);
-    let targets = reset_target_keys(
-        &processor,
-        &parametrized,
-        &instances,
-        WasmStateResetScope::AllBranches,
-        None,
-        Some(&owner_view),
-    )
-    .expect("a published all-branches reset follows the owner's live branches");
-    assert_eq!(targets, vec![Some(alpha.clone())]);
 
     let error = reset_target_keys(
         &processor,
@@ -246,16 +236,16 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
         BranchTableView::of_test_table(named("node-1"), entries)
     };
     let select =
-        |template: &BranchTemplate, held: &[&BranchKey], view: Option<&BranchTableView>| {
+        |template: &BranchTemplate, held: &[&BranchKey], key: &BranchKey, view: Option<&BranchTableView>| {
             let targets = reset_target_keys(
                 &processor,
                 template,
                 &holding(template, held),
-                WasmStateResetScope::AllBranches,
+                WasmStateResetScope::Branch(key.fingerprint()),
                 None,
                 view,
             )
-            .expect("a reset of every branch selects the unit's branches");
+            .expect("a branch reset selects the branch when it belongs to the unit");
             selected(targets)
         };
 
@@ -263,13 +253,18 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
     let holders_table = naming(&[&gamma]);
     for view in [None, Some(&holders_table)] {
         assert_eq!(
-            select(&holder, &[&beta, &gamma], view),
-            names(&[&beta, &gamma]),
+            select(&holder, &[&beta, &gamma], &beta, view),
+            names(&[&beta]),
             "the holder resets the key it still holds for partition 5"
+        );
+        assert_eq!(
+            select(&holder, &[&beta, &gamma], &gamma, view),
+            names(&[&gamma]),
+            "the holder resets its own key"
         );
     }
     assert_eq!(
-        select(&holder, &[], Some(&holders_table)),
+        select(&holder, &[], &gamma, Some(&holders_table)),
         names(&[&gamma]),
         "a key both counts place in the unit begins there"
     );
@@ -277,14 +272,24 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
     let mut claimant = unit_template(Unit::partition(5));
     let claimants_table = naming(&[&beta, &zeta]);
     assert_eq!(
-        select(&claimant, &[&zeta], Some(&claimants_table)),
-        names(&[&zeta]),
+        select(&claimant, &[&zeta], &beta, Some(&claimants_table)),
+        names(&[]),
         "the claimant leaves out the key that may still lie in partition 1"
+    );
+    assert_eq!(
+        select(&claimant, &[&zeta], &zeta, Some(&claimants_table)),
+        names(&[&zeta]),
+        "the claimant resets the key it already holds"
     );
     claimant.partition_transition = None;
     assert_eq!(
-        select(&claimant, &[], Some(&claimants_table)),
-        names(&[&beta, &zeta]),
+        select(&claimant, &[], &beta, Some(&claimants_table)),
+        names(&[&beta]),
+        "after the transition every key of the table begins here"
+    );
+    assert_eq!(
+        select(&claimant, &[], &zeta, Some(&claimants_table)),
+        names(&[&zeta]),
         "after the transition every key of the table begins here"
     );
 }
@@ -299,7 +304,7 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
     let mut ready = nervix_models::WasmStateReset::publishing(
         request.clone(),
         WasmStateResetScope::Unparametrized,
-        nervix_models::WasmStateResetReason::Operator,
+        nervix_models::WasmStateResetReason::Guest,
         nervix_models::WasmStateGeneration::try_from(2).expect("two is a generation"),
     );
     ready.mark_ready();

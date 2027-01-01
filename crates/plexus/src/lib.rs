@@ -76,7 +76,6 @@ pub mod reingestor;
 pub mod relay;
 pub mod relocation;
 pub mod reorderer;
-pub mod reset_wasm_state;
 pub mod schema;
 #[cfg(feature = "server")]
 pub mod server_statement;
@@ -87,7 +86,6 @@ pub mod show_processor_state;
 pub mod show_stream_state;
 pub mod show_transactions;
 pub mod signaling_protocol;
-mod state_branch_selection;
 mod state_inspection_clauses;
 pub mod statement;
 pub mod subscribe;

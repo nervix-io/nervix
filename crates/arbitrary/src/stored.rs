@@ -1586,10 +1586,10 @@ impl Arbitrary<'_> {
 
     /// The guest-state scope a coordinated reset or a recovery attempt selects.
     fn reset_scope(&mut self) -> WasmStateResetScope {
-        match self.entropy.byte() % 3 {
-            0 => WasmStateResetScope::Unparametrized,
-            1 => WasmStateResetScope::Branch(self.branch_fingerprint()),
-            _ => WasmStateResetScope::AllBranches,
+        if self.entropy.flag() {
+            WasmStateResetScope::Unparametrized
+        } else {
+            WasmStateResetScope::Branch(self.branch_fingerprint())
         }
     }
 
@@ -1613,8 +1613,6 @@ impl Arbitrary<'_> {
                     let request = self.execution_reference();
                     let scope = self.reset_scope();
                     let reason = self.entropy.pick([
-                        WasmStateResetReason::Operator,
-                        WasmStateResetReason::Transaction,
                         WasmStateResetReason::Guest,
                         WasmStateResetReason::RejectedSnapshot,
                     ]);

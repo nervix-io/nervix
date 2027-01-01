@@ -106,7 +106,6 @@ mod relay;
 mod relay_access;
 mod remote;
 mod remote_branch_key;
-mod reset_wasm_state;
 mod resource;
 mod resource_binding;
 mod restore;
@@ -120,7 +119,6 @@ pub use schema_definition::{SchemaDefinition, SchemaRef, processor_key_metadata_
 mod settings;
 mod shutdown_settings;
 pub use shutdown_settings::*;
-mod state_branch_selection;
 mod state_change;
 mod state_inspection;
 mod state_inspection_catalog;
@@ -580,7 +578,6 @@ pub use remote::{
 pub use remote_branch_key::{
     BranchKeyFields, InheritedBranchKeyFields, InheritedRemoteBranchKey, RemoteBranchKey,
 };
-pub use reset_wasm_state::ResetWasmState;
 pub use resource::{
     RequestedResourceVersion, ResourceCatalogKey, ResourceDescription, ResourceEntryContent,
     ResourceId, ResourceManifestEntry, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey,
@@ -615,13 +612,10 @@ pub use settings::{
     ClusterParameters, Permille, Prerequisites, SHORTEST_POSITIVE_DURATION, Setting, SettingClass,
     SettingDefinition,
 };
-pub use state_branch_selection::{
-    ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
-};
 pub use state_change::{
-    ChangeState, FailedBranchChange, FailedBranchChanges, KeyVisit, PartitionChangeOutcome,
-    PartitionStateChange, StateAssignments, StateChangeCancellation, StateChangeCounts,
-    StateChangeFailure, StateChangeReport, StateRowChange,
+    ChangeState, ChangedStateTable, FailedBranchChange, FailedBranchChanges, KeyVisit,
+    PartitionChangeOutcome, PartitionStateChange, StateAssignments, StateChangeCancellation,
+    StateChangeCounts, StateChangeFailure, StateChangeReport, StateRowChange,
 };
 pub use state_inspection::{
     CORRELATION_KEY_SCOPE, ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection,

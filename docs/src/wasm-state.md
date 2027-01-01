@@ -39,7 +39,7 @@ Nodes](./processors.md#wasm-processor) owns the Plexus statements.
 | Layer | Owner | What it owns |
 | --- | --- | --- |
 | Vocabulary | WASM state models | The guest-state generations of each unit, a reset's scope, phase, reason and generation, the recovery attempt a refused lifetime spends, what a branch records of each processor's guest state, and the typed state inspection. The processor's entry in the committed domain schedule carries each unit's generations, latest reset and the unparametrized execution's attempt; a branch's own generation and attempt are its partition entry's. |
-| Language | Plexus | `ON REJECTED STATE`, `RESET WASM PROCESSOR ... STATE`, `DESCRIBE WASM PROCESSOR` and `SHOW WASM PROCESSOR ... STATE`, lowered into Models. |
+| Language | Plexus | `ON REJECTED STATE`, `DESCRIBE WASM PROCESSOR`, `SHOW WASM PROCESSOR ... STATE`, and `DELETE` / `UPDATE WASM PROCESSOR ... STATE`, lowered into Models. |
 | Engines and infrastructure | The WASM host | Compiling a pinned module, instantiating a branch store, the fuel and memory limits of every guest operation, the domain snapshot each operation reads, and answering a guest's reset request. |
 | Engines and infrastructure | The guest SDK | The guest side of the ABI: the snapshot envelope, strict restore verdicts, and keeping its own execution state out of every save. |
 | Engines and infrastructure | The runtime state store | Writing a save under its placement as the one checkpoint the node keeps of the branch. |
@@ -229,9 +229,12 @@ host drains `nervix_read_emit` and saves the instance with `nervix_dump_state`. 
 new lifetime with the `nervix_request_state_reset` import, which the host accepts only while one of
 those three callbacks is running. The ABI also requires a `nervix_reset_state` export. The host
 resolves it when it instantiates a branch and never calls it: every new lifetime starts in a new
-instance. It requires `nervix_state_tables` and `nervix_scan_state_table` exports too: the host calls
-`nervix_state_tables` on a scratch instance before committing the module binding, and calls
-`nervix_scan_state_table` only on a scratch instance restored from the branch's newest save in
+instance. It requires `nervix_state_tables`, `nervix_scan_state_table`,
+`nervix_delete_state_rows`, and `nervix_update_state_rows` exports too: the host calls
+`nervix_state_tables` on a scratch instance before committing the module binding, calls
+`nervix_scan_state_table` on a scratch instance restored from the branch's newest save in
+memory for `SHOW`, and runs `nervix_scan_state_table` plus `nervix_delete_state_rows` or
+`nervix_update_state_rows` on the live instance between callbacks for `DELETE` and `UPDATE`.
 memory and discarded afterwards; see [Observability](#observability).
 
 Every guest operation receives its own `MAX FUEL` budget and one explicit domain execution snapshot.
@@ -699,32 +702,26 @@ engagement](./data-plane-concurrency.md#dispatch-gate-engagement).
 
 ## Coordinated Reset
 
-A coordinated reset replaces the lifetime of one scope of one WASM processor: the explicit
-unparametrized instance, one branch, or every branch. One operation on the leader
-serves every trigger.
+A coordinated reset replaces the lifetime of one execution of one WASM processor: the explicit
+unparametrized instance or one branch. One operation on the leader serves both internal triggers.
+Operator state changes do not use coordinated resets; operators change guest state through
+`DELETE` and `UPDATE WASM PROCESSOR ... STATE <table>` instead.
 
 | Trigger | Reason reported | Request reference | Entry |
 | --- | --- | --- | --- |
-| `RESET WASM PROCESSOR ... STATE` | `TRANSACTION` | The statement's command execution reference | An ordered transaction step |
 | A guest request | `GUEST` | `wasm-guest-reset.` followed by a digest of the domain, processor, branch, and generation | The owner hands the request to the leader |
 | Rejected-state recovery | `REJECTED_SNAPSHOT` | `wasm-recovery.<generation>.` followed by the branch fingerprint or `unparametrized` | The owner raises the refusal to the leader |
 
-`OPERATOR` names a reset requested of the coordinator directly rather than through a transaction; no
-public interface issues one.
-
 ### Admission
 
-A Plexus reset names its processor and scope, and acts on the domain its transaction is bound to:
-the session's active domain, or the domain `BEGIN` bound. A guest request and a rejected-state
-recovery start on the owner, where there is no session, and carry their domain with them.
+A guest request and a rejected-state recovery start on the owner, where there is no session, and
+carry their domain with them.
 
 The leader admits a reset only when the domain exists and is running, the processor is scheduled
 with an owner, and the scope matches the processor's declaration: `UNPARAMETRIZED` only for an
-unparametrized processor, and a branch or every branch only for a parametrized one. A branch is named with
-`FOR BRANCH KEY { field = literal, ... }`, using exactly the declared branch-key
-fields with exact typed values, and it must be a branch the owner is running. While a branch [moves to
-another partition](#branches-that-are-moving), that is the owner of the partition it moves to. The
-reset of that one branch is therefore refused until the branch has arrived there. The reset takes the
+unparametrized processor, and one branch only for a parametrized one. While a branch [moves to
+another partition](#branches-that-are-moving), the owner of the partition it moves to owns the
+branch; a reset of that branch is refused until the branch has arrived there. The reset takes the
 domain's exclusive alteration lock, so a concurrent
 reset, lifecycle, model, placement, handoff, or rebinding operation is rejected rather than queued.
 While a reset of the processor is `Publishing`, only the same request can proceed, and reusing a
@@ -1079,8 +1076,7 @@ totals without reading rows.
 | --- | --- |
 | `DESCRIBE WASM PROCESSOR <name>` | The pinned `resource`, `resource version`, and `file`, the `rejected state policy`, and per unit `state default generation`, the latest reset as `state reset: <PUBLISHING or READY>, <scope>, generation <n>` with its reason, readiness and request, a `rejected state recoveries` summary when any is recorded, the checkpoint counts, the unit's `published revision`, `persisted revision` and `replica <node> replicated revision` lines, and its live `guests` with their [`guest bytes`](./wasm-processor-guests.md#guest-memory-on-a-node) |
 | `SHOW WASM PROCESSOR <name> STATE <table>` | The built-in `header` table or a guest-declared state table, filtered with `WHERE`, paged with `LIMIT`/`AFTER`, and rendered as `FORMAT TEXT` or `FORMAT JSON` with typed `branch_failures` on per-branch scan failures |
-| Client outcome | `CommandOutcome::state` carries the typed envelope of a state read beside either rendering |
-| `DESCRIBE TRANSACTION` | The planned and actual effect of a transaction's `RESET WASM PROCESSOR` step |
+| Client outcome | `CommandOutcome::state` carries the typed envelope of a state read and `CommandOutcome::state_change` carries the typed report of a `DELETE` or `UPDATE` state change |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `wasm_processor` component it reset with the cause |
 | Runtime errors | Every failure in the [diagnostic shape](./wasm-processor-guests.md#failure-diagnostics), a reset that could not replace a guest-requested lifetime, and a rejected-state recovery that failed or was refused; delivered to the sessions attached to any node |
 | Server log | At `info`: `WASM guest-state reset generation published` and `WASM guest-state reset became usable` on the leader, `wasm guest requested a new branch state lifetime` and `raised a refused WASM guest-state lifetime for recovery` on the owner, and `WASM rejected-state recovery admitted` and `WASM rejected-state recovery settled` on the leader for the unparametrized execution and on the branch's owner for a branch |

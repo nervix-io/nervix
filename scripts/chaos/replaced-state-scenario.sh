@@ -86,6 +86,7 @@ replaced_state_upload_resources() {
     replaced_state_upload running_model onnx models/running_sum.onnx 2
     branch_saves_cli 'CREATE RESOURCE counter_guest;' >"${replaced_state_dir}/create-guest.txt" 2>&1
     replaced_state_upload counter_guest wasm processors/branch-counter.wat 1
+    replaced_state_upload counter_guest wasm processors/branch-counter.wat 2
 }
 
 # Gives every node its part: the owner of the parametrizer's partition is the steady node, so the
@@ -185,7 +186,7 @@ replaced_state_replace() {
     replaced_state_change "${case_dir}" model \
         'REBIND RESOURCE running_model TO VERSION 2 FOR INFERENCER rebound_inferencer;'
     replaced_state_change "${case_dir}" guest \
-        'RESET WASM PROCESSOR reset_guest STATE FOR ALL BRANCHES;'
+        'REBIND RESOURCE counter_guest TO VERSION 2 FOR WASM PROCESSOR reset_guest;'
 }
 
 # Keeps what every graph node holds for each branch, as LABEL. The observation is evidence for the

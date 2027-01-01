@@ -233,6 +233,8 @@ async fn counting_guest() -> String {
                 (i32.const 0))
             (func (export "nervix_state_tables") (result i32) i32.const 0)
             (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
+            (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) i32.const -5)
+            (func (export "nervix_update_state_rows") (param i32 i32) (result i32) i32.const -5)
             (func (export "nervix_global_error_ptr") (result i32) i32.const 0)
             (func (export "nervix_global_error_len") (result i32) i32.const 0)
             (func (export "nervix_clear_global_error") (result i32) i32.const 0)
@@ -405,7 +407,7 @@ impl RunningReader {
             CommandExecutionReference::parse("reset-counts")
                 .assured("the reference is an identifier-shaped literal"),
             WasmStateResetScope::Unparametrized,
-            WasmStateResetReason::Operator,
+            WasmStateResetReason::Guest,
             nervix_models::WasmStateGeneration::FIRST,
         );
         let mut ready = publishing.clone();

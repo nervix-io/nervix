@@ -98,15 +98,6 @@ impl PlannedTransactionStepKind {
                     labels: labels.clone(),
                 }
             }
-            Self::ResetWasmState {
-                reset,
-                request,
-                units,
-            } => TransactionCommitStepKind::ResetWasmState {
-                reset: reset.clone(),
-                request: request.clone(),
-                units: units.clone(),
-            },
         }
     }
 

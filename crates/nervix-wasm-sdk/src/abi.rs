@@ -8,7 +8,9 @@
 use std::{cell::UnsafeCell, ops::Range, panic::AssertUnwindSafe};
 
 use error_stack::{FrameKind, Report, Result, ResultExt as _};
-use nervix_wasm_protocol::{BranchInit, StateScanRequest};
+use nervix_wasm_protocol::{
+    BranchInit, StateChangeReply, StateDeleteRequest, StateScanRequest, StateUpdateRequest,
+};
 
 use crate::{
     context::{BranchContext, GuestContext, TimeoutHandle},
@@ -17,7 +19,7 @@ use crate::{
         ERR_ERROR_STATE, ERR_INVALID_SIZE, ERR_OUT_OF_BOUNDS, GuestError, RejectedSnapshot, SUCCESS,
     },
     processor::Processor,
-    state_tables::encode_state_tables,
+    state_tables::{decode_ipc_batches, encode_state_tables},
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -484,6 +486,77 @@ pub fn scan_state_table<P: Processor>(slot: &InstanceSlot<P>, ptr: i32, size: i3
             Err(refused) => return Ok(core.refuse_state_scan(&refused)),
         };
         core.buffer = batch.encode();
+        i32::try_from(core.buffer.len()).map_err(|_| Report::new(GuestError::InvalidSize))
+    })
+}
+
+/// Decodes a `StateDeleteRequest` from the guest buffer, asks the processor to delete the matched
+/// rows on the live branch instance, and writes the `StateChangeReply` back into the reusable
+/// buffer.
+///
+/// A refusal leaves branch state untouched and never latches error state. A processor panic or
+/// [`GuestError::Failed`] latches error state so the host drops this instance and restores from
+/// the newest save.
+pub fn delete_state_rows<P: Processor>(slot: &InstanceSlot<P>, ptr: i32, size: i32) -> i32 {
+    guarded(true, |core| {
+        if core.branch.is_none() {
+            return Err(Report::new(GuestError::NotInitialized));
+        }
+        let raw = core.read_buffer(ptr, size)?;
+        let request = StateDeleteRequest::decode(&raw).change_context(GuestError::Protocol)?;
+        let rows = decode_ipc_batches(&request.arrow_ipc_batch)?;
+        let outcome = slot.with(|instance| {
+            let Some(instance) = instance.as_mut() else {
+                return Err(Report::new(GuestError::NotInitialized));
+            };
+            instance.delete_state_rows(&request.table, &rows)
+        });
+        let reply = match outcome {
+            Ok(outcome) => outcome.into_reply(),
+            Err(error) if matches!(error.current_context(), GuestError::UnknownStateTable { .. }) => {
+                StateChangeReply::Refused {
+                    reason: format!("{error:#}"),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        core.buffer = reply.encode();
+        i32::try_from(core.buffer.len()).map_err(|_| Report::new(GuestError::InvalidSize))
+    })
+}
+
+/// Decodes a `StateUpdateRequest` from the guest buffer, asks the processor to update the matched
+/// rows on the live branch instance, and writes the `StateChangeReply` back into the reusable
+/// buffer.
+///
+/// A refusal leaves branch state untouched and never latches error state. A processor panic or
+/// [`GuestError::Failed`] latches error state so the host drops this instance and restores from
+/// the newest save.
+pub fn update_state_rows<P: Processor>(slot: &InstanceSlot<P>, ptr: i32, size: i32) -> i32 {
+    guarded(true, |core| {
+        if core.branch.is_none() {
+            return Err(Report::new(GuestError::NotInitialized));
+        }
+        let raw = core.read_buffer(ptr, size)?;
+        let request = StateUpdateRequest::decode(&raw).change_context(GuestError::Protocol)?;
+        let current_rows = decode_ipc_batches(&request.current_arrow_ipc_batch)?;
+        let new_rows = decode_ipc_batches(&request.new_arrow_ipc_batch)?;
+        let outcome = slot.with(|instance| {
+            let Some(instance) = instance.as_mut() else {
+                return Err(Report::new(GuestError::NotInitialized));
+            };
+            instance.update_state_rows(&request.table, &current_rows, &new_rows)
+        });
+        let reply = match outcome {
+            Ok(outcome) => outcome.into_reply(),
+            Err(error) if matches!(error.current_context(), GuestError::UnknownStateTable { .. }) => {
+                StateChangeReply::Refused {
+                    reason: format!("{error:#}"),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        core.buffer = reply.encode();
         i32::try_from(core.buffer.len()).map_err(|_| Report::new(GuestError::InvalidSize))
     })
 }

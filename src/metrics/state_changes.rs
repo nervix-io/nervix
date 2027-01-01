@@ -13,13 +13,15 @@
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainNodeRef, NodeRef, StateChangeOperation, StateTable,
+    ChangedStateTable, ClusterNodeName, DomainName, DomainNodeRef, FieldName, NodeRef,
+    StateChangeOperation, StateTable,
 };
 use nervix_primitives::{
     collections::{DashMap, dash_map::Entry},
     sync::{
         Arc, StdArc, StdWeak,
         atomic::{AtomicU64, Ordering},
+        blocking::Mutex,
     },
 };
 use prometheus::{
@@ -58,9 +60,9 @@ pub(crate) enum ChangedRowsOutcome {
 }
 
 /// Rows a statement changed in one state table of a graph node.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ChangedRows {
-    pub(crate) table: StateTable,
+    pub(crate) table: ChangedStateTable,
     pub(crate) operation: StateChangeOperation,
     pub(crate) outcome: ChangedRowsOutcome,
     pub(crate) rows: u64,
@@ -183,21 +185,56 @@ impl StateChangeMetrics {
 pub(crate) struct NodeStateChanges(StdArc<NodeCells>);
 
 impl NodeStateChanges {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "the guest state-table change counters of one WASM processor",
+            bound = "at most MAX_STATE_TABLES * 2 declared guest tables and operations, no await",
+            reason = "guest-declared tables are bounded per module version and counted in memory"
+        )
+    )]
     pub(crate) fn count(&self, changed: ChangedRows) {
         if changed.rows == 0 {
             return;
         }
-        // The changes the tables of one kind of graph node accept bound the search.
-        let cell = self
-            .0
-            .cells
-            .iter()
-            .find(|cell| cell.table == changed.table && cell.operation == changed.operation)
-            .verified("rows change only as the table's declaration accepts");
-        // A standalone counter: it orders nothing else, and an observer reads whatever total it
-        // finds.
-        cell.rows(changed.outcome)
-            .fetch_add(changed.rows, Ordering::Relaxed);
+        match changed.table {
+            ChangedStateTable::Builtin(table) => {
+                // The changes the tables of one kind of graph node accept bound the search.
+                let cell = self
+                    .0
+                    .cells
+                    .iter()
+                    .find(|cell| cell.table == table && cell.operation == changed.operation)
+                    .verified("rows change only as the table's declaration accepts");
+                // A standalone counter: it orders nothing else, and an observer reads whatever
+                // total it finds.
+                cell.rows(changed.outcome)
+                    .fetch_add(changed.rows, Ordering::Relaxed);
+            }
+            ChangedStateTable::Guest(table) => {
+                let mut guest_cells = self.0.guest_cells.lock();
+                let cell = if let Some(existing) = guest_cells
+                    .iter()
+                    .find(|cell| cell.table == table && cell.operation == changed.operation)
+                {
+                    existing
+                } else {
+                    guest_cells.push(GuestChangeCell {
+                        table,
+                        operation: changed.operation,
+                        applied: AtomicU64::new(0),
+                        cancelled: AtomicU64::new(0),
+                        failed: AtomicU64::new(0),
+                    });
+                    guest_cells
+                        .last()
+                        .verified("pushed a guest change cell right above")
+                };
+                cell.rows(changed.outcome)
+                    .fetch_add(changed.rows, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The `DESCRIBE` lines of the rows statements changed on `physical_node`, or nothing when they
@@ -228,9 +265,11 @@ struct NodeCells {
     node: DomainNodeRef,
     /// One cell for each change a table of the node's kind accepts.
     cells: Vec<ChangeCell>,
+    /// One cell for each guest-declared table and operation of a WASM processor.
+    guest_cells: Mutex<Vec<GuestChangeCell>>,
 }
 
-/// The rows one operation changed in one table.
+/// The rows one operation changed in one built-in table.
 #[derive(Debug)]
 struct ChangeCell {
     table: StateTable,
@@ -238,6 +277,26 @@ struct ChangeCell {
     applied: AtomicU64,
     cancelled: AtomicU64,
     failed: AtomicU64,
+}
+
+/// The rows one operation changed in one guest-declared WASM table.
+#[derive(Debug)]
+struct GuestChangeCell {
+    table: FieldName,
+    operation: StateChangeOperation,
+    applied: AtomicU64,
+    cancelled: AtomicU64,
+    failed: AtomicU64,
+}
+
+impl GuestChangeCell {
+    fn rows(&self, outcome: ChangedRowsOutcome) -> &AtomicU64 {
+        match outcome {
+            ChangedRowsOutcome::Applied => &self.applied,
+            ChangedRowsOutcome::Cancelled => &self.cancelled,
+            ChangedRowsOutcome::Failed => &self.failed,
+        }
+    }
 }
 
 impl NodeCells {
@@ -258,10 +317,20 @@ impl NodeCells {
             metrics,
             node,
             cells,
+            guest_cells: Mutex::new(Vec::new()),
         })
     }
 
     /// Every counter that counted a row, with its total.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "the guest state-table change counters of one WASM processor",
+            bound = "at most MAX_STATE_TABLES * 2 declared guest tables and operations, no await",
+            reason = "scraping copies the bounded guest-table totals without awaiting"
+        )
+    )]
     fn counted(&self) -> Vec<ChangedRows> {
         let mut counted = Vec::new();
         for cell in &self.cells {
@@ -269,7 +338,21 @@ impl NodeCells {
                 let rows = cell.rows(outcome).load(Ordering::Relaxed);
                 if rows > 0 {
                     counted.push(ChangedRows {
-                        table: cell.table,
+                        table: ChangedStateTable::Builtin(cell.table),
+                        operation: cell.operation,
+                        outcome,
+                        rows,
+                    });
+                }
+            }
+        }
+        let guest_cells = self.guest_cells.lock();
+        for cell in guest_cells.iter() {
+            for outcome in ChangedRowsOutcome::iter() {
+                let rows = cell.rows(outcome).load(Ordering::Relaxed);
+                if rows > 0 {
+                    counted.push(ChangedRows {
+                        table: ChangedStateTable::Guest(cell.table.clone()),
                         operation: cell.operation,
                         outcome,
                         rows,

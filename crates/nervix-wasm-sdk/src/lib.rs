@@ -64,8 +64,9 @@ mod column_properties;
 pub use nervix_wasm_protocol::{
     AckSidecar, AckToken, AckTokenSet, DecimalDigits, MAX_STATE_SCAN_POSITION_BYTES,
     MAX_STATE_TABLE_COLUMNS, MAX_STATE_TABLES, MessageErrorSet, NackSet, OutputColumnRef,
-    OutputRow, ProcessorField, ProcessorSchema, ProcessorType, StateResetRequestAnswer,
-    StateScanReply, StateScanRequest, StateTableDeclaration, StateTablesDeclaration,
+    OutputRow, ProcessorField, ProcessorSchema, ProcessorType, StateChangeReply,
+    StateDeleteRequest, StateResetRequestAnswer, StateScanReply, StateScanRequest,
+    StateTableDeclaration, StateTablesDeclaration, StateUpdateRequest,
 };
 
 pub use crate::{
@@ -73,7 +74,7 @@ pub use crate::{
     envelope::{InputBatch, OutputEnvelope, ProcessorTypeArrow},
     error::GuestError,
     processor::Processor,
-    state_tables::{StateScanBatch, StateTableSpec},
+    state_tables::{StateChangeOutcome, StateScanBatch, StateTableSpec},
 };
 
 /// Exports the complete Nervix WASM guest C ABI for one [`Processor`]
@@ -164,6 +165,16 @@ macro_rules! export_processor {
             #[unsafe(no_mangle)]
             pub extern "C" fn nervix_scan_state_table(ptr: i32, size: i32) -> i32 {
                 $crate::abi::scan_state_table(&INSTANCE, ptr, size)
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn nervix_delete_state_rows(ptr: i32, size: i32) -> i32 {
+                $crate::abi::delete_state_rows(&INSTANCE, ptr, size)
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn nervix_update_state_rows(ptr: i32, size: i32) -> i32 {
+                $crate::abi::update_state_rows(&INSTANCE, ptr, size)
             }
         };
     };

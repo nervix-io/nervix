@@ -1218,7 +1218,7 @@ mod tests {
         );
 
         state.save(guest(vec![2]), LIFETIME);
-        generations.begin_reset(&WasmStateResetScope::AllBranches);
+        generations.begin_reset(&WasmStateResetScope::Unparametrized);
         assignment.store(Some(assigned(generations)));
         assert_eq!(
             persist(&state, &runtime).await.assured("the store is open"),

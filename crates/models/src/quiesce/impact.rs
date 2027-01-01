@@ -707,31 +707,6 @@ pub enum BranchCoverage {
     Unparametrized,
     /// Every current and subsequently appearing key of this parametrizer participates.
     AllOfParametrizer { parametrizer: ParametrizerName },
-    /// Only the named concrete keys participate.
-    Selected {
-        parametrizer: ParametrizerName,
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "the temporary WASM reset records its named branches in the transaction plan and report; replace this set through https://app.clickup.com/t/86bd53azw"
-            )
-        )]
-        keys: CanonicalImpactSet<BranchKeyFingerprint>,
-    },
-}
-
-impl BranchCoverage {
-    pub fn selected(
-        parametrizer: ParametrizerName,
-        keys: impl IntoIterator<Item = BranchKeyFingerprint>,
-    ) -> Result<Self, Report<ImpactReportError>> {
-        let keys = CanonicalImpactSet::new(keys);
-        if keys.is_empty() {
-            return Err(Report::new(ImpactReportError::EmptyBranchCoverage));
-        }
-        Ok(Self::Selected { parametrizer, keys })
-    }
 }
 
 /// One logical node and the branch executions covered by an impact.
@@ -1051,10 +1026,6 @@ pub enum TransactionOperation {
         requested: RequestedResourceVersion,
         version: u64,
     },
-    ResetWasmState {
-        domain: DomainName,
-        processor: crate::WasmProcessorName,
-    },
 }
 
 impl TransactionOperation {
@@ -1066,7 +1037,6 @@ impl TransactionOperation {
             | Self::CreateResource { domain, .. }
             | Self::EditResourceLabels { domain, .. }
             | Self::RebindResource { domain, .. } => domain,
-            Self::ResetWasmState { domain, .. } => domain,
         }
     }
 }
@@ -1103,9 +1073,6 @@ pub enum OperationImpactReason {
         resource: ResourceName,
         from_version: u64,
         to_version: u64,
-    },
-    WasmStateReset {
-        node: NodeRef,
     },
 }
 
@@ -1888,8 +1855,6 @@ pub enum ImpactReportError {
     IncompleteWithoutDiagnostic,
     #[error("an impact item must be attributed to at least one operation")]
     EmptyAttribution,
-    #[error("selected branch coverage requires at least one branch key")]
-    EmptyBranchCoverage,
     #[error("impact report domain '{actual}' does not match owning domain '{expected}'")]
     DomainMismatch {
         expected: DomainName,

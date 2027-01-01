@@ -106,10 +106,11 @@ impl CompletionSnapshot<'_> {
         }
     }
 
-    /// Guest-declared state table names for `SHOW WASM PROCESSOR <name> STATE <cursor>`.
+    /// Guest-declared state table names for `SHOW|DELETE|UPDATE WASM PROCESSOR <name> STATE <cursor>`.
     pub(super) fn wasm_state_table_candidates(
         &self,
         processor: &nervix_models::WasmProcessorName,
+        operation: Option<nervix_models::StateChangeOperation>,
         prefix: &str,
     ) -> Vec<String> {
         let Some(scheduled) = self.scheduled else {
@@ -122,6 +123,11 @@ impl CompletionSnapshot<'_> {
         node.node
             .wasm_state_tables
             .iter()
+            .filter(|table| match operation {
+                None => true,
+                Some(nervix_models::StateChangeOperation::Delete) => table.allows_delete,
+                Some(nervix_models::StateChangeOperation::Update) => table.allows_update,
+            })
             .filter(|table| table.name.as_str().starts_with(prefix))
             .map(|table| table.name.to_string())
             .collect()

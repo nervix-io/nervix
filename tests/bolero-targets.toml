@@ -852,7 +852,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/processor_branch_task/__fuzz__/runtime__processor_branch_task__reset_backlog__tests__properties__bolero_every_row_a_reset_meets_ends_once_and_in_order/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "wasm-reset-backlog"
 invariant = "However resets, aborts, stopped resets, claims and input of two keys follow each other in one processor unit, each row the unit took ends once: the rows of a key run in the order the unit took them and never while a reset covers the key, a row is refused only while nobody goes on with the reset, no row of a key the reset leaves alone waits for it, and a claim's report waits exactly while the reset replaces the state of its key."
@@ -1302,7 +1302,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus"
-domain_version = 142
+domain_version = 143
 features = []
 id = "plexus-statement"
 invariant = "Canonical Plexus of every generated current statement form, session-only forms, state-table SHOW ... STATE <table> [WHERE ...] forms and the ordered SET list of UPDATE ... STATE included, reparses through the client and server grammars to the complete statement. Deduplicator CREATE and ALTER preserve the named key construction and operation order. A MEMORY REQUEST keeps its exact bytes in CREATE and in the ALTER that sets it. Includes ALTER USER SET PASSWORD, ALTER USER DISABLE/ENABLE, and DELETE USER as structured statements with exact target and access status."
@@ -1392,7 +1392,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
-domain_version = 140
+domain_version = 141
 features = []
 id = "plexus-statement-text"
 invariant = "Edited canonical text, including cluster user password, access-status, and permanent deletion changes, is either rejected with located diagnostics or read as statements whose canonical Plexus reparses to them."
@@ -1407,7 +1407,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatted_documents_keep_their_statements/corpus"
-domain_version = 137
+domain_version = 138
 features = []
 id = "plexus-format-document"
 invariant = "Formatting a generated document with gaps, comments and either line ending keeps its statements and comments and is idempotent."
@@ -1422,7 +1422,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatter_text_is_formatted_or_rejected/corpus"
-domain_version = 136
+domain_version = 137
 features = []
 id = "plexus-format-text"
 invariant = "Edited documents are either refused as unparseable or formatted without changing their statements, idempotently."
@@ -2007,7 +2007,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/__fuzz__/schedule__tests__bolero_scheduled_units_round_trip_through_current_storage_shape/corpus"
-domain_version = 48
+domain_version = 49
 features = []
 id = "scheduled-units"
 invariant = "The current Models of a domain, including schedulable parametrizer partition units and parametrizer partition epochs, keep every identity, epoch number, count and transition; each committed unit record keeps its generation, placement, Raft owner revision and state lifetime, and the recorded move it takes part in, in either phase, with the revision that began it, through archive encoding."
@@ -2142,7 +2142,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/models__bolero_models_and_statements_round_trip_through_their_archives/corpus"
-domain_version = 131
+domain_version = 132
 features = []
 id = "models-archived-models"
 invariant = "Every generated Model family and statement form keeps every field through its archive, including the ordered client settings blocks, the named key schema and ordered construction, the ordered assignments of UPDATE ... STATE, each memory request with the ALTER that sets or drops it, the target and password of ALTER USER SET PASSWORD, the target and access status of ALTER USER DISABLE/ENABLE, and the target of DELETE USER. A stored Model widens to requested versions and pins back to itself."
@@ -3042,7 +3042,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 72
+domain_version = 73
 features = []
 id = "client-replies"
 invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop, state change and sync reports of every kind, the memory warnings of a command and of a restored domain, the memory plan of an inspected transaction, the memory of a described domain with its typed connector buffer facts, the loaded, refused and under-replicated stateful units of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, including typed producer row results with original indices, result counts, offsets and messages, and credit with its typed refusal. Password and access changes preserve typed missing-user, password-profile, unchanged, self-target, and last-enabled dispositions."
@@ -3132,7 +3132,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__malformed__bolero_current_frame_corruption_is_bounded/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "client-frame-corruption"
 invariant = "Truncation, offset, length, bit and size mutations of current valid frames, including WASM units, guest branches and a typed producer row result part, decode deterministically or fail within verification and collection budgets."
@@ -3267,10 +3267,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/nervix-wasm-protocol/src/__fuzz__/properties__bolero_malformed_messages_fail_typed_within_bounds/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "wasm-protocol-malformed"
-invariant = "Short and arbitrary current guest messages return the owning typed error or a completely decoded value without panic."
+invariant = "Short and arbitrary current guest messages, including state delete requests, state update requests and state change replies, return the owning typed error or a completely decoded value without panic."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-wasm-protocol"
@@ -3352,6 +3352,21 @@ package = "nervix-wasm-protocol"
 random_iterations = 256
 source = "crates/nervix-wasm-protocol/tests/representations.rs"
 test = "bolero_state_tables_declaration_and_scan_preserve_schemas_flags_and_positions"
+test_target = "test:representations"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-wasm-protocol/tests/__fuzz__/bolero_state_change_messages_roundtrip_with_borrowed_slices/corpus"
+domain_version = 1
+features = []
+id = "wasm-protocol-state-change"
+invariant = "Current state delete requests, state update requests and state change replies preserve every table name, Arrow IPC batch, changed row count and refusal reason across owned and borrowed verified decoders."
+manifest = "Cargo.toml"
+max_input_bytes = 2048
+package = "nervix-wasm-protocol"
+random_iterations = 256
+source = "crates/nervix-wasm-protocol/tests/representations.rs"
+test = "bolero_state_change_messages_roundtrip_with_borrowed_slices"
 test_target = "test:representations"
 
 [[target]]
@@ -3507,7 +3522,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/nervix-wasm-protocol/src/__fuzz__/properties__bolero_corrupt_messages_validate_sizes_offsets_and_counts/corpus"
-domain_version = 35
+domain_version = 36
 features = []
 id = "wasm-protocol-corruption"
 invariant = "Truncated frames, declared-size mismatches, invalid identifiers, offsets and vector counts fail before decoding or effects for every current message family."
@@ -3522,7 +3537,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/nervix-wasm-protocol/src/__fuzz__/properties__bolero_message_tags_and_column_descriptors_fail_typed/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "wasm-protocol-tags"
 invariant = "Unknown current union, processor-type and column-source tags, out-of-bounds decimal digits, missing nested types and nonzero uninitialized indices yield the owning typed protocol error."
@@ -3927,7 +3942,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 188
+domain_version = 189
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units with its Raft owner revision, completed transaction drop publications, the memory plan of each planned step, the memory warnings of a finished command and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field. Complete user account identities, directory bootstrap state, monotonic identity counters, access status, credential publications, user access dispositions, and original password-change evidence survive recovery. Each node's physical memory claim survives the same recovery."
@@ -3942,7 +3957,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 188
+domain_version = 189
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged. User records carry their immutable account identity, access status, credential revision, and optional change reference alongside the single-decision directory bootstrap state. The state decoder also validates the current node memory claim."
@@ -3957,7 +3972,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 189
+domain_version = 190
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for. Proposals record single-decision user bootstrap, immutable actor and target account identities, credential revisions, access statuses, permanent deletions, and prepared replacement credentials. Node publication keeps the complete physical memory claim. A planned step keeps its complete memory plan and a finished command its memory warnings."
@@ -3972,7 +3987,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 167
+domain_version = 168
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record. Malformed records use the current immutable account identity, single-decision bootstrap, deletion, credential-replacement, and user-access log shapes. Node publication uses the current physical memory shape."
@@ -7542,7 +7557,7 @@ test_target = "test:fields"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/state_inspection/__fuzz__/state_inspection__tests__bolero_state_inspection_envelope_round_trips/corpus"
-domain_version = 37
+domain_version = 38
 features = []
 id = "client-state-inspection"
 invariant = "Every field of the current bounded inspection envelope, including flat StateTablePage with scoped columns (an ordering_key or correlation_key column sharing a state column's name included), exact typed Row cells, owner origins, source fingerprints, counts including optional resident bytes, omitted rows, continuation and typed refusal with optional detail, survives the production session codec unchanged."
@@ -7767,7 +7782,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wasm_state_inspection__tests__bolero_wasm_state_page_messages_round_trip/corpus"
-domain_version = 30
+domain_version = 31
 features = []
 id = "interconnect-wasm-state-inspection"
 invariant = "Every field of the request for a WASM processor's description and of each of its stream frames survives the production admitted rkyv codec unchanged: the owner's metric lines, a unit's lifetimes, reset, complete counts and revisions beside what its live guests hold, and every typed refusal."
@@ -7782,7 +7797,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wasm_state_inspection__tests__bolero_damaged_wasm_state_page_messages_fail_typed/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "interconnect-wasm-state-inspection-malformed"
 invariant = "A current WASM processor description request or stream frame that is cut short, has one bit flipped or one word raised to its largest value, or is replaced by arbitrary bytes, is refused as a typed decode failure or is a message its own encoding decodes to again, and neither outcome leaves memory charged."
@@ -8412,7 +8427,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/command_reports/__fuzz__/command_reports__tests__bolero_command_reports_keep_every_entity_kind_count_node_and_request/corpus"
-domain_version = 10
+domain_version = 11
 features = []
 id = "client-wire-command-reports"
 invariant = "A typed command outcome preserves every dropped entity with every discarded kind and full-width count, every unreported node, a stop's domain, ending, enforcing request and every node's reported or unreported cuts, and a sync's domain, level, ending with its exact limit, every partition with its unit, owner, counts and outcome with what it waited for, and every graph node's unsaved states, beside each other or alone."
@@ -8502,7 +8517,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/state_change/__fuzz__/state_change__tests__bolero_state_change_reports_keep_every_partition_count_and_failed_branch/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "client-wire-state-change"
 invariant = "A typed command outcome preserves a state change report's entity, table and operation, every partition's unit, four full-width counts and applied, cancelled or failed outcome, every failed branch's unit, fingerprint and reason, their order, and the count of the branches not shown."
@@ -8517,7 +8532,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/state_change/__fuzz__/state_change__tests__bolero_damaged_state_change_frames_are_refused_or_keep_a_canonical_report/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "client-wire-state-change-malformed"
 invariant = "A damaged reply frame with a complete state change report, and arbitrary bytes, are refused with a typed error or decode, and a report that decodes is one the encoder writes and reads back as itself."
@@ -8592,7 +8607,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-host/src/tests/__fuzz__/tests__state_change__bolero_state_change_views_preserve_complete_reports/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "client-host-state-change"
 invariant = "The state change report rebuilt from the host views alone equals the complete original, in its declared order, after the outcome it came from is gone."
@@ -8607,7 +8622,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-python/src/__fuzz__/tests__state_change__bolero_state_change_reports_reach_python_complete/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "client-python-state-change"
 invariant = "Every entity, table, operation, partition number, full-width count, outcome with its cause or reason, failed branch and count of branches not shown reads back from the Python classes as its exact name and value."
@@ -8622,7 +8637,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 30
 corpus = "crates/client-jvm/src/tests/__fuzz__/tests__state_change__bolero_state_change_reports_reach_java_complete/corpus"
-domain_version = 4
+domain_version = 5
 features = ["jvm-tests"]
 id = "client-jvm-state-change"
 invariant = "Every entity, table, operation, partition number, full-width count, outcome with its cause or reason, failed branch and count of branches not shown reads back from the Java records the JNI arrays decode into, after their outcome closes."
@@ -8742,7 +8757,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/state_change/__fuzz__/state_change__wire_properties__bolero_state_change_messages_round_trip/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "interconnect-state-change"
 invariant = "Every message about a state change run retains its complete value through its declared class's production wire codec: the start with the run's identity, the unit, the change with an update's ordered assignments, its condition, revision, definition and partition epoch, and the branches to visit with each holder's start and visited keys (position, fingerprint, and outcome) and the branch tables that their owners confirmed to the statement, both answers to it, the stop and the release, the question for the run's end, and an end of every kind with its counts, key position cursor, failed branches and confirmed tables."
@@ -8757,7 +8772,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/state_change/__fuzz__/state_change__wire_properties__bolero_state_change_messages_refuse_damage_or_round_trip/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "interconnect-state-change-malformed"
 invariant = "Truncated, bit-flipped, overwritten and arbitrary bytes of every message about a state change run either fail with a typed decode report or re-encode and decode with complete equality; management and bulk reservations are released."

@@ -729,7 +729,7 @@ async fn a_reset_beside_the_lifetime_it_ends(former: OwnedBranch) {
     let runtime = former.runtime.clone();
     let key = former.placement.branch_key.clone();
     let mut generations = WasmStateGenerations::first();
-    let generation = generations.begin_reset(&WasmStateResetScope::AllBranches);
+    let generation = generations.begin_reset(&WasmStateResetScope::Unparametrized);
     assign(&runtime, generations);
     assert!(
         runtime.check_wasm_state_authority(&former.state).is_err(),

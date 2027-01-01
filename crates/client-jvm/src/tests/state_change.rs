@@ -65,6 +65,11 @@ fn failure_code(failure: StateChangeFailure) -> i32 {
         StateChangeFailure::Interrupted => 3,
         StateChangeFailure::Refused => 4,
         StateChangeFailure::AssignmentFailed => 5,
+        StateChangeFailure::GuestRefused => 6,
+        StateChangeFailure::GuestTrapped => 7,
+        StateChangeFailure::GuestLimitExceeded => 8,
+        StateChangeFailure::GuestInvalidReply => 9,
+        StateChangeFailure::GuestFailed => 10,
     }
 }
 

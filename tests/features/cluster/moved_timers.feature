@@ -234,9 +234,13 @@ Feature: A result that falls due while its graph node moves to another server le
       key={"tenant":"acme"} | "period_total":5
       key={"tenant":"globex"} | "period_total":50
       """
-    When these Plexus commands are executed on the leader node
+    When WASM processor "summarizing" state is reset for branch
       """
-      RESET WASM PROCESSOR summarizing STATE FOR ALL BRANCHES;
+      {"tenant":"acme"}
+      """
+    And WASM processor "summarizing" state is reset for branch
+      """
+      {"tenant":"globex"}
       """
     Given ownership handoff for domain "{{domain}}" pauses after preparation
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"

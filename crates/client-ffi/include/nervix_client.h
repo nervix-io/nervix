@@ -704,7 +704,19 @@ typedef enum nx_state_change_failure {
     NX_STATE_CHANGE_FAILURE_REFUSED = 4,
     /* A value of the SET list could not be computed for the branch's row, so the row stays as it
      * was. */
-    NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED = 5
+    NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED = 5,
+    /* The WASM guest refused the change, leaving the branch's state as it was. */
+    NX_STATE_CHANGE_FAILURE_GUEST_REFUSED = 6,
+    /* The WASM guest trapped while changing its state; the live instance was dropped so the next
+     * callback restores from the newest save, leaving the change unapplied. */
+    NX_STATE_CHANGE_FAILURE_GUEST_TRAPPED = 7,
+    /* The WASM guest exceeded its execution limits while changing its state; the live instance was
+     * dropped and the change was not applied. */
+    NX_STATE_CHANGE_FAILURE_GUEST_LIMIT_EXCEEDED = 8,
+    /* The WASM guest returned a scan batch or change reply that did not match its declared table. */
+    NX_STATE_CHANGE_FAILURE_GUEST_INVALID_REPLY = 9,
+    /* The WASM guest could not be instantiated, restored, or saved for the change. */
+    NX_STATE_CHANGE_FAILURE_GUEST_FAILED = 10
 } nx_state_change_failure;
 
 /* The safety a SYNC asked for: where the state of every partition had to be. */

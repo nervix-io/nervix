@@ -25,7 +25,7 @@ use crate::{
     BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, ResourceName, ScheduledNode,
     ScheduledUnit, StateInspectionBranchSelection, Unit, WasmSavedStateRejection,
     WasmStateGeneration, WasmStateRecovery, WasmStateRecoveryOutcome, WasmStateReset,
-    WasmStateResetPhase, WasmStateResetScope,
+    WasmStateResetPhase,
 };
 
 /// How far one assigned replica has copied guest state, as the owner knows it from what the replica
@@ -502,8 +502,7 @@ impl WasmUnitStateSelection {
                 continue;
             }
             if let Some(reset) = reset {
-                reset_scope_saved |= reset.scope() != &WasmStateResetScope::AllBranches
-                    && reset.scope().contains(branch)
+                reset_scope_saved |= reset.scope().contains(branch)
                     && checkpoint.state.generation == reset.generation()
                     && checkpoint.state.published_revision.is_some();
             }

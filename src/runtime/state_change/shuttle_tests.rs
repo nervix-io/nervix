@@ -55,6 +55,7 @@ use crate::{
         BranchKey, DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorRuntimeContext,
         RelayBroadcast, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RuntimeEnvironment,
         RuntimeSettings, RuntimeState, RuntimeStatePlacement, TaskStopWait, UnitCheckpointPurpose,
+        WasmCompiledBranchProcessor,
         entity_gate::shuttle_tests::held_drain,
         materialized_partition_moves::{RowHolderRequest, RowHolderStep},
         materialized_state::{MaterializedRelayStateOriginator, MaterializedRelayStateRead},
@@ -67,15 +68,20 @@ use crate::{
         processor_unit_steps::deduplicator_branch_removal_tests::{
             DeduplicatorUnit, deduplicator, unique_users, user_schema, users,
         },
+        processors::{
+            RelayProcessorOperationTemplate, RelayProcessorOutputTemplate,
+            RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate,
+        },
         relay_state_task::{RelayStateTask, RelayStateTaskSpec},
         scheduled_node::ScheduledNodeTask,
         state_memory,
         state_row_update::{CompiledStateRowUpdate, StateRowColumns},
         state_table_filter::{CompiledStateTableFilter, StateTableScopes},
         test_fixtures::{
-            apply_test_domain_status, domain, install_test_domain_execution,
-            install_unpaced_test_domain, named, nonzero_capacity, publish_state_identity,
-            scheduled_model, string_branch_key, test_schema,
+            apply_test_domain_status, counting_guest::compiled_wasm_guest, domain,
+            install_test_domain_execution, install_unpaced_test_domain, junction_branch_template,
+            named, nonzero_capacity, publish_state_identity, scheduled_model, string_branch_key,
+            test_relay_boundary_services, test_schema,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
@@ -1652,5 +1658,683 @@ fn shuttle_a_record_that_moves_beside_a_statement_is_changed_or_left_to_its_new_
         ] {
             explore_unit(move || a_statement_beside_the_move_of_a_record(does, moves));
         }
+    }
+}
+
+// One unit of a WASM processor.
+
+const WASM_COUNTER_WAT: &str =
+    include_str!("../../../scripts/chaos/fixtures/wasm/processors/branch-counter.wat");
+
+/// Compiles `wat` once outside the explored schedules so every schedule instantiates the same
+/// precompiled module deterministically.
+fn precompile_wasm_guest(wat: String) -> WasmCompiledBranchProcessor {
+    let slot = nervix_primitives::sync::StdArc::new(
+        nervix_primitives::unmodeled::sync::OnceLock::new(),
+    );
+    let capture = nervix_primitives::sync::StdArc::clone(&slot);
+    shuttle::check_random(
+        move || {
+            let wat = wat.clone();
+            let compiled = shuttle::future::block_on(async {
+                compiled_wasm_guest(&Executor::default(), wat).await
+            });
+            let _ = capture.set(compiled);
+        },
+        1,
+    );
+    slot.get()
+        .cloned()
+        .assured("one-shot precompile populates the compiled guest")
+}
+
+fn counting_wasm_guest() -> WasmCompiledBranchProcessor {
+    static GUEST: nervix_primitives::unmodeled::sync::OnceLock<WasmCompiledBranchProcessor> =
+        nervix_primitives::unmodeled::sync::OnceLock::new();
+    GUEST
+        .get_or_init(|| precompile_wasm_guest(WASM_COUNTER_WAT.to_owned()))
+        .clone()
+}
+
+fn trapping_delete_wasm_guest() -> WasmCompiledBranchProcessor {
+    static GUEST: nervix_primitives::unmodeled::sync::OnceLock<WasmCompiledBranchProcessor> =
+        nervix_primitives::unmodeled::sync::OnceLock::new();
+    GUEST
+        .get_or_init(|| {
+            let target = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) (param $len i32) (result i32)\n    i64.const 0 global.set $count\n    i32.const 3584 global.set $read_ptr\n    i32.const 56)";
+            let replacement = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) (param $len i32) (result i32)\n    unreachable)";
+            assert!(
+                WASM_COUNTER_WAT.contains(target),
+                "branch-counter.wat delete export changed"
+            );
+            precompile_wasm_guest(WASM_COUNTER_WAT.replacen(target, replacement, 1))
+        })
+        .clone()
+}
+
+fn explore_wasm(check: impl Fn() + Send + Sync + Clone + 'static) {
+    check_random(check.clone(), 200);
+    check_pct(check, 200, 3);
+}
+
+fn wasm_processor_name() -> ModelName {
+    named("counter")
+}
+
+fn wasm_input_schema() -> Arc<CompiledSchema> {
+    test_schema(&[
+        ("event_id", ParseAsType::String),
+        ("branch_name", ParseAsType::String),
+        ("sequence", ParseAsType::I64),
+        ("branch_index", ParseAsType::I64),
+        ("dedup_key", ParseAsType::String),
+        ("content", ParseAsType::String),
+    ])
+}
+
+fn wasm_output_schema() -> Arc<CompiledSchema> {
+    test_schema(&[
+        ("event_id", ParseAsType::String),
+        ("branch_name", ParseAsType::String),
+        ("sequence", ParseAsType::I64),
+        ("branch_index", ParseAsType::I64),
+        ("dedup_key", ParseAsType::String),
+        ("content", ParseAsType::String),
+        ("branch_count", ParseAsType::I64),
+    ])
+}
+
+fn wasm_counter_row(branch_name: &str, sequence: i64) -> RuntimeRow {
+    test_runtime_row([
+        ("event_id".to_string(), RuntimeValue::String(format!("{branch_name}-{sequence}"))),
+        ("branch_name".to_string(), RuntimeValue::String(branch_name.to_string())),
+        ("sequence".to_string(), RuntimeValue::I64(sequence)),
+        ("branch_index".to_string(), RuntimeValue::I64(sequence)),
+        ("dedup_key".to_string(), RuntimeValue::String(format!("k-{sequence}"))),
+        ("content".to_string(), RuntimeValue::String("payload".to_string())),
+    ])
+}
+
+fn wasm_branch_key(name: &str) -> Option<BranchKey> {
+    string_branch_key("tenant", name)
+}
+
+fn wasm_branch_where(name: &str) -> SelectedRows {
+    let condition = binary(
+        BinaryOperator::Equal,
+        column(FieldScope::Branch, "tenant"),
+        Expression::Literal(Literal::String(name.to_string())),
+    );
+    let filter = CompiledStateTableFilter::compile(
+        &condition,
+        StateTableScopes {
+            parametrized: true,
+            branch: &[field("tenant", ParseAsType::String)],
+            state: &[field("count", ParseAsType::I64)],
+            key: None,
+        },
+        None,
+    )
+    .assured("tenant condition compiles");
+    SelectedRows::Where {
+        condition: UnitCondition {
+            filter,
+            partition: 0,
+            now: Timestamp::from_unix_nanos(1),
+        },
+        seek: Box::new(crate::runtime::state_table_read::StateTableSeek {
+            fixed: Vec::new(),
+            lower: std::ops::Bound::Unbounded,
+            upper: std::ops::Bound::Unbounded,
+        }),
+    }
+}
+
+struct WasmNode {
+    runtime: Runtime,
+    domain: DomainName,
+    partition: TestBranchPartition,
+    guest: WasmCompiledBranchProcessor,
+    output_services: Arc<crate::runtime::RelayBoundaryServices>,
+}
+
+struct RunningWasmUnit {
+    uncounted: RelayBroadcast<RelayRecordBatch>,
+    shutdown: watch::Sender<bool>,
+    task: ScheduledNodeTask,
+    _output_buffer: StdArc<crate::runtime::relay_boundary::RelayOwnerBuffer>,
+    output_drain: JoinHandle<()>,
+}
+
+impl WasmNode {
+    async fn new(guest: WasmCompiledBranchProcessor) -> Self {
+        let runtime = runtime();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        publish_state_identity(
+            &runtime,
+            &domain,
+            ModelKind::WasmProcessor,
+            wasm_processor_name(),
+        );
+        let output_services = test_relay_boundary_services();
+        let mut routing = DomainRoutingSnapshot::default();
+        routing
+            .relay_schemas
+            .insert(named("uncounted"), wasm_input_schema());
+        routing
+            .relay_schemas
+            .insert(named("chaos_counted"), wasm_output_schema());
+        routing
+            .relay_services
+            .insert(named("chaos_counted"), output_services.clone());
+        install_test_domain_execution(
+            &runtime,
+            &domain,
+            vec![scheduled_model(Model::Parametrizer(CreateParametrizer {
+                labels: Default::default(),
+                name: by_tenant(),
+                schema: named("branch_key"),
+                ttl: "1h".to_string(),
+                partitions: ParametrizerPartitions::ONE,
+                max_branches: nonzero!(64_u64),
+            }))],
+            routing,
+        );
+        let partition = runtime.install_test_owned_branch_partition(
+            &domain,
+            &by_tenant(),
+            Unit::SINGLE,
+            named("node-1"),
+        );
+        let node = Self {
+            runtime,
+            domain,
+            partition,
+            guest,
+            output_services,
+        };
+        for key in [wasm_branch_key("acme"), wasm_branch_key("beta")] {
+            let key = key.assured("a branch name forms a branch key");
+            node.partition
+                .place(&key, Timestamp::from_unix_nanos(1))
+                .await;
+        }
+        node
+    }
+
+    fn unit_ref() -> NodeUnitRef {
+        NodeUnitRef::new(
+            NodeRef::new(ModelKind::WasmProcessor, wasm_processor_name()),
+            Unit::SINGLE,
+        )
+    }
+
+    fn counters(&self) -> Arc<NodeQuiesceCounters> {
+        self.runtime
+            .unit_quiesce_counters(&self.domain, Self::unit_ref())
+    }
+
+    fn start(&self) -> RunningWasmUnit {
+        let output_metrics = self.runtime.inner.metrics.resolve_relay_metrics(
+            &self.domain,
+            &named("chaos_counted"),
+            Unit::SINGLE,
+            None,
+            crate::runtime::relay_boundary::RELAY_BUFFER_DIRECTION_CONCRETE,
+            None,
+        );
+        let (mut output_rx, output_buffer) = self
+            .output_services
+            .activate_owner_buffer(Unit::SINGLE, output_metrics);
+        let (shutdown, mut drain_shutdown) = watch::channel(false);
+        let output_drain = spawn(async move {
+            loop {
+                consume_budget().await;
+                nervix_primitives::select! {
+                    biased;
+                    _ = drain_shutdown.changed() => break,
+                    received = output_rx.recv() => {
+                        match received {
+                            Some(batch) => {
+                                for ack in batch.acks.into_rows() {
+                                    ack.ack_success();
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        });
+        let processor = wasm_processor_name();
+        let mut template = junction_branch_template(processor.as_str(), "uncounted");
+        template.owner = Self::unit_ref();
+        template.parametrizer = Some(by_tenant());
+        template.relays.insert(
+            named("chaos_counted"),
+            RelayProcessorRelayTemplate {
+                services: self.output_services.clone(),
+            },
+        );
+        let node = template
+            .processors
+            .get_mut(&processor)
+            .assured("the fixture declares its one WASM processor");
+        node.kind = ModelKind::WasmProcessor;
+        node.operation = RelayProcessorOperationTemplate::WasmProcessor {
+            output_routes: RelayProcessorOutputsTemplate {
+                routes: vec![RelayProcessorOutputTemplate {
+                    output_relay: named("chaos_counted"),
+                    construction: nervix_models::RouteConstruction::default(),
+                    flush_policy: Some(crate::runtime::RuntimeFlushPolicy::Immediate {
+                        minimum: DataPlaneSettings::default().immediate_flush_minimum(),
+                    }),
+                    compiled_program: None,
+                }],
+            },
+            resource: named("counting_guest"),
+            resource_version: 1,
+            file: "branch-counter.wat".to_string(),
+            limits: nervix_models::WasmProcessorLimits {
+                max_fuel: nonzero!(100_000_000_u64),
+                max_memory_bytes: nonzero!(16_777_216_u64),
+                max_table_elements: 0,
+            },
+            rejected_state_policy: nervix_models::WasmRejectedStatePolicy::Preserve,
+            compiled: Some(self.guest.clone()),
+        };
+        let uncounted = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let input = RelayRuntimeFanIn::new(uncounted.new_receiver());
+        let task = spawn_processor_node_runtime_with_handoffs(
+            ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone()),
+            &shutdown,
+            template,
+            vec![(named("uncounted"), input)],
+            Vec::new(),
+            NEVER,
+        );
+        RunningWasmUnit {
+            uncounted,
+            shutdown,
+            task,
+            _output_buffer: output_buffer,
+            output_drain,
+        }
+    }
+
+    fn changed_unit(&self, running: &RunningWasmUnit, change: RecordChange) -> StateChangeUnit {
+        let unit = Self::unit_ref();
+        let entity = DomainNodeUnitRef::new(unit.node.in_domain(&self.domain), unit.unit);
+        StateChangeUnit {
+            runtime: self.runtime.clone(),
+            unit: entity.clone(),
+            parametrizer: Some(by_tenant()),
+            transition: None,
+            order: Some(BranchKeyOrder::of(&[field(
+                "tenant",
+                ParseAsType::String,
+            )])),
+            owner: StateOwner::WasmProcessor {
+                reads: running.task.reads.clone(),
+                restore: running.task.restore.clone(),
+                table: named("counters"),
+                columns: Arc::new(vec![field("count", ParseAsType::I64)]),
+                change,
+            },
+            freeze: OwnershipHandoffFreezeWatch::for_unit(&self.runtime, entity),
+            counters: self.counters(),
+            turn: running.task.change_turn.clone(),
+        }
+    }
+
+    fn remove(&self, key: Option<BranchKey>) {
+        let key = key.assured("a branch name forms a branch key");
+        let table = self
+            .runtime
+            .branch_partition_view_for_unit(&self.domain, &by_tenant(), Unit::SINGLE)
+            .assured("this node owns the partition");
+        let lifetime = table
+            .entry(&key)
+            .assured("the partition holds the branch")
+            .incarnation;
+        let version = table
+            .version
+            .checked_add(1)
+            .assured("a check publishes a handful of versions");
+        self.partition
+            .publish(version, [(key, lifetime, BranchDecisionKind::Remove)]);
+    }
+
+    fn saved_count(&self, key: &Option<BranchKey>) -> Option<i64> {
+        let placement = self
+            .runtime
+            .run_state_placement_for_unit(
+                &self.domain,
+                crate::runtime::RuntimeStateKind::WasmProcessor,
+                ModelKind::WasmProcessor,
+                wasm_processor_name(),
+                Unit::SINGLE,
+                key.clone(),
+            )
+            .assured("the check publishes the WASM processor's state identity");
+        let state = self
+            .runtime
+            .inner
+            .replicated_wasm_processor_states
+            .get(&placement)?;
+        let observed = state.observe(&[])?;
+        let save = observed.newest?;
+        let restorable = save.saved_guest_bytes()?;
+        let bytes = restorable.bytes?;
+        let raw: [u8; 8] = bytes.try_into().ok()?;
+        Some(i64::from_le_bytes(raw))
+    }
+
+    fn hold(&self, purpose: EntityGatePurpose, deadline: Instant) -> EntityDrainRequest {
+        let targets = EntityGateTargets::Units(vec![Self::unit_ref()]);
+        held_drain(&self.runtime, &self.domain, targets, purpose, deadline)
+    }
+
+    async fn drain(&self, hold: &EntityDrainRequest) {
+        let held = self
+            .runtime
+            .entity_drain(hold)
+            .assured("the question names the hold it came from");
+        let drained = self
+            .runtime
+            .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+            .await
+            .assured("nothing ends the hold while its holder waits");
+        assert!(drained.is_drained());
+    }
+
+    async fn release(&self, hold: &EntityDrainRequest) {
+        self.runtime
+            .release_entity_gate_operation(&hold.operation, &self.domain)
+            .await
+            .assured("the holder releases its own hold");
+    }
+
+    async fn holds_no_work(&self) {
+        let counters = self.counters();
+        while counters.outstanding_work() > 0 {
+            consume_budget().await;
+            yield_now().await;
+        }
+    }
+}
+
+impl RunningWasmUnit {
+    async fn offer(&self, branch_name: &str, sequence: i64) -> AckCompletion {
+        let (acks, answer) = AckSet::root();
+        let batch = RelayRecordBatch::single(
+            wasm_input_schema(),
+            wasm_branch_key(branch_name),
+            wasm_counter_row(branch_name, sequence),
+            acks,
+        )
+        .assured("one WASM counter row forms a relay batch");
+        self.uncounted
+            .broadcast(batch)
+            .await
+            .assured("the WASM unit reads its relay while the check runs");
+        answer
+    }
+
+    async fn take(&self, branch_name: &str, sequence: i64) {
+        let answer = self.offer(branch_name, sequence).await;
+        assert_eq!(answer.wait().await, AckOutcome::Ack);
+    }
+
+    async fn end(self) {
+        let Self {
+            shutdown,
+            task,
+            output_drain,
+            ..
+        } = self;
+        shutdown.send_replace(true);
+        task.task.await.assured(MODEL_TASK_JOINS);
+        output_drain.await.assured(MODEL_TASK_JOINS);
+    }
+}
+
+/// A `DELETE WASM PROCESSOR … STATE counters` runs on `acme` between callbacks while new callbacks
+/// arrive for both `acme` and `beta` and a concurrent unit checkpoint save runs. Every callback is
+/// acknowledged without refusal, `beta` is never touched, `acme` ends with count 0 (callback ran
+/// before delete) or 1 (callback ran after delete), and the newest published save matches.
+#[test]
+fn shuttle_a_wasm_state_change_between_callbacks_and_saves_keeps_every_callback_and_newest_save() {
+    let guest = counting_wasm_guest();
+    explore_wasm(move || {
+        let guest = guest.clone();
+        shuttle::future::block_on(async move {
+            let node = WasmNode::new(guest).await;
+            let unit = node.start();
+            unit.take("acme", 1).await;
+            unit.take("beta", 1).await;
+
+            let stop = CancellationToken::new();
+            let deleting = spawn_page(
+                node.changed_unit(&unit, RecordChange::Drop),
+                wasm_branch_where("acme"),
+                &stop,
+            );
+            let saving = spawn({
+                let commands = unit.task.commands.clone();
+                async move {
+                    let _ = ScheduledNodeTask::checkpoint_via(
+                        &commands,
+                        UnitCheckpointPurpose::BackupCut,
+                    )
+                    .await;
+                }
+            });
+            let acme_next = unit.offer("acme", 2).await;
+            let beta_next = unit.offer("beta", 2).await;
+
+            let page = deleting.await.assured(MODEL_TASK_JOINS);
+            saving.await.assured(MODEL_TASK_JOINS);
+            assert_eq!(
+                acme_next.wait().await,
+                AckOutcome::Ack,
+                "a WASM state change never refuses an arriving callback"
+            );
+            assert_eq!(
+                beta_next.wait().await,
+                AckOutcome::Ack,
+                "a sibling branch's callback is never refused"
+            );
+            unit.end().await;
+
+            assert_eq!(page.next, NextPage::Finished, "{page:?}");
+            assert!(page.failed.is_empty(), "{page:?}");
+            assert_eq!(page.counts.rows_changed, 1, "{page:?}");
+            assert_eq!(
+                node.saved_count(&wasm_branch_key("beta")),
+                Some(2),
+                "the sibling branch's saved count must stay untouched"
+            );
+            let acme_saved = node.saved_count(&wasm_branch_key("acme"));
+            assert!(
+                matches!(acme_saved, Some(0) | Some(1)),
+                "acme's delete runs atomically between callbacks: expected saved count 0 or 1, got {acme_saved:?}"
+            );
+        });
+    });
+}
+
+/// When a guest's state-change export traps on `acme` while callbacks arrive, `acme` reports
+/// `GuestTrapped`, the next callback restores from the newest save without losing any counted
+/// record or refusing the arriving callback, and `beta` is unaffected.
+#[test]
+fn shuttle_a_trapping_wasm_state_change_restores_the_newest_save_without_refusing_callbacks() {
+    let guest = trapping_delete_wasm_guest();
+    explore_wasm(move || {
+        let guest = guest.clone();
+        shuttle::future::block_on(async move {
+            let node = WasmNode::new(guest).await;
+            let unit = node.start();
+            unit.take("acme", 1).await;
+            unit.take("beta", 1).await;
+
+            let stop = CancellationToken::new();
+            let deleting = spawn_page(
+                node.changed_unit(&unit, RecordChange::Drop),
+                wasm_branch_where("acme"),
+                &stop,
+            );
+            let acme_next = unit.offer("acme", 2).await;
+            let beta_next = unit.offer("beta", 2).await;
+
+            let page = deleting.await.assured(MODEL_TASK_JOINS);
+            assert_eq!(
+                acme_next.wait().await,
+                AckOutcome::Ack,
+                "a trapping state change must not refuse arriving callbacks"
+            );
+            assert_eq!(beta_next.wait().await, AckOutcome::Ack);
+            unit.end().await;
+
+            assert_eq!(page.next, NextPage::Finished, "{page:?}");
+            assert_eq!(page.counts.rows_changed, 0, "{page:?}");
+            assert_eq!(page.failed.shown().len(), 1, "{page:?}");
+            assert_eq!(
+                page.failed.shown()[0].failure,
+                nervix_models::StateChangeFailure::GuestTrapped,
+                "{page:?}"
+            );
+            assert_eq!(
+                node.saved_count(&wasm_branch_key("acme")),
+                Some(2),
+                "the trapped branch must restore from its newest save and keep both callbacks"
+            );
+            assert_eq!(node.saved_count(&wasm_branch_key("beta")), Some(2));
+        });
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WasmDisturbance {
+    Eviction,
+    CancellingTransaction,
+}
+
+fn a_wasm_state_change_beside_disturbance(
+    guest: WasmCompiledBranchProcessor,
+    disturbance: WasmDisturbance,
+    deadline: Instant,
+) {
+    shuttle::future::block_on(async move {
+        let node = WasmNode::new(guest).await;
+        let unit = node.start();
+        unit.take("acme", 1).await;
+        unit.take("beta", 1).await;
+
+        match disturbance {
+            WasmDisturbance::Eviction => {
+                let deleting = spawn_page(
+                    node.changed_unit(&unit, RecordChange::Drop),
+                    SelectedRows::Every,
+                    &CancellationToken::new(),
+                );
+                node.remove(wasm_branch_key("acme"));
+                let page = deleting.await.assured(MODEL_TASK_JOINS);
+                while node.saved_count(&wasm_branch_key("acme")).is_some() {
+                    consume_budget().await;
+                    yield_now().await;
+                }
+                unit.end().await;
+
+                assert_eq!(page.next, NextPage::Finished, "{page:?}");
+                assert!(
+                    page.failed.is_empty(),
+                    "an evicted WASM branch is absent, not a failure: {page:?}"
+                );
+                assert!(
+                    (1..=2).contains(&page.counts.rows_changed),
+                    "beta is deleted whether acme was deleted or evicted first: {page:?}"
+                );
+                assert_eq!(node.saved_count(&wasm_branch_key("beta")), Some(0));
+            }
+            WasmDisturbance::CancellingTransaction => {
+                node.holds_no_work().await;
+                let counters = node.counters();
+                let in_hand = NodeQuiesceWorkGuard::begin(counters.clone());
+                let hold = node.hold(EntityGatePurpose::ModelAlteration, deadline);
+                let node = Arc::new(node);
+                let draining = spawn({
+                    let node = node.clone();
+                    let hold = hold.clone();
+                    async move { node.drain(&hold).await }
+                });
+                while !counters.is_drain_observed() {
+                    consume_budget().await;
+                    yield_now().await;
+                }
+
+                let deleting = spawn_page(
+                    node.changed_unit(&unit, RecordChange::Drop),
+                    SelectedRows::Every,
+                    &CancellationToken::new(),
+                );
+                for _ in 0..LOOKS {
+                    yield_now().await;
+                    assert_eq!(
+                        counters.admitted_work(),
+                        1,
+                        "a WASM state change admits no new branch while a cancelling transaction drains"
+                    );
+                }
+                drop(in_hand);
+                draining.await.assured(MODEL_TASK_JOINS);
+                drop(
+                    unit.task
+                        .handoff()
+                        .await
+                        .assured("the WASM unit hands its branches over"),
+                );
+                unit.shutdown.send_replace(true);
+                unit.output_drain.await.assured(MODEL_TASK_JOINS);
+                let page = deleting.await.assured(MODEL_TASK_JOINS);
+                node.release(&hold).await;
+
+                assert!(
+                    matches!(page.next, NextPage::Finished | NextPage::UnitEnded { .. }),
+                    "{page:?}"
+                );
+                assert!(page.failed.is_empty(), "{page:?}");
+                let remaining_nonzero = [wasm_branch_key("acme"), wasm_branch_key("beta")]
+                    .into_iter()
+                    .filter(|key| node.saved_count(key) == Some(1))
+                    .count();
+                let remaining_nonzero: u64 = remaining_nonzero.arch_into();
+                assert_eq!(
+                    page.counts.rows_changed + remaining_nonzero,
+                    2,
+                    "a cancelling transaction leaves the WASM state change counting every deleted branch truthfully: {page:?}"
+                );
+                assert_eq!(counters.outstanding_work(), 0);
+            }
+        }
+    });
+}
+
+/// A WASM state change racing a branch eviction or a cancelling transaction never fails for an
+/// evicted branch, never blocks a draining commit with new work, and counts exactly the branches
+/// whose guest state changed.
+#[test]
+fn shuttle_a_wasm_state_change_beside_eviction_and_a_cancelling_transaction_ends_truthfully() {
+    let guest = counting_wasm_guest();
+    let deadline = no_deadline();
+    for disturbance in [
+        WasmDisturbance::Eviction,
+        WasmDisturbance::CancellingTransaction,
+    ] {
+        let guest = guest.clone();
+        explore_wasm(move || {
+            a_wasm_state_change_beside_disturbance(guest.clone(), disturbance, deadline);
+        });
     }
 }

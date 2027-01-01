@@ -116,9 +116,9 @@ Feature: Unified WASM processor state tables (header and paging)
       /continuation = null
       """
     And the last WASM state table branch values are disjoint from placeholder "first_page"
-    When these Plexus commands are executed through the client on the leader node
+    When WASM processor "counting_guest" state is reset for branch
       """
-      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
+      {"tenant":"alpha"}
       """
     Then within "10s" SHOW WASM PROCESSOR "counting_guest" STATE header on the leader node contains
       """

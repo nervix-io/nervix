@@ -24,9 +24,9 @@ use std::mem::size_of;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    BranchKeyFingerprint, BranchKeyPosition, CoordinationIdentity, DomainName, Expression,
-    FailedBranchChanges, HolderStart, KeyVisit, NodeDefinitionFingerprint, PartitionEpochNumber,
-    StateChangeCounts, StateRowChange, StateTable, StateTableTarget, Unit,
+    BranchKeyFingerprint, BranchKeyPosition, ChangedStateTable, CoordinationIdentity, DomainName,
+    Expression, FailedBranchChanges, HolderStart, KeyVisit, NodeDefinitionFingerprint,
+    PartitionEpochNumber, StateChangeCounts, StateRowChange, StateTableTarget, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -64,7 +64,7 @@ pub const VISITED_BYTES_MAX: usize = 48 * 1024;
 pub struct StateTableChange {
     pub domain: DomainName,
     pub target: StateTableTarget,
-    pub table: StateTable,
+    pub table: ChangedStateTable,
     pub row_change: StateRowChange,
     /// Which rows change. A statement without a condition changes every row of the table.
     pub condition: Option<Expression>,

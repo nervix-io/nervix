@@ -46,7 +46,6 @@ use crate::{BranchKeyFingerprint, CommandExecutionReference, ModelName};
 pub enum WasmStateResetScope {
     Unparametrized,
     Branch(BranchKeyFingerprint),
-    AllBranches,
 }
 
 impl WasmStateResetScope {
@@ -57,7 +56,6 @@ impl WasmStateResetScope {
         parametrization: Option<&crate::ResolvedParametrization>,
     ) -> bool {
         let selected = match self {
-            Self::AllBranches => return true,
             Self::Unparametrized => crate::Unit::SINGLE,
             Self::Branch(branch) => {
                 match parametrization.and_then(|parametrization| parametrization.partitions()) {
@@ -74,7 +72,6 @@ impl WasmStateResetScope {
         match self {
             Self::Unparametrized => "unparametrized",
             Self::Branch(_) => "branch",
-            Self::AllBranches => "all branches",
         }
     }
 
@@ -84,7 +81,6 @@ impl WasmStateResetScope {
         match (self, branch) {
             (Self::Unparametrized, None) => true,
             (Self::Branch(selected), Some(branch)) => selected == branch,
-            (Self::AllBranches, Some(_)) => true,
             _ => false,
         }
     }
@@ -98,7 +94,6 @@ impl WasmStateResetScope {
         let mut selector = String::new();
         match self {
             Self::Unparametrized => selector.push_str("unparametrized"),
-            Self::AllBranches => selector.push_str("all-branches"),
             Self::Branch(branch) => {
                 for byte in branch.fingerprint() {
                     write!(selector, "{byte:02x}").assured(
@@ -160,8 +155,6 @@ pub enum WasmStateResetPhase {
 )]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum WasmStateResetReason {
-    Operator,
-    Transaction,
     Guest,
     RejectedSnapshot,
 }
@@ -618,9 +611,7 @@ impl WasmStateGenerations {
     /// Start the lifetime selected by one coordinated reset and return its generation.
     pub fn begin_reset(&mut self, scope: &WasmStateResetScope) -> WasmStateGeneration {
         match scope {
-            WasmStateResetScope::Unparametrized | WasmStateResetScope::AllBranches => {
-                self.begin_every_branch()
-            }
+            WasmStateResetScope::Unparametrized => self.begin_every_branch(),
             WasmStateResetScope::Branch(_) => self.begin_branch(),
         }
     }
@@ -942,7 +933,7 @@ mod tests {
             &mut processor,
             request.clone(),
             scope,
-            WasmStateResetReason::Operator
+            WasmStateResetReason::Guest
         ));
         let selected = &processor.placement.units[&crate::Unit::partition(0)];
         let reset = selected
@@ -1012,56 +1003,6 @@ mod tests {
         }
         assert_eq!(counted.len(), 2);
         assert_eq!(counted.iter().sum::<usize>(), 199);
-    }
-
-    #[test]
-    fn every_partition_publishes_its_own_generation_in_one_all_branches_reset() {
-        let mut processor = partitioned_processor();
-        processor
-            .placement
-            .units
-            .get_mut(&crate::Unit::partition(0))
-            .assured("the declaration contains partition zero")
-            .wasm_state_generations
-            .as_mut()
-            .assured("a WASM execution unit carries its guest generations")
-            .begin_branch();
-        let request = CommandExecutionReference::parse("reset-every-partition")
-            .assured("the fixture reference is valid");
-        assert!(begin_reset(
-            &mut processor,
-            request.clone(),
-            WasmStateResetScope::AllBranches,
-            WasmStateResetReason::Operator
-        ));
-        let selections = processor
-            .placement
-            .units
-            .values()
-            .map(|scheduled| {
-                WasmUnitStateSelection::of_unit(
-                    scheduled,
-                    Vec::new(),
-                    Vec::new(),
-                    StateInspectionBranchSelection::All,
-                )
-                .assured("each WASM partition carries its generation and recovery state")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(selections[0].default_generation(), generation(3));
-        assert_eq!(selections[1].default_generation(), generation(2));
-        assert!(selections.iter().all(|selection| {
-            selection.reset().is_some_and(|reset| {
-                reset.readiness == WasmStateResetReadiness::Resetting
-                    && reset.generation() == selection.default_generation()
-            })
-        }));
-        assert!(processor.placement.complete_wasm_state_reset(&request));
-        assert!(processor.placement.units.values().all(|unit| {
-            unit.wasm_state_reset
-                .as_ref()
-                .is_some_and(|reset| reset.phase() == WasmStateResetPhase::Ready)
-        }));
     }
 
     #[test]
@@ -1230,13 +1171,13 @@ mod tests {
             &mut processor,
             request.clone(),
             scope,
-            WasmStateResetReason::Operator,
+            WasmStateResetReason::Guest,
         ));
         assert!(!begin_reset(
             &mut processor,
             request.clone(),
             scope,
-            WasmStateResetReason::Operator,
+            WasmStateResetReason::Guest,
         ));
         let generations = processor
             .placement
@@ -1279,7 +1220,7 @@ mod tests {
             &mut processor,
             request.clone(),
             scope,
-            WasmStateResetReason::Operator,
+            WasmStateResetReason::Guest,
         ));
         let resetting = single_unit_selection(
             &processor,
@@ -1608,7 +1549,7 @@ mod tests {
             &mut processor,
             request,
             WasmStateResetScope::Branch(branch(1)),
-            WasmStateResetReason::Operator,
+            WasmStateResetReason::Guest,
         ));
         let recoveries = vec![branch_recovery(
             branch(3),
@@ -1878,7 +1819,7 @@ mod tests {
             &mut existing,
             CommandExecutionReference::parse("reset-one").assured("a valid reference"),
             WasmStateResetScope::Branch(branch(1)),
-            WasmStateResetReason::Operator,
+            WasmStateResetReason::Guest,
         ));
         let mut rescheduled = wasm_processor(1, nonzero!(1_000u64));
 
@@ -1899,7 +1840,7 @@ mod tests {
             &mut existing,
             request.clone(),
             WasmStateResetScope::Branch(branch(1)),
-            WasmStateResetReason::Operator,
+            WasmStateResetReason::Guest,
         ));
         assert!(existing.placement.complete_wasm_state_reset(&request));
         let own = existing

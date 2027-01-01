@@ -91,7 +91,9 @@ fn keys() -> crate::state_change::StateChangeReport {
         .collect();
     view(StateChangeReport {
         target: target(ModelKind::Deduplicator, "dedup_txns"),
-        table: StateTable::Section(ProcessorStateSection::Keys),
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Section(
+            ProcessorStateSection::Keys,
+        )),
         operation: StateChangeOperation::Delete,
         partitions,
         failed_branches: FailedBranchChanges::listed(shown, 7)
@@ -110,7 +112,7 @@ fn record() -> crate::state_change::StateChangeReport {
     });
     view(StateChangeReport {
         target: target(ModelKind::Relay, "profiles"),
-        table: StateTable::Record,
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Record),
         operation: StateChangeOperation::Update,
         partitions: vec![PartitionStateChange {
             unit: Unit::SINGLE,

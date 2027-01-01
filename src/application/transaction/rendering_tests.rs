@@ -12,7 +12,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
     AffectedTopology, AssessedNode, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
-    BranchKeyFingerprint, CanonicalImpactSet, ClusterNodeName, ConfigurationImpact,
+    CanonicalImpactSet, ClusterNodeName, ConfigurationImpact,
     ConfigurationTransition, DomainName, ExecutionStepImpactReport, ExecutionStepOutcome,
     ForceFlushImpact, HeldPer, HoldingLimit, ImpactAttribution, ImpactDiagnostic,
     ImpactDiagnosticKind, ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage,
@@ -26,7 +26,6 @@ use nervix_models::{
     ResourceName, RunningCopies, StatePurge, StateResetImpact, TransactionImpactReport,
     TransactionInspection, TransactionLifecycle, TransactionOperation, TransactionOperationNumber,
     TransactionOperationRange, TransactionPosition, TransactionStatus, UnitsOnServer,
-    WasmProcessorName,
 };
 use nonzero_ext::nonzero;
 
@@ -602,14 +601,6 @@ fn every_kind_report() -> TransactionImpactReport {
     let enrich = node(ModelKind::Junction, "enrich");
     let guest = node(ModelKind::WasmProcessor, "guest");
     let bundle = resource("bundle");
-    let selected = BranchCoverage::selected(
-        parametrizer("tenant"),
-        [
-            BranchKeyFingerprint::new([1; 32]),
-            BranchKeyFingerprint::new([2; 32]),
-        ],
-    )
-    .assured("the fixture selects two branch keys");
     let operations = vec![
         OperationImpactReport {
             number: operation(1),
@@ -627,25 +618,11 @@ fn every_kind_report() -> TransactionImpactReport {
         },
         OperationImpactReport {
             number: operation(2),
-            operation: TransactionOperation::ResetWasmState {
-                domain: domain(),
-                processor: WasmProcessorName::parse("guest")
-                    .assured("the fixture processor name is an accepted literal"),
-            },
-            execution_step: step_range(2, 2),
-            completeness: ImpactReportCompleteness::Complete,
-            reasons: vec![OperationImpactReason::WasmStateReset {
-                node: guest.clone(),
-            }],
-            contribution: ImpactEffects::default(),
-        },
-        OperationImpactReport {
-            number: operation(3),
             operation: TransactionOperation::CreateResource {
                 domain: domain(),
                 resource: bundle.clone(),
             },
-            execution_step: step_range(3, 3),
+            execution_step: step_range(2, 2),
             completeness: ImpactReportCompleteness::Complete,
             reasons: vec![OperationImpactReason::ResourceCatalog {
                 resource: bundle.clone(),
@@ -653,14 +630,14 @@ fn every_kind_report() -> TransactionImpactReport {
             contribution: ImpactEffects::default(),
         },
         OperationImpactReport {
-            number: operation(4),
+            number: operation(3),
             operation: TransactionOperation::RebindResource {
                 domain: domain(),
                 resource: bundle.clone(),
                 requested: RequestedResourceVersion::Latest,
                 version: 3,
             },
-            execution_step: step_range(4, 4),
+            execution_step: step_range(3, 3),
             completeness: ImpactReportCompleteness::Complete,
             reasons: vec![OperationImpactReason::ResourceRebinding {
                 node: rebound.clone(),
@@ -706,7 +683,12 @@ fn every_kind_report() -> TransactionImpactReport {
             attribution: ImpactAttribution::single(operation(1)),
         }]),
         rebuilds: CanonicalImpactSet::new([RebuildImpact {
-            node: ImpactNodeCoverage::execution(enrich.clone(), selected),
+            node: ImpactNodeCoverage::execution(
+                enrich.clone(),
+                BranchCoverage::AllOfParametrizer {
+                    parametrizer: parametrizer("tenant"),
+                },
+            ),
             reason: RebuildReason::Ownership,
             attribution: ImpactAttribution::single(operation(1)),
         }]),
@@ -721,29 +703,26 @@ fn every_kind_report() -> TransactionImpactReport {
         }]),
         ..ImpactEffects::default()
     };
-    let reset_effects = ImpactEffects {
-        state_resets: CanonicalImpactSet::new([StateResetImpact {
-            node: ImpactNodeCoverage::all_executions(guest),
-            state: StatePurge::WasmGuestState,
-            attribution: ImpactAttribution::single(operation(2)),
-        }]),
-        ..ImpactEffects::default()
-    };
     let catalog_effects = ImpactEffects {
         resource_catalog: CanonicalImpactSet::new([ResourceCatalogImpact {
             resource: bundle.clone(),
             action: ResourceCatalogAction::Create,
-            attribution: ImpactAttribution::single(operation(3)),
+            attribution: ImpactAttribution::single(operation(2)),
         }]),
         ..ImpactEffects::default()
     };
     let binding_effects = ImpactEffects {
+        state_resets: CanonicalImpactSet::new([StateResetImpact {
+            node: ImpactNodeCoverage::all_executions(guest),
+            state: StatePurge::WasmGuestState,
+            attribution: ImpactAttribution::single(operation(3)),
+        }]),
         resource_bindings: CanonicalImpactSet::new([ResourceBindingImpact {
             node: rebound,
             resource: bundle,
             requested: RequestedResourceVersion::Latest,
             version: 3,
-            attribution: ImpactAttribution::single(operation(4)),
+            attribution: ImpactAttribution::single(operation(3)),
         }]),
         ..ImpactEffects::default()
     };
@@ -791,23 +770,18 @@ fn every_kind_report() -> TransactionImpactReport {
         ),
         ExecutionStepImpactReport::new(
             step_range(2, 2),
-            planned(domain_pause, reset_effects),
-            uncertain,
-        ),
-        ExecutionStepImpactReport::new(
-            step_range(3, 3),
             planned(PauseRequirement::NoPause, catalog_effects),
             ActualExecutionStepImpact::unattempted(),
         ),
         ExecutionStepImpactReport::new(
-            step_range(4, 4),
-            planned(PauseRequirement::NoPause, binding_effects),
-            ActualExecutionStepImpact::unattempted(),
+            step_range(3, 3),
+            planned(domain_pause, binding_effects),
+            uncertain,
         ),
     ];
     TransactionImpactReport::new(
         domain(),
-        TransactionPosition::new(4),
+        TransactionPosition::new(3),
         ImpactPlanningBasis::new([0xcd; 32]),
         unresolved(None),
         operations,
@@ -829,7 +803,7 @@ fn text_names_every_operation_reason_effect_and_outcome() {
 
     for expected in [
         "state: COMMITTING",
-        "operations: 4 accepted, 1 applied, 3 pending",
+        "operations: 3 accepted, 1 applied, 2 pending",
         "report: INCOMPLETE",
         "- kind=PLANNING the prefix is still being planned",
         "quiesce level: DOMAIN_PAUSE",
@@ -837,11 +811,9 @@ fn text_names_every_operation_reason_effect_and_outcome() {
         "operation 1: DROP_CONFIGURATION kind=relay name=retired_events",
         "  incomplete: kind=PLANNING operation=1 the prefix is still being planned",
         "  reason: CONFIGURATION kind=relay name=retired_events aspect=RELAY_SCHEMA",
-        "operation 2: RESET_WASM_STATE domain=payments processor=guest",
-        "  reason: WASM_STATE_RESET kind=wasm_processor name=guest",
-        "operation 3: CREATE_RESOURCE resource=bundle",
+        "operation 2: CREATE_RESOURCE resource=bundle",
         "  reason: RESOURCE_CATALOG resource=bundle",
-        "operation 4: REBIND_RESOURCE resource=bundle version=3 requested=LATEST",
+        "operation 3: REBIND_RESOURCE resource=bundle version=3 requested=LATEST",
         "  reason: RESOURCE_REBINDING kind=inferencer name=score resource=bundle from=2 to=3",
         "execution step 1: planned DOMAIN_PAUSE, actual DOMAIN_PAUSE, outcome APPLIED",
         "  pause: DOMAIN domain=payments",
@@ -851,21 +823,20 @@ fn text_names_every_operation_reason_effect_and_outcome() {
          parametrizer=tenant from=node-1 to=node-2 operations=1",
         "  effect: activation DEACTIVATE kind=relay name=retired_events branches=UNPARAMETRIZED \
          operations=1",
-        "  effect: rebuild OWNERSHIP kind=junction name=enrich branches=SELECTED \
-         parametrizer=tenant keys=2 operations=1",
+        "  effect: rebuild OWNERSHIP kind=junction name=enrich branches=ALL_OF_PARAMETRIZER \
+         parametrizer=tenant operations=1",
         "  effect: state reset WINDOW_ACCUMULATOR kind=junction name=enrich branches=ALL \
          operations=1",
         "  effect: force flush kind=junction name=enrich operations=1",
         "  quiescence: DOMAIN domain=payments REQUESTED, CONFIRMED, RELEASED",
-        "execution step 2: planned DOMAIN_PAUSE, actual DOMAIN_PAUSE, outcome APPLYING",
+        "execution step 2: planned DYNAMIC, actual DYNAMIC, outcome UNATTEMPTED",
+        "  effect: resource CREATE resource=bundle operations=2",
+        "execution step 3: planned DOMAIN_PAUSE, actual DOMAIN_PAUSE, outcome APPLYING",
         "  effect: state reset WASM_GUEST_STATE kind=wasm_processor name=guest branches=ALL \
-         operations=2",
-        "  quiescence: DOMAIN domain=payments UNCERTAIN (leadership changed)",
-        "execution step 3: planned DYNAMIC, actual DYNAMIC, outcome UNATTEMPTED",
-        "  effect: resource CREATE resource=bundle operations=3",
-        "execution step 4: planned DYNAMIC, actual DYNAMIC, outcome UNATTEMPTED",
+         operations=3",
         "  effect: resource binding kind=inferencer name=score resource=bundle version=3 \
-         requested=LATEST operations=4",
+         requested=LATEST operations=3",
+        "  quiescence: DOMAIN domain=payments UNCERTAIN (leadership changed)",
     ] {
         assert!(
             text.lines().any(|line| line == expected),
@@ -888,7 +859,7 @@ fn json_keeps_every_kind_of_the_same_report() {
     let inspection = inspection(
         TransactionLifecycle::Committing,
         1,
-        Some(operation(4)),
+        Some(operation(3)),
         every_kind_report(),
     );
 
@@ -900,12 +871,5 @@ fn json_keeps_every_kind_of_the_same_report() {
 
     assert_eq!(report, inspection.report);
     assert_eq!(document["transaction"]["state"], "COMMITTING");
-    assert_eq!(document["operation"], 4);
-    let rebuild_keys = &document["report"]["execution_steps"][0]["planned"]["effects"]["rebuilds"]
-        [0]["node"]["branches"]["keys"];
-    assert_eq!(
-        rebuild_keys[0],
-        "01".repeat(32),
-        "branch-key fingerprints are hexadecimal like the planning basis"
-    );
+    assert_eq!(document["operation"], 3);
 }

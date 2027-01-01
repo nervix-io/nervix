@@ -13,13 +13,16 @@
 mod chaos_guest;
 
 use chaos_guest::{
-    COUNT_FIELD, CountedRow, ENVELOPE_ADDRESS, MAX_TOKENS, OUTPUT_RELAY, OutputEnvelope,
+    COUNT_FIELD, CountedRow, DELETE_REPLY_ADDRESS, ENVELOPE_ADDRESS, MAX_TOKENS, OUTPUT_RELAY,
+    OutputEnvelope, REFUSE_UPDATE_REPLY_ADDRESS, RESET_MARKER, RESET_MARKER_ADDRESS,
     SAVED_STATE_BYTES, SCAN_REPLY_ADDRESS, STATE_ADDRESS, STATE_TABLES_ADDRESS, StateTableFixture,
     TOKENS_ADDRESS, checked_in_module, compiled_guest, context, counted_rows, input_envelope,
     input_functions, started_branch, write_module,
 };
 use meticulous::ResultExt as _;
-use nervix_wasm::{SavedStateRejection, WasmStateScanRequest};
+use nervix_wasm::{
+    SavedStateRejection, WasmStateChangeReply, WasmStateDeleteRequest, WasmStateScanRequest,
+};
 
 /// The checked-in module this test owns.
 const MODULE: &str = "branch-counter.wat";
@@ -39,9 +42,14 @@ fn branch_counter_wat() -> String {
         scan_reply_text,
         scan_reply_len,
         scan_count_address,
+        delete_reply_text,
+        delete_reply_len,
+        refuse_update_reply_text,
+        refuse_update_reply_len,
     } = StateTableFixture::counters();
     let input_functions = input_functions();
     let rejected = SavedStateRejection::ApplicationState.code();
+    let marker_len = RESET_MARKER.len();
     format!(
         r#";; Branch-counting WASM processor guest for the external chaos runner.
 ;;
@@ -52,7 +60,9 @@ fn branch_counter_wat() -> String {
 ;; counted. For each input row the guest emits one row to {OUTPUT_RELAY} that references all
 ;; six input columns through the row's source token and adds a generated {COUNT_FIELD} column
 ;; holding the count after that row. The saved state is that count as eight little-endian bytes.
+;; If an input batch carries `{RESET_MARKER}`, the guest requests a coordinated reset of its branch.
 (module
+  (import "env" "nervix_request_state_reset" (func $request_state_reset (result i32)))
   (memory (export "memory") 2)
   (global $count (mut i64) (i64.const 0))
   (global $pending (mut i32) (i32.const 0))
@@ -62,9 +72,52 @@ fn branch_counter_wat() -> String {
   (data (i32.const {ENVELOPE_ADDRESS}) "{envelope_text}")
   (data (i32.const {STATE_TABLES_ADDRESS}) "{declaration_text}")
   (data (i32.const {SCAN_REPLY_ADDRESS}) "{scan_reply_text}")
+  (data (i32.const {DELETE_REPLY_ADDRESS}) "{delete_reply_text}")
+  (data (i32.const {REFUSE_UPDATE_REPLY_ADDRESS}) "{refuse_update_reply_text}")
+  (data (i32.const {RESET_MARKER_ADDRESS}) "{RESET_MARKER}")
 {input_functions}
-  (func (export "nervix_process_batch") (param $ptr i32) (param i32) (result i32)
+  (func $contains_reset_marker (param $ptr i32) (param $size i32) (result i32)
+    (local $pos i32) (local $limit i32) (local $k i32)
+    local.get $size i32.const {marker_len} i32.lt_u
+    if (result i32)
+      i32.const 0
+    else
+      local.get $size i32.const {marker_len} i32.sub local.set $limit
+      i32.const 0 local.set $pos
+      block $not_found
+        loop $outer
+          local.get $pos local.get $limit i32.gt_u br_if $not_found
+          i32.const 0 local.set $k
+          block $mismatch
+            loop $inner
+              local.get $k i32.const {marker_len} i32.ge_u
+              if
+                i32.const 1
+                return
+              end
+              local.get $ptr local.get $pos i32.add local.get $k i32.add i32.load8_u
+              i32.const {RESET_MARKER_ADDRESS} local.get $k i32.add i32.load8_u
+              i32.ne br_if $mismatch
+              local.get $k i32.const 1 i32.add local.set $k
+              br $inner
+            end
+          end
+          local.get $pos i32.const 1 i32.add local.set $pos
+          br $outer
+        end
+      end
+      i32.const 0
+    end)
+  (func (export "nervix_process_batch") (param $ptr i32) (param $size i32) (result i32)
     (local $rows i32) (local $index i32) (local $tokens i32)
+    local.get $ptr local.get $size call $contains_reset_marker
+    if
+      i32.const 0 global.set $pending
+      i32.const 0 global.set $next
+      call $request_state_reset drop
+      i32.const 0
+      return
+    end
     local.get $ptr call $input_rows local.set $rows
     local.get $rows i32.load global.set $pending
     global.get $pending i32.const {MAX_TOKENS} i32.gt_u
@@ -130,6 +183,13 @@ fn branch_counter_wat() -> String {
     i32.const {scan_count_address} global.get $count i64.store
     i32.const {SCAN_REPLY_ADDRESS} global.set $read_ptr
     i32.const {scan_reply_len})
+  (func (export "nervix_delete_state_rows") (param $ptr i32) (param $len i32) (result i32)
+    i64.const 0 global.set $count
+    i32.const {DELETE_REPLY_ADDRESS} global.set $read_ptr
+    i32.const {delete_reply_len})
+  (func (export "nervix_update_state_rows") (param $ptr i32) (param $len i32) (result i32)
+    i32.const {REFUSE_UPDATE_REPLY_ADDRESS} global.set $read_ptr
+    i32.const {refuse_update_reply_len})
 )
 "#
     )
@@ -251,6 +311,23 @@ async fn the_branch_counter_counts_its_branch_rows_and_restores_the_count() {
         .assured("the branch counter scans its declared counters table");
     assert!(!scan.arrow_ipc_batch.is_empty());
     assert!(scan.next_position.is_none());
+
+    let deleted = restored
+        .delete_state_rows_in_context(
+            &WasmStateDeleteRequest {
+                table: "counters".to_owned(),
+                arrow_ipc_batch: scan.arrow_ipc_batch,
+            },
+            context(),
+        )
+        .await
+        .assured("the branch counter deletes its counters row");
+    assert_eq!(deleted, WasmStateChangeReply::Changed { rows_changed: 1 });
+    let cleared = restored
+        .save_state_in_context(context())
+        .await
+        .assured("the guest saves its cleared count");
+    assert_eq!(cleared, 0_i64.to_le_bytes());
 }
 
 #[nervix_primitives::test]

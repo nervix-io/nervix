@@ -107,8 +107,12 @@ pub enum SemanticReference {
         target: StateTableTarget,
         table: FieldName,
     },
-    /// Guest-declared state table names of a bound WASM processor module.
-    WasmStateTable(WasmProcessorName),
+    /// Guest-declared state table names of a bound WASM processor module, optionally filtered to
+    /// tables that accept `operation` (`DELETE` or `UPDATE`).
+    WasmStateTable {
+        processor: WasmProcessorName,
+        operation: Option<crate::StateChangeOperation>,
+    },
     /// Fields of the key a reorderer orders the rows of its `pending` table by, in a state-table
     /// `WHERE`.
     StateTableOrderingKeyField(ReordererName),

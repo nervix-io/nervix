@@ -434,7 +434,7 @@ impl UnitRun<'_> {
             &self.change.domain,
             &self.change.target.node_ref(),
             ChangedRows {
-                table: self.change.table,
+                table: self.change.table.clone(),
                 operation: self.change.row_change.operation(),
                 outcome,
                 rows: self.counts.rows_changed,

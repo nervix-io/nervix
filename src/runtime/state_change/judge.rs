@@ -33,6 +33,7 @@ use crate::runtime::{
 };
 
 /// A statement's condition, compiled for one unit.
+#[derive(Clone)]
 pub(crate) struct UnitCondition {
     pub(crate) filter: CompiledStateTableFilter,
     /// The number the condition reads as `partition`.

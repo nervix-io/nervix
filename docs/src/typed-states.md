@@ -424,8 +424,7 @@ the HTTP/1 header count and the WebSocket write buffer, and the partition
 count of every resolved
 parametrizer in the committed schedule, the partition epoch the schedule records for each
 parametrizer whose count changed, and the statements a transaction keeps, including per-entity
-`ALTER INGESTOR`, `ALTER EMITTER` and connector-kinded `ALTER <CONNECTOR> CLIENT` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
-its domain from the transaction, a `START` command's execution with the revision of the start it committed and a durable
+`ALTER INGESTOR`, `ALTER EMITTER` and connector-kinded `ALTER <CONNECTOR> CLIENT` operations, `SHOW INFERENCER ... STATE`, `DELETE` and `UPDATE WASM PROCESSOR ... STATE` (with `RESET WASM PROCESSOR ... STATE` removed), a `START` command's execution with the revision of the start it committed and a durable
 transaction request's refusal of a queued `START` or `STOP`. The runtime state store's
 `recorded-move-node-neutral-transition-marked-lifecycles` format identifies the checkpoints it keeps, including the
 unsigned 64-bit instance identity, the unit every branch-aggregated metric series carries, chunk

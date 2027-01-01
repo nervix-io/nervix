@@ -89,8 +89,8 @@ pub(super) fn rejected_state_consequence(policy: WasmRejectedStatePolicy) -> &'s
         WasmRejectedStatePolicy::Preserve => {
             "PRESERVE keeps the snapshot a recreated guest refused and reports the refusal. Every \
              later instance of that branch is handed the same bytes and reports the same failure \
-             until an operator acts, for example with RESET WASM PROCESSOR … STATE FOR …; no \
-             computation state is discarded."
+             until an operator acts, for example by replacing the WASM resource with REBIND \
+             RESOURCE …; no computation state is discarded."
         }
         WasmRejectedStatePolicy::Reset => {
             "RESET replaces the refused branch's state lifetime once, through the coordinated \

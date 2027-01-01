@@ -21,12 +21,13 @@ use std::{collections::BTreeSet, fmt};
 use error_stack::Report;
 use nervix_interconnect::state_change::StateTableChange;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateInferencer, CreateRelay,
-    CreateSchema, DeduplicatorName, DomainName, DomainSchedule, Expression, FieldName,
-    InferencerName, Model, ModelKind, NodeDefinitionFingerprint, NodeRef, ParametrizerName,
-    PartitionEpochNumber, PlacedNode, ProcessorStateSection, RelayName, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, StateChangeOperation,
-    StateInspectionRefusal, StateOrigin, StateTable, StateTableTarget, Unit,
+    ChangedStateTable, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateInferencer,
+    CreateRelay, CreateSchema, CreateWasmProcessor, DeduplicatorName, DomainName, DomainSchedule,
+    Expression, FieldName, InferencerName, Model, ModelKind, NodeDefinitionFingerprint, NodeRef,
+    ParametrizerName, PartitionEpochNumber, PlacedNode, ProcessorStateSection, RelayName,
+    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
+    StateChangeOperation, StateInspectionRefusal, StateOrigin, StateTable, StateTableTarget, Unit,
+    WasmProcessorName, WasmStateTableSchema,
 };
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
@@ -52,11 +53,24 @@ pub(super) enum StateChangeRefusal {
         target: NodeRef,
         requested: FieldName,
     },
+    #[error("{}", WasmUnknownTable::of(.target, .requested, .tables))]
+    WasmUnknownTable {
+        target: NodeRef,
+        requested: FieldName,
+        tables: Vec<WasmStateTableSchema>,
+    },
     #[error("{}", UnacceptedChange::of(.target, *.table, *.operation))]
     ChangeNotAccepted {
         target: NodeRef,
         table: StateTable,
         operation: StateChangeOperation,
+    },
+    #[error("{}", WasmUnacceptedChange::of(.target, .requested, *.operation, .tables))]
+    WasmChangeNotAccepted {
+        target: NodeRef,
+        requested: FieldName,
+        operation: StateChangeOperation,
+        tables: Vec<WasmStateTableSchema>,
     },
     /// The committed schedule names the graph node without a schema it is read by, or without the
     /// units its parametrizer divides it into.
@@ -165,6 +179,97 @@ impl fmt::Display for UnacceptedChange<'_> {
     }
 }
 
+fn write_wasm_table_capabilities(
+    formatter: &mut fmt::Formatter<'_>,
+    tables: &[WasmStateTableSchema],
+) -> fmt::Result {
+    if tables.is_empty() {
+        return formatter.write_str("no guest state table of this wasm_processor accepts a change");
+    }
+    formatter.write_str("guest tables of this wasm_processor: ")?;
+    for (index, table) in tables.iter().enumerate() {
+        if index > 0 {
+            formatter.write_str(", ")?;
+        }
+        write!(formatter, "{} (", table.name)?;
+        match (table.allows_delete, table.allows_update) {
+            (true, true) => formatter.write_str("DELETE, UPDATE")?,
+            (true, false) => formatter.write_str("DELETE")?,
+            (false, true) => formatter.write_str("UPDATE")?,
+            (false, false) => formatter.write_str("read-only")?,
+        }
+        formatter.write_str(")")?;
+    }
+    Ok(())
+}
+
+struct WasmUnknownTable<'a> {
+    target: &'a NodeRef,
+    requested: &'a FieldName,
+    tables: &'a [WasmStateTableSchema],
+}
+
+impl<'a> WasmUnknownTable<'a> {
+    fn of(
+        target: &'a NodeRef,
+        requested: &'a FieldName,
+        tables: &'a [WasmStateTableSchema],
+    ) -> Self {
+        Self {
+            target,
+            requested,
+            tables,
+        }
+    }
+}
+
+impl fmt::Display for WasmUnknownTable<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "wasm_processor '{}' has no state table '{}'; ",
+            self.target.identifier, self.requested
+        )?;
+        write_wasm_table_capabilities(formatter, self.tables)
+    }
+}
+
+struct WasmUnacceptedChange<'a> {
+    target: &'a NodeRef,
+    requested: &'a FieldName,
+    operation: StateChangeOperation,
+    tables: &'a [WasmStateTableSchema],
+}
+
+impl<'a> WasmUnacceptedChange<'a> {
+    fn of(
+        target: &'a NodeRef,
+        requested: &'a FieldName,
+        operation: StateChangeOperation,
+        tables: &'a [WasmStateTableSchema],
+    ) -> Self {
+        Self {
+            target,
+            requested,
+            operation,
+            tables,
+        }
+    }
+}
+
+impl fmt::Display for WasmUnacceptedChange<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "table '{}' of wasm_processor '{}' does not accept {}; ",
+            self.requested,
+            self.target.identifier,
+            self.operation.keyword()
+        )?;
+        write_wasm_table_capabilities(formatter, self.tables)
+    }
+}
+
 /// What a statement was planned against: what its graph node is declared as, and the epoch its
 /// keys are placed in. A schedule that gives the node another identity changed the statement's
 /// target. A label is part of no identity, and neither is where a unit runs.
@@ -236,13 +341,19 @@ pub(super) enum TargetRows {
         inferencer: InferencerName,
         fields: Vec<SchemaField>,
     },
+    /// A guest-declared state table of a WASM processor, with its declared columns.
+    WasmTable {
+        processor: WasmProcessorName,
+        table: FieldName,
+        columns: Vec<SchemaField>,
+    },
 }
 
 /// The graph node whose state a statement changes, as one committed schedule declares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StateChangeTarget {
     pub(super) node: NodeRef,
-    pub(super) table: StateTable,
+    pub(super) table: ChangedStateTable,
     pub(super) rows: TargetRows,
     pub(super) identity: TargetIdentity,
     /// The parametrizer whose partitions decide the graph node's branches, or nothing for a graph
@@ -281,6 +392,48 @@ impl StateChangeTarget {
                 inferencer: inferencer.name.clone(),
             }));
         }
+        if node.kind == ModelKind::WasmProcessor {
+            if table
+                .as_str()
+                .eq_ignore_ascii_case(ProcessorStateSection::Header.name())
+            {
+                return Err(Report::new(StateChangeRefusal::WasmChangeNotAccepted {
+                    target: node,
+                    requested: table.clone(),
+                    operation,
+                    tables: scheduled.wasm_state_tables.clone(),
+                }));
+            }
+            let Some(declared) = scheduled
+                .wasm_state_tables
+                .iter()
+                .find(|candidate| candidate.name.as_str() == table.as_str())
+            else {
+                return Err(Report::new(StateChangeRefusal::WasmUnknownTable {
+                    target: node,
+                    requested: table.clone(),
+                    tables: scheduled.wasm_state_tables.clone(),
+                }));
+            };
+            let allowed = match operation {
+                StateChangeOperation::Delete => declared.allows_delete,
+                StateChangeOperation::Update => declared.allows_update,
+            };
+            if !allowed {
+                return Err(Report::new(StateChangeRefusal::WasmChangeNotAccepted {
+                    target: node,
+                    requested: table.clone(),
+                    operation,
+                    tables: scheduled.wasm_state_tables.clone(),
+                }));
+            }
+            return Self::of(
+                domain,
+                node,
+                ChangedStateTable::Guest(declared.name.clone()),
+                operation,
+            );
+        }
         let Some(table) = node.kind.state_table(table.as_str()) else {
             return Err(Report::new(StateChangeRefusal::UnknownTable {
                 target: node,
@@ -294,7 +447,7 @@ impl StateChangeTarget {
                 operation,
             }));
         }
-        Self::of(domain, node, table, operation)
+        Self::of(domain, node, ChangedStateTable::Builtin(table), operation)
     }
 
     /// The target `change` names in `domain`, on a node that carries the change out.
@@ -305,7 +458,7 @@ impl StateChangeTarget {
         Self::of(
             domain,
             change.target.node_ref(),
-            change.table,
+            change.table.clone(),
             change.row_change.operation(),
         )
     }
@@ -313,7 +466,7 @@ impl StateChangeTarget {
     fn of(
         domain: &ScheduledDomain,
         node: NodeRef,
-        table: StateTable,
+        table: ChangedStateTable,
         operation: StateChangeOperation,
     ) -> error_stack::Result<Self, StateChangeRefusal> {
         let schedule = &domain.schedule;
@@ -324,8 +477,8 @@ impl StateChangeTarget {
         };
         // The match names every table, so a table that starts to accept a change does not compile
         // until the rows it changes are described here.
-        let rows = match table {
-            StateTable::Record => {
+        let rows = match &table {
+            ChangedStateTable::Builtin(StateTable::Record) => {
                 let relay = schedule
                     .configured::<CreateRelay>(node.identifier.clone())
                     .ok_or_else(not_ready)?;
@@ -337,7 +490,7 @@ impl StateChangeTarget {
                     record: schema.fields.clone(),
                 }
             }
-            StateTable::Section(ProcessorStateSection::Keys) => {
+            ChangedStateTable::Builtin(StateTable::Section(ProcessorStateSection::Keys)) => {
                 let deduplicator = schedule
                     .configured::<CreateDeduplicator>(node.identifier.clone())
                     .ok_or_else(not_ready)?;
@@ -349,7 +502,7 @@ impl StateChangeTarget {
                     key: schema.fields.clone(),
                 }
             }
-            StateTable::Section(ProcessorStateSection::State) => {
+            ChangedStateTable::Builtin(StateTable::Section(ProcessorStateSection::State)) => {
                 let inferencer = schedule
                     .configured::<CreateInferencer>(node.identifier.clone())
                     .ok_or_else(not_ready)?;
@@ -385,19 +538,55 @@ impl StateChangeTarget {
                     fields,
                 }
             }
-            StateTable::Section(
-                ProcessorStateSection::Pending
-                | ProcessorStateSection::Left
-                | ProcessorStateSection::Right
-                | ProcessorStateSection::Rows
-                | ProcessorStateSection::Header
-                | ProcessorStateSection::Accumulators,
+            ChangedStateTable::Builtin(
+                builtin @ StateTable::Section(
+                    ProcessorStateSection::Pending
+                    | ProcessorStateSection::Left
+                    | ProcessorStateSection::Right
+                    | ProcessorStateSection::Rows
+                    | ProcessorStateSection::Header
+                    | ProcessorStateSection::Accumulators,
+                ),
             ) => {
                 return Err(Report::new(StateChangeRefusal::ChangeNotAccepted {
                     target: node,
-                    table,
+                    table: *builtin,
                     operation,
                 }));
+            }
+            ChangedStateTable::Guest(table_name) => {
+                let processor = schedule
+                    .configured::<CreateWasmProcessor>(node.identifier.clone())
+                    .ok_or_else(not_ready)?;
+                let scheduled_node = schedule.nodes.get(&node).ok_or_else(not_ready)?;
+                let Some(declared) = scheduled_node
+                    .wasm_state_tables
+                    .iter()
+                    .find(|candidate| candidate.name.as_str() == table_name.as_str())
+                else {
+                    return Err(Report::new(StateChangeRefusal::WasmUnknownTable {
+                        target: node,
+                        requested: table_name.clone(),
+                        tables: scheduled_node.wasm_state_tables.clone(),
+                    }));
+                };
+                let allowed = match operation {
+                    StateChangeOperation::Delete => declared.allows_delete,
+                    StateChangeOperation::Update => declared.allows_update,
+                };
+                if !allowed {
+                    return Err(Report::new(StateChangeRefusal::WasmChangeNotAccepted {
+                        target: node,
+                        requested: table_name.clone(),
+                        operation,
+                        tables: scheduled_node.wasm_state_tables.clone(),
+                    }));
+                }
+                TargetRows::WasmTable {
+                    processor: processor.name.clone(),
+                    table: declared.name.clone(),
+                    columns: declared.columns.clone(),
+                }
             }
         };
         let Some(scheduled) = schedule.nodes.get(&node) else {

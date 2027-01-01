@@ -11,7 +11,7 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
     AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
-    BranchKeyFingerprint, CanonicalImpactSet, ClusterNodeName, ConfigurationImpact,
+    CanonicalImpactSet, ClusterNodeName, ConfigurationImpact,
     ConfigurationTransition, DomainName, ExecutionStepImpactReport, ExecutionStepOutcome,
     ForceFlushImpact, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind,
     ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage, ImpactPlanningBasis,
@@ -1273,22 +1273,6 @@ fn encode_transaction_operation(
                 operation,
             )
         }
-        TransactionOperation::ResetWasmState { domain, processor } => {
-            let domain = encoder.text("ResetWasmStateOperation.domain", domain.as_str())?;
-            let processor =
-                encoder.text("ResetWasmStateOperation.processor", processor.as_str())?;
-            let operation = wire::ResetWasmStateOperation::create(
-                encoder.fbb(),
-                &wire::ResetWasmStateOperationArgs {
-                    domain: Some(domain),
-                    processor: Some(processor),
-                },
-            );
-            EncodedUnion::new(
-                wire::TransactionOperation::ResetWasmStateOperation,
-                operation,
-            )
-        }
     };
     Ok(union)
 }
@@ -1349,12 +1333,6 @@ fn decode_transaction_operation(
             version: operation.version(),
         });
     }
-    if let Some(operation) = report.operation_as_reset_wasm_state_operation() {
-        return Ok(TransactionOperation::ResetWasmState {
-            domain: decoder.name("ResetWasmStateOperation.domain", operation.domain())?,
-            processor: decoder.name("ResetWasmStateOperation.processor", operation.processor())?,
-        });
-    }
     Err(decoder.unknown_union("OperationReport.operation", report.operation_type().0))
 }
 
@@ -1409,14 +1387,6 @@ fn encode_reason<'fbb>(
                 rebinding,
             )
         }
-        OperationImpactReason::WasmStateReset { node } => {
-            let node = encode_node_ref(encoder, node)?;
-            let reset = wire::WasmStateResetReason::create(
-                encoder.fbb(),
-                &wire::WasmStateResetReasonArgs { node: Some(node) },
-            );
-            EncodedUnion::new(wire::OperationImpactReason::WasmStateResetReason, reset)
-        }
     };
     Ok(wire::OperationReason::create(
         encoder.fbb(),
@@ -1449,11 +1419,6 @@ fn decode_reason(
             resource: decoder.name("ResourceRebindingReason.resource", rebinding.resource())?,
             from_version: rebinding.previous_version(),
             to_version: rebinding.target_version(),
-        });
-    }
-    if let Some(reset) = reason.reason_as_wasm_state_reset_reason() {
-        return Ok(OperationImpactReason::WasmStateReset {
-            node: decode_node_ref(decoder, reset.node())?,
         });
     }
     Err(decoder.unknown_union("OperationReason.reason", reason.reason_type().0))
@@ -1635,9 +1600,6 @@ fn decode_attributed_gate(
         wire::BranchCoverage::AllOfParametrizerCoverage => BranchCoverageMember::Declared(
             union_member(boundary.branches_as_all_of_parametrizer_coverage()),
         ),
-        wire::BranchCoverage::SelectedBranchCoverage => BranchCoverageMember::Selected(
-            union_member(boundary.branches_as_selected_branch_coverage()),
-        ),
         undeclared => {
             return Err(decoder.unknown_union("GateBoundary.branches", undeclared.0));
         }
@@ -1690,9 +1652,6 @@ fn decode_node_coverage(
         wire::NodeBranchCoverage::AllOfParametrizerCoverage => BranchCoverageMember::Declared(
             union_member(coverage.branches_as_all_of_parametrizer_coverage()),
         ),
-        wire::NodeBranchCoverage::SelectedBranchCoverage => BranchCoverageMember::Selected(
-            union_member(coverage.branches_as_selected_branch_coverage()),
-        ),
         undeclared => {
             return Err(decoder.unknown_union("NodeCoverage.branches", undeclared.0));
         }
@@ -1706,7 +1665,6 @@ enum BranchCoverageMember<'a> {
     All,
     Unparametrized,
     Declared(wire::AllOfParametrizerCoverage<'a>),
-    Selected(wire::SelectedBranchCoverage<'a>),
 }
 
 /// The discriminants a branch coverage is stored under, which differ between the unions that
@@ -1715,21 +1673,18 @@ trait BranchCoverageUnion {
     const ALL: Self;
     const UNPARAMETRIZED: Self;
     const DECLARED: Self;
-    const SELECTED: Self;
 }
 
 impl BranchCoverageUnion for wire::BranchCoverage {
     const ALL: Self = Self::AllBranchCoverage;
     const UNPARAMETRIZED: Self = Self::UnparametrizedCoverage;
     const DECLARED: Self = Self::AllOfParametrizerCoverage;
-    const SELECTED: Self = Self::SelectedBranchCoverage;
 }
 
 impl BranchCoverageUnion for wire::NodeBranchCoverage {
     const ALL: Self = Self::AllBranchCoverage;
     const UNPARAMETRIZED: Self = Self::UnparametrizedCoverage;
     const DECLARED: Self = Self::AllOfParametrizerCoverage;
-    const SELECTED: Self = Self::SelectedBranchCoverage;
 }
 
 /// Reads the union member a matched discriminant names.
@@ -1766,25 +1721,6 @@ fn encode_branch_coverage<D: BranchCoverageUnion>(
             );
             EncodedUnion::new(D::DECLARED, declared)
         }
-        BranchCoverage::Selected { parametrizer, keys } => {
-            let parametrizer =
-                encoder.text("SelectedBranchCoverage.parametrizer", parametrizer.as_str())?;
-            let keys = encoder.table_vector(
-                "SelectedBranchCoverage.keys",
-                keys.as_slice(),
-                |key, encoder| {
-                    encoder.fingerprint("SelectedBranchCoverage.keys", key.fingerprint())
-                },
-            )?;
-            let selected = wire::SelectedBranchCoverage::create(
-                encoder.fbb(),
-                &wire::SelectedBranchCoverageArgs {
-                    parametrizer: Some(parametrizer),
-                    keys: Some(keys),
-                },
-            );
-            EncodedUnion::new(D::SELECTED, selected)
-        }
     };
     Ok(union)
 }
@@ -1800,28 +1736,6 @@ impl BranchCoverageMember<'_> {
                     declared.parametrizer(),
                 )?;
                 Ok(BranchCoverage::AllOfParametrizer { parametrizer })
-            }
-            Self::Selected(selected) => {
-                let parametrizer: ParametrizerName = decoder.name(
-                    "SelectedBranchCoverage.parametrizer",
-                    selected.parametrizer(),
-                )?;
-                let fingerprints = decoder.table_vector(
-                    "SelectedBranchCoverage.keys",
-                    selected.keys(),
-                    |key| {
-                        let fingerprint =
-                            decoder.fingerprint("SelectedBranchCoverage.keys", key)?;
-                        Ok(BranchKeyFingerprint::new(fingerprint))
-                    },
-                )?;
-                ensure_ascending("SelectedBranchCoverage.keys", fingerprints.iter())?;
-                match BranchCoverage::selected(parametrizer, fingerprints) {
-                    Ok(coverage) => Ok(coverage),
-                    Err(error) => Err(error.change_context(WireDecodeError::EmptyCollection {
-                        field: "SelectedBranchCoverage.keys",
-                    })),
-                }
             }
         }
     }

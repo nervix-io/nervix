@@ -516,7 +516,7 @@ pub(in crate::runtime) fn materialized_record_column(
 
 /// Builds the `branch.` column of each of `fields` over `row_count` rows, one for each of
 /// `branches`, the branches the rows belong to.
-pub(super) fn project_branch_columns<'a, I>(
+pub(in crate::runtime) fn project_branch_columns<'a, I>(
     fields: &[SchemaField],
     branches: I,
     row_count: usize,

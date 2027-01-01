@@ -627,7 +627,6 @@ pub(crate) struct WasmStateResetRequest {
 pub(crate) enum WasmStateResetRequestTarget {
     Unparametrized,
     Branch(Vec<RemoteRuntimeField>),
-    AllBranches,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1088,23 +1087,6 @@ impl FaultInjection {
             processor,
             reference,
             WasmStateResetRequestTarget::Unparametrized,
-        )
-        .await
-    }
-
-    pub async fn reset_all_wasm_processor_branches(
-        &self,
-        node: &ClusterNodeName,
-        domain: DomainName,
-        processor: ModelName,
-        reference: CommandExecutionReference,
-    ) -> error_stack::Result<(), WasmStateResetRequestError> {
-        self.request_wasm_state_reset(
-            node,
-            domain,
-            processor,
-            reference,
-            WasmStateResetRequestTarget::AllBranches,
         )
         .await
     }

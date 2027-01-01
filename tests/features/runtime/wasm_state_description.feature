@@ -358,10 +358,12 @@ Feature: Guest-declared WASM state tables
       """
 
     Examples:
-      | defect                           | expected_error          |
-      | missing state tables export      | nervix_state_tables     |
-      | missing state scan export        | nervix_scan_state_table |
-      | invalid state tables declaration | header                  |
+      | defect                           | expected_error           |
+      | missing state tables export      | nervix_state_tables      |
+      | missing state scan export        | nervix_scan_state_table  |
+      | missing state delete export      | nervix_delete_state_rows |
+      | missing state update export      | nervix_update_state_rows |
+      | invalid state tables declaration | header                   |
 
   @wasm_state_inspection
   Scenario Outline: A branch that traps during scan reports its failure while healthy branches are read and live processing continues

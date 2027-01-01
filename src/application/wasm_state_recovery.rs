@@ -521,7 +521,7 @@ impl SessionServiceImpl {
         // the leader decides only the unparametrized execution's.
         let generation = match &scope {
             WasmStateResetScope::Unparametrized => generations.default_generation(),
-            WasmStateResetScope::Branch(_) | WasmStateResetScope::AllBranches => {
+            WasmStateResetScope::Branch(_) => {
                 return Err(Report::new(WasmStateRecoveryError::InvalidTarget {
                     processor: processor.clone(),
                 }));
@@ -538,8 +538,7 @@ impl SessionServiceImpl {
         })
     }
 
-    /// The scope one refused branch selects. A refusal always names one execution, so the
-    /// all-branches target a coordinated reset accepts is not a recovery target.
+    /// The scope one refused branch selects.
     fn resolve_wasm_state_recovery_scope(
         processor: &ModelName,
         target: WasmStateResetTarget,
@@ -548,11 +547,6 @@ impl SessionServiceImpl {
             WasmStateResetTarget::Unparametrized => return Ok(WasmStateResetScope::Unparametrized),
             WasmStateResetTarget::Branch(fields) => fields,
             WasmStateResetTarget::BranchInUnit { key, .. } => *key,
-            WasmStateResetTarget::AllBranches => {
-                return Err(Report::new(WasmStateRecoveryError::InvalidTarget {
-                    processor: processor.clone(),
-                }));
-            }
         };
         Runtime::wasm_state_reset_branch_scope(processor, fields).change_context_lazy(|| {
             WasmStateRecoveryError::InvalidTarget {

@@ -62,7 +62,6 @@ pub struct WasmStateResetRuntimeResponse {
 pub enum WasmStateResetTarget {
     Unparametrized,
     Branch(nervix_models::RemoteBranchKey),
-    AllBranches,
     /// An inherited or retained branch's actual execution, including keys with no external
     /// witness yet. Boxing keeps field-based targets at their existing footprint.
     BranchInUnit {

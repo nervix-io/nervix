@@ -235,13 +235,13 @@ async fn each_lane_reports_its_step_once_in_the_order_the_steps_end() {
 async fn a_reset_step_pauses_no_input_of_its_unit() {
     let mut steps = UnitSteps::new();
     steps.start_unit_step(
-        StepReach::Reset(WasmStateResetScope::AllBranches),
+        StepReach::Reset(WasmStateResetScope::Unparametrized),
         endless_step(),
     );
 
     assert_eq!(
         steps.reset_scope(),
-        Some(WasmStateResetScope::AllBranches),
+        Some(WasmStateResetScope::Unparametrized),
         "the step names the branches it replaces, whose input waits elsewhere"
     );
     assert!(!steps.pauses_input(), "a reset pauses no input of its unit");
@@ -951,8 +951,12 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         "a running key waits while another step changes single branches",
     );
     let mut steps = UnitSteps::new();
-    moves.follow_reset(Some(WasmStateResetScope::AllBranches));
     for replaced in [&running, &changing] {
+        let fingerprint = replaced
+            .as_ref()
+            .expect("the test branch carries a branch key")
+            .fingerprint();
+        moves.follow_reset(Some(WasmStateResetScope::Branch(fingerprint)));
         let (request, answer) = holder.release(replaced);
         let refused = holder.answer_at_once(
             &mut instances,

@@ -208,6 +208,11 @@ pub enum ProtocolError {
     InvalidUninitializedColumnIndex { column_index: u32 },
     #[error("WASM state scan position is {size} bytes, exceeding the {limit}-byte bound")]
     StateScanPositionTooLarge { size: usize, limit: usize },
+    #[error(
+        "WASM state change reply cannot combine a refusal with a non-zero count or a change with \
+         a refusal reason"
+    )]
+    InvalidStateChangeReply,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -380,6 +385,30 @@ pub struct StateScanReply {
 /// message.
 #[derive(Clone, Copy, Debug)]
 pub struct StateScanReplyRef<'a>(wire::StateScanReply<'a>);
+
+/// One request for a guest to delete matched rows from a declared state table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateDeleteRequest {
+    pub table: String,
+    pub arrow_ipc_batch: Vec<u8>,
+}
+
+/// One request for a guest to update matched rows in a declared state table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateUpdateRequest {
+    pub table: String,
+    pub current_arrow_ipc_batch: Vec<u8>,
+    pub new_arrow_ipc_batch: Vec<u8>,
+}
+
+/// The guest's reply to `nervix_delete_state_rows` or `nervix_update_state_rows`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateChangeReply {
+    /// The guest applied the change and reports how many rows it changed.
+    Changed { rows_changed: u64 },
+    /// The guest refused the change, leaving the branch's state as it was.
+    Refused { reason: String },
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum EnvelopeRef<'a> {
@@ -710,6 +739,143 @@ impl<'a> StateScanReplyRef<'a> {
         StateScanReply {
             arrow_ipc_batch: self.arrow_ipc_batch().to_vec(),
             next_position: self.next_position().map(|bytes| bytes.to_vec()),
+        }
+    }
+}
+
+impl StateDeleteRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut builder = FlatBufferBuilder::new();
+        self.encode_in(&mut builder);
+        builder.finished_data().to_vec()
+    }
+
+    /// Encodes and finishes this message in the supplied FlatBuffer builder.
+    pub fn encode_in<'a, A: Allocator + 'a>(&self, builder: &mut FlatBufferBuilder<'a, A>) {
+        let table = builder.create_string(&self.table);
+        let arrow_ipc_batch = builder.create_vector(&self.arrow_ipc_batch);
+        let payload = wire::StateDeleteRequest::create(
+            builder,
+            &wire::StateDeleteRequestArgs {
+                table_name: Some(table),
+                arrow_ipc_batch: Some(arrow_ipc_batch),
+            },
+        );
+        finish_message(
+            builder,
+            wire::MessagePayload::StateDeleteRequest,
+            payload.as_union_value(),
+        );
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let message = verified_message(bytes)?;
+        let request = message.payload_as_state_delete_request().ok_or_else(|| {
+            Report::new(ProtocolError::UnexpectedPayload {
+                expected: "state delete request",
+                actual: payload_name(message.payload_type()),
+            })
+        })?;
+        Ok(Self {
+            table: request.table_name().to_string(),
+            arrow_ipc_batch: request.arrow_ipc_batch().bytes().to_vec(),
+        })
+    }
+}
+
+impl StateUpdateRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut builder = FlatBufferBuilder::new();
+        self.encode_in(&mut builder);
+        builder.finished_data().to_vec()
+    }
+
+    /// Encodes and finishes this message in the supplied FlatBuffer builder.
+    pub fn encode_in<'a, A: Allocator + 'a>(&self, builder: &mut FlatBufferBuilder<'a, A>) {
+        let table = builder.create_string(&self.table);
+        let current_arrow_ipc_batch = builder.create_vector(&self.current_arrow_ipc_batch);
+        let new_arrow_ipc_batch = builder.create_vector(&self.new_arrow_ipc_batch);
+        let payload = wire::StateUpdateRequest::create(
+            builder,
+            &wire::StateUpdateRequestArgs {
+                table_name: Some(table),
+                current_arrow_ipc_batch: Some(current_arrow_ipc_batch),
+                new_arrow_ipc_batch: Some(new_arrow_ipc_batch),
+            },
+        );
+        finish_message(
+            builder,
+            wire::MessagePayload::StateUpdateRequest,
+            payload.as_union_value(),
+        );
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let message = verified_message(bytes)?;
+        let request = message.payload_as_state_update_request().ok_or_else(|| {
+            Report::new(ProtocolError::UnexpectedPayload {
+                expected: "state update request",
+                actual: payload_name(message.payload_type()),
+            })
+        })?;
+        Ok(Self {
+            table: request.table_name().to_string(),
+            current_arrow_ipc_batch: request.current_arrow_ipc_batch().bytes().to_vec(),
+            new_arrow_ipc_batch: request.new_arrow_ipc_batch().bytes().to_vec(),
+        })
+    }
+}
+
+impl StateChangeReply {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut builder = FlatBufferBuilder::new();
+        self.encode_in(&mut builder);
+        builder.finished_data().to_vec()
+    }
+
+    /// Encodes and finishes this message in the supplied FlatBuffer builder.
+    pub fn encode_in<'a, A: Allocator + 'a>(&self, builder: &mut FlatBufferBuilder<'a, A>) {
+        let (rows_changed, refused, refusal_reason) = match self {
+            Self::Changed { rows_changed } => (*rows_changed, false, None),
+            Self::Refused { reason } => (0, true, Some(builder.create_string(reason))),
+        };
+        let payload = wire::StateChangeReply::create(
+            builder,
+            &wire::StateChangeReplyArgs {
+                rows_changed,
+                refused,
+                refusal_reason,
+            },
+        );
+        finish_message(
+            builder,
+            wire::MessagePayload::StateChangeReply,
+            payload.as_union_value(),
+        );
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let message = verified_message(bytes)?;
+        let reply = message.payload_as_state_change_reply().ok_or_else(|| {
+            Report::new(ProtocolError::UnexpectedPayload {
+                expected: "state change reply",
+                actual: payload_name(message.payload_type()),
+            })
+        })?;
+        if reply.refused() {
+            if reply.rows_changed() != 0 {
+                return Err(Report::new(ProtocolError::InvalidStateChangeReply));
+            }
+            Ok(Self::Refused {
+                reason: reply.refusal_reason().unwrap_or_default().to_string(),
+            })
+        } else {
+            if reply.refusal_reason().is_some() {
+                return Err(Report::new(ProtocolError::InvalidStateChangeReply));
+            }
+            Ok(Self::Changed {
+                rows_changed: reply.rows_changed(),
+            })
         }
     }
 }

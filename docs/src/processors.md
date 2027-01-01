@@ -1583,42 +1583,27 @@ affecting the live guest.
 See [Saves And Acknowledgements](wasm-processor-guests.md#saves-and-acknowledgements) and
 [WASM State And Recovery](wasm-state.md#observability).
 
-### Reset guest state from Plexus
+### Change guest state from Plexus
 
-`RESET WASM PROCESSOR <processor> STATE FOR <scope>;` replaces the selected guest-state lifetime of
-an existing, running processor in the session's active domain, like every other statement that
-acts on a domain. Inside `BEGIN` it acts on the domain the transaction is bound to. Without an
-active domain it fails with `no active domain selected`. A processor of the same name in another
-domain is a different processor and keeps its state. The scope is mandatory:
+To remove or update rows in a guest-declared table without refusing or losing messages, use
+`DELETE` or `UPDATE WASM PROCESSOR <processor> STATE <table>` outside a transaction:
 
 ```plexus
 USE sales;
-RESET WASM PROCESSOR normalize_events STATE FOR UNPARAMETRIZED;
-RESET WASM PROCESSOR normalize_events STATE FOR ALL BRANCHES;
-RESET WASM PROCESSOR normalize_events STATE FOR BRANCH KEY { tenant = 'acme' };
+DELETE WASM PROCESSOR normalize_events STATE profiles WHERE branch.tenant = 'acme';
+UPDATE WASM PROCESSOR normalize_events STATE profiles
+  SET risk_tier = 'low'
+  WHERE branch.tenant = 'acme' AND state.score < 10;
 ```
 
-Use `FOR UNPARAMETRIZED` only for an unparametrized processor. Use `FOR ALL BRANCHES` or exact
-`FOR BRANCH KEY` fields only for a parametrized processor. Key fields must match the parametrizer's branch
-schema exactly. A selected branch must already be active; the command does not create one.
-The selected branch loses its previous guest computation state and starts from the guest's initial
-state. Sibling branches keep their state and continue processing.
-
-Records that the processor's relays had accepted before the command wait for it. They run after it,
-once and in order, on the fresh state. `FOR ALL BRANCHES` also covers a branch that is just moving to
-another partition because the partition count changed. `FOR BRANCH KEY` is refused while its branch
-moves; repeat it once the branch has arrived. [WASM State And
-Recovery](wasm-state.md#input-during-a-reset) describes both, and what happens to records when a reset
-stops halfway.
-
-The normal client and CLI command path returns success only after the new generation is committed
-and every fresh guest has started, with its first state saved in its owner's memory. It waits for no
-disk and no replica: for an unparametrized or every-branch reset (and for a single-branch reset once
-its partition entry has reached a replica), a failover before the first copy starts the new lifetime
-empty too. Repeating
-the same command execution reference returns the retained outcome without creating another
-generation. A fresh command is a new reset. See [Command Completion](command-completion.md) for
-retry validity and expired references.
+Only tables the guest declared with `allows_delete` or `allows_update` accept those statements; a
+statement on a read-only table is refused before anything runs, naming every guest table's allowed
+changes. On each selected branch, Nervix scans, filters, validates `SET` results against the
+declared schema, invokes the guest's `nervix_delete_state_rows` or `nervix_update_state_rows`
+export, and saves the result between two callbacks without refusing input or discarding work parked
+on `REQUIRED WAIT`. A guest refusal leaves the branch unchanged; a guest trap drops the live
+instance so the next callback restores from the newest save, while sibling branches continue. See
+[State Inspection](state-inspection.md) and [WASM Processor Guests](wasm-processor-guests.md#state-tables).
 
 ## Correlator
 

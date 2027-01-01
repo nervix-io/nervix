@@ -155,6 +155,7 @@ codes!(state_change_cancellation(host::StateChangeCancellation) {
 });
 codes!(state_change_failure(host::StateChangeFailure) {
     ConditionFailed=1,RowsTooLarge=2,Interrupted=3,Refused=4,AssignmentFailed=5,
+    GuestRefused=6,GuestTrapped=7,GuestLimitExceeded=8,GuestInvalidReply=9,GuestFailed=10,
 });
 codes!(sync_level(host::SyncLevel) {
     DurableToOwner=1,DurableToReplicas=2,DurableToAllReplicas=3,InMemoryToReplicas=4,

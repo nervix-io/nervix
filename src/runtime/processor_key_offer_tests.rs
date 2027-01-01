@@ -439,7 +439,7 @@ async fn a_reset_gives_up_the_offered_claims_in_flight() {
     let offer = claims.offer(&beta);
     claims
         .moves
-        .follow_reset(Some(WasmStateResetScope::AllBranches));
+        .follow_reset(Some(WasmStateResetScope::Branch(beta.fingerprint())));
     let answered = claims.answered_claim().await;
     claims.assert_given_up(answered);
     assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);

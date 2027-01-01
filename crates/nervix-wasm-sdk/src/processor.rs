@@ -1,10 +1,11 @@
+use arrow_array::RecordBatch;
 use error_stack::Result;
 
 use crate::{
     context::{BranchContext, GuestContext, TimeoutHandle},
     envelope::InputBatch,
     error::GuestError,
-    state_tables::{StateScanBatch, StateTableSpec},
+    state_tables::{StateChangeOutcome, StateScanBatch, StateTableSpec},
 };
 
 /// Branch-local guest processor logic.
@@ -118,5 +119,41 @@ pub trait Processor: Sized {
         Err(error_stack::Report::new(GuestError::UnknownStateTable {
             table: table.to_string(),
         }))
+    }
+
+    /// Deletes the matched rows in `rows` from the guest-declared state table `table`.
+    ///
+    /// The host invokes this on the live branch instance between callbacks immediately after
+    /// scanning and filtering `table`, then saves the resulting state. Returning
+    /// [`StateChangeOutcome::Refused`] leaves branch state untouched without latching error state.
+    /// The default refuses every delete.
+    fn delete_state_rows(
+        &mut self,
+        table: &str,
+        rows: &[RecordBatch],
+    ) -> Result<StateChangeOutcome, GuestError> {
+        let _ = rows;
+        Ok(StateChangeOutcome::Refused(format!(
+            "state table '{table}' does not accept DELETE"
+        )))
+    }
+
+    /// Updates the matched rows in `current_rows` to `new_rows` in the guest-declared state table
+    /// `table`.
+    ///
+    /// Both slices carry the table's declared columns in order with matching row counts, and
+    /// `new_rows` has already been validated against the declared schema. Returning
+    /// [`StateChangeOutcome::Refused`] leaves branch state untouched without latching error state.
+    /// The default refuses every update.
+    fn update_state_rows(
+        &mut self,
+        table: &str,
+        current_rows: &[RecordBatch],
+        new_rows: &[RecordBatch],
+    ) -> Result<StateChangeOutcome, GuestError> {
+        let _ = (current_rows, new_rows);
+        Ok(StateChangeOutcome::Refused(format!(
+            "state table '{table}' does not accept UPDATE"
+        )))
     }
 }

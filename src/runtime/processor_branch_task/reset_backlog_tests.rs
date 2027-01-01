@@ -34,8 +34,6 @@ use crate::{
 #[path = "reset_backlog_properties.rs"]
 mod properties;
 
-const EVERY_KEY: WasmStateResetScope = WasmStateResetScope::AllBranches;
-
 fn tenant(name: &str) -> BranchKey {
     string_branch_key("tenant", name).expect("the fixture key has one field")
 }
@@ -209,11 +207,8 @@ fn recorded(key: &BranchKey) -> ClaimProgress {
 async fn input_that_waited_for_a_reset_runs_in_order_ahead_of_later_input() {
     let mut unit = CoveredUnit::reading(4);
     let alpha = tenant("alpha");
-    let steps = [
-        preparing(EVERY_KEY),
-        prepared(EVERY_KEY),
-        committed(EVERY_KEY),
-    ];
+    let scope = only(&alpha);
+    let steps = [preparing(scope), prepared(scope), committed(scope)];
     for (cover, value) in steps.into_iter().zip(1..) {
         unit.backlog.follow(cover);
         assert!(
@@ -249,7 +244,8 @@ async fn input_that_waited_for_a_reset_runs_in_order_ahead_of_later_input() {
 async fn a_reset_that_covers_part_of_the_due_input_keeps_its_order() {
     let mut unit = CoveredUnit::reading(4);
     let alpha = tenant("alpha");
-    let cover = committed(EVERY_KEY);
+    let scope = only(&alpha);
+    let cover = committed(scope);
     unit.backlog.follow(cover);
     for value in 1..=4 {
         assert!(!unit.takes(cover, &alpha, value));
@@ -261,7 +257,7 @@ async fn a_reset_that_covers_part_of_the_due_input_keeps_its_order() {
         .expect("the oldest row is due first");
     assert_eq!(value_of(&first), 1);
 
-    let next_reset = preparing(EVERY_KEY);
+    let next_reset = preparing(scope);
     unit.backlog.follow(next_reset);
     for _ in 0..2 {
         let due = unit
@@ -325,14 +321,15 @@ async fn a_reset_of_one_key_lets_its_siblings_run() {
 async fn the_unit_keeps_as_much_waiting_input_as_its_closed_relays_kept() {
     let mut unit = CoveredUnit::reading(3);
     let alpha = tenant("alpha");
-    let cover = prepared(EVERY_KEY);
-    let gate = unit.close_for(EVERY_KEY).await;
+    let scope = only(&alpha);
+    let cover = prepared(scope);
+    let gate = unit.close_for(scope).await;
     unit.backlog.follow(cover);
     assert!(unit.backlog.watches_gate(cover));
     assert!(!unit.takes(cover, &alpha, 1));
     assert!(unit.backlog.pauses_input(), "the gate's bound is not known");
 
-    let refused = unit.look_for_gate(EVERY_KEY);
+    let refused = unit.look_for_gate(scope);
 
     assert!(refused.is_empty(), "the reset goes on, so its input waits");
     assert!(!unit.backlog.pauses_input());
@@ -416,18 +413,16 @@ async fn claim_reports_go_on_once_the_unit_committed_the_reset() {
     }
     assert!(!committed(only(&alpha)).holds_claim(&recorded(&alpha)));
 
-    assert!(unit.backlog.follow(preparing(EVERY_KEY)));
+    let scope = only(&alpha);
+    assert!(unit.backlog.follow(preparing(scope)));
     unit.backlog.keep_claim(recorded(&alpha));
-    assert!(!unit.backlog.follow(prepared(EVERY_KEY)));
-    unit.backlog.keep_claim(recorded(&beta));
+    assert!(!unit.backlog.follow(prepared(scope)));
     assert!(!unit.backlog.claim_is_due());
 
-    assert!(unit.backlog.follow(committed(EVERY_KEY)));
+    assert!(unit.backlog.follow(committed(scope)));
 
-    for expected in [&alpha, &beta] {
-        let claim = unit.backlog.next_claim().expect("both reports are due");
-        assert_eq!(claim.key(), Some(expected));
-    }
+    let claim = unit.backlog.next_claim().expect("the held report is due");
+    assert_eq!(claim.key(), Some(&alpha));
     assert!(!unit.backlog.claim_is_due());
 }
 
@@ -436,35 +431,36 @@ async fn claim_reports_go_on_once_the_unit_committed_the_reset() {
 #[nervix_primitives::test]
 async fn the_cover_follows_the_reset_from_its_preparation_until_it_is_ready() {
     let request = CommandExecutionReference::parse("reset-alpha").expect("the reference is valid");
-    let publishing = WasmStateResetFence::preparing(request.clone(), EVERY_KEY);
+    let scope = WasmStateResetScope::Unparametrized;
+    let publishing = WasmStateResetFence::preparing(request.clone(), scope);
     let mut steps = UnitSteps::new();
     assert_eq!(
         ResetCover::of(&steps, None, None),
         ResetCover::default(),
         "no reset covers the unit"
     );
-    steps.start_unit_step(StepReach::Reset(EVERY_KEY), std::future::pending());
-    assert_eq!(ResetCover::of(&steps, None, None), preparing(EVERY_KEY));
+    steps.start_unit_step(StepReach::Reset(scope), std::future::pending());
+    assert_eq!(ResetCover::of(&steps, None, None), preparing(scope));
     let steps = UnitSteps::new();
     let mut preparation = PreparedWasmStateReset {
         request,
-        scope: EVERY_KEY,
+        scope,
         published: false,
         unstarted: VecDeque::new(),
         committed: false,
     };
     assert_eq!(
         ResetCover::of(&steps, Some(&preparation), Some(&publishing)),
-        prepared(EVERY_KEY)
+        prepared(scope)
     );
     preparation.committed = true;
     assert_eq!(
         ResetCover::of(&steps, Some(&preparation), Some(&publishing)),
-        committed(EVERY_KEY)
+        committed(scope)
     );
     assert_eq!(
         ResetCover::of(&steps, None, Some(&publishing)),
-        committed(EVERY_KEY),
+        committed(scope),
         "a unit that started during the publication has only the fence"
     );
 }

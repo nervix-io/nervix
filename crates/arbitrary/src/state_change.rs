@@ -17,10 +17,10 @@ use std::num::NonZeroUsize;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    BranchKeyFingerprint, FailedBranchChange, FailedBranchChanges, ModelKind, ModelName, NodeRef,
-    PartitionChangeOutcome, PartitionStateChange, StateAssignments, StateChangeCancellation,
-    StateChangeCounts, StateChangeFailure, StateChangeOperation, StateChangeReport, StateRowChange,
-    StateTable, StateTableTarget, Unit,
+    BranchKeyFingerprint, ChangedStateTable, FailedBranchChange, FailedBranchChanges, FieldName,
+    ModelKind, ModelName, NodeRef, PartitionChangeOutcome, PartitionStateChange, StateAssignments,
+    StateChangeCancellation, StateChangeCounts, StateChangeFailure, StateChangeOperation,
+    StateChangeReport, StateRowChange, StateTableTarget, Unit,
 };
 use strum::IntoEnumIterator as _;
 
@@ -86,9 +86,16 @@ impl Arbitrary<'_> {
     }
 
     /// A state table of `kind`.
-    pub fn changed_state_table(&mut self, kind: ModelKind) -> StateTable {
+    pub fn changed_state_table(&mut self, kind: ModelKind) -> ChangedStateTable {
+        if kind == ModelKind::WasmProcessor {
+            let mut name = self.name::<FieldName>();
+            if name.as_str().eq_ignore_ascii_case("header") {
+                name = FieldName::parse("entries").assured("entries is a valid field name");
+            }
+            return ChangedStateTable::Guest(name);
+        }
         let tables = kind.state_tables().collect::<Vec<_>>();
-        self.element_of(&tables)
+        ChangedStateTable::Builtin(self.element_of(&tables))
     }
 
     /// Counts that land on zero and the largest count as often as elsewhere.

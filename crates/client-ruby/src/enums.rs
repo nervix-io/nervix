@@ -109,6 +109,11 @@ host_enum! { StateChangeFailure from StateChangeFailure {
     Interrupted = 3 as "INTERRUPTED",
     Refused = 4 as "REFUSED",
     AssignmentFailed = 5 as "ASSIGNMENT_FAILED",
+    GuestRefused = 6 as "GUEST_REFUSED",
+    GuestTrapped = 7 as "GUEST_TRAPPED",
+    GuestLimitExceeded = 8 as "GUEST_LIMIT_EXCEEDED",
+    GuestInvalidReply = 9 as "GUEST_INVALID_REPLY",
+    GuestFailed = 10 as "GUEST_FAILED",
 } }
 
 host_enum! { SyncLevel from SyncLevel {

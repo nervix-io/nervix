@@ -348,7 +348,6 @@ impl<'a> PlacedNode<'a> {
         let branch = match scope {
             WasmStateResetScope::Branch(branch) => Some(branch),
             WasmStateResetScope::Unparametrized => None,
-            WasmStateResetScope::AllBranches => return None,
         };
         self.unit_of_branch(branch)
     }

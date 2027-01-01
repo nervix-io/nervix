@@ -28,11 +28,11 @@ use nervix_models::{
     PrometheusIngestorEntity, PulsarIngestorEntity, RabbitMqIngestorEntity, RebindResource,
     RebindResourceMembers, RebindResourceSelection, RedisIngestorEntity, RelayName,
     RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
-    RelocationPreferenceStrategy, RelocationSelection, ResetWasmState, ResolveOperation, Restore,
+    RelocationPreferenceStrategy, RelocationSelection, ResolveOperation, Restore,
     RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SetUserAccess, SetUserPassword,
     ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowOperations,
     ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
-    SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
+    SqsIngestorEntity, StartDomain,
     StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
     SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
     TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WebsocketsIngestorEntity,
@@ -111,7 +111,6 @@ pub enum StatementVariant {
     SetUserAccess,
     CreateResource,
     RebindResource,
-    ResetWasmState,
     UploadResource,
     Backup,
     Restore,
@@ -215,7 +214,6 @@ impl StatementVariant {
             Statement::DeleteUser(_) => Self::DeleteUser,
             Statement::CreateResource(_) => Self::CreateResource,
             Statement::RebindResource(_) => Self::RebindResource,
-            Statement::ResetWasmState(_) => Self::ResetWasmState,
             Statement::UploadResource(_) => Self::UploadResource,
             Statement::Backup(_) => Self::Backup,
             Statement::Restore(_) => Self::Restore,
@@ -517,13 +515,6 @@ impl Arbitrary<'_> {
                     resource: self.name(),
                     version: self.requested_version(),
                     selection,
-                })
-            }
-            StatementVariant::ResetWasmState => {
-                let scope = self.state_branch_selection();
-                Statement::ResetWasmState(ResetWasmState {
-                    processor: self.name(),
-                    scope,
                 })
             }
             StatementVariant::UploadResource => Statement::UploadResource(UploadResource {
@@ -1245,24 +1236,6 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn state_branch_selection(&mut self) -> StateBranchSelection {
-        match self.entropy.byte() % 3 {
-            0 => StateBranchSelection::Unparametrized,
-            1 => StateBranchSelection::AllBranches,
-            _ => {
-                let names = self.distinct_names::<FieldName>(1, ITEMS);
-                let mut fields = Vec::with_capacity(names.len());
-                for name in names {
-                    fields.push(StateBranchField {
-                        name,
-                        value: self.branch_value(),
-                    });
-                }
-                StateBranchSelection::Branch(fields)
-            }
-        }
-    }
-
     pub(crate) fn placement_policy(&mut self) -> PlacementPolicy {
         self.entropy.pick([
             PlacementPolicy::RequireColocation,
@@ -1290,22 +1263,6 @@ impl Arbitrary<'_> {
             1.0
         };
         DomainTimeRate::try_from(rate).verified("the rate above is positive and finite")
-    }
-
-    /// A value a branch key field is selected by: a string, a boolean, or a signed number. Unlike
-    /// an expression, a branch value spells a negative number, negative zero included, and never
-    /// holds a null.
-    fn branch_value(&mut self) -> nervix_models::Literal {
-        match self.entropy.byte() % 4 {
-            0 => nervix_models::Literal::String(self.string()),
-            1 => nervix_models::Literal::Bool(self.entropy.flag()),
-            2 => nervix_models::Literal::I64(self.entropy.any_i64()),
-            _ => {
-                let value = f64::from_bits(self.entropy.any_u64());
-                let value = if value.is_finite() { value } else { -0.0 };
-                nervix_models::Literal::F64(nervix_models::Float64Literal::new(value))
-            }
-        }
     }
 
     fn inspection_format(&mut self) -> InspectionFormat {

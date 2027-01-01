@@ -65,7 +65,7 @@ pub(crate) fn state_change_example() -> StateChangeReport {
     }
     StateChangeReport {
         target: NodeRef::new(ModelKind::Relay, name::<ModelName>("profiles")),
-        table: StateTable::Record,
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Record),
         operation: StateChangeOperation::Update,
         partitions,
         failed_branches,
@@ -81,7 +81,9 @@ pub(crate) fn applied_example() -> StateChangeReport {
     };
     StateChangeReport {
         target: NodeRef::new(ModelKind::Deduplicator, name::<ModelName>("dedup_txns")),
-        table: StateTable::Section(ProcessorStateSection::Keys),
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Section(
+            ProcessorStateSection::Keys,
+        )),
         operation: StateChangeOperation::Delete,
         partitions: vec![
             applied(
@@ -144,7 +146,7 @@ pub(crate) fn unparametrized_example() -> StateChangeReport {
     });
     StateChangeReport {
         target: NodeRef::new(ModelKind::Relay, name::<ModelName>("profiles")),
-        table: StateTable::Record,
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Record),
         operation: StateChangeOperation::Delete,
         partitions: vec![PartitionStateChange {
             unit: Unit::SINGLE,

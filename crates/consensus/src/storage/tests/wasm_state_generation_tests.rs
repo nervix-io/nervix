@@ -100,7 +100,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
     transitioned.placement.begin_wasm_state_reset(
         nervix_models::CommandExecutionReference::parse("reset-branch")?,
         nervix_models::WasmStateResetScope::Branch(branch),
-        nervix_models::WasmStateResetReason::Operator,
+        nervix_models::WasmStateResetReason::Guest,
         None,
     );
     let branch_schedule = ScheduledDomain::new(domain.id.clone(), [transitioned.clone()], vec![]);

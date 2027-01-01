@@ -434,8 +434,8 @@ async fn a_wasm_state_reset_keeps_the_report_of_the_task_that_did_not_apply_it()
         processor: processor.clone(),
         reset: WasmStateReset::publishing(
             request,
-            WasmStateResetScope::AllBranches,
-            WasmStateResetReason::Operator,
+            WasmStateResetScope::Unparametrized,
+            WasmStateResetReason::Guest,
             nervix_models::WasmStateGeneration::try_from(2)
                 .assured("the reset begins the processor's second generation"),
         ),
@@ -649,7 +649,7 @@ async fn aborting_a_partitioned_reset_cleans_up_running_units_after_a_missing_un
         );
     let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
     let held_for = nervix_models::GateOperation::Coordination(coordination.clone());
-    let scope = WasmStateResetScope::AllBranches;
+    let scope = WasmStateResetScope::Unparametrized;
     runtime
         .engage_entity_gate_operation(
             &held_for,

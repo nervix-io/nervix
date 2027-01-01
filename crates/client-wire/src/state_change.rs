@@ -14,9 +14,10 @@
 use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
-    BranchKeyFingerprint, FailedBranchChange, FailedBranchChanges, PartitionChangeOutcome,
-    PartitionStateChange, StateChangeCancellation, StateChangeCounts, StateChangeFailure,
-    StateChangeOperation, StateChangeReport,
+    BranchKeyFingerprint, ChangedStateTable, FailedBranchChange, FailedBranchChanges, FieldName,
+    ModelKind, PartitionChangeOutcome, PartitionStateChange, ProcessorStateSection,
+    StateChangeCancellation, StateChangeCounts, StateChangeFailure, StateChangeOperation,
+    StateChangeReport,
 };
 
 use crate::{
@@ -45,6 +46,11 @@ wire_enum!(ALL_STATE_CHANGE_FAILURES: StateChangeFailure => wire::StateChangeFai
     Interrupted,
     Refused,
     AssignmentFailed,
+    GuestRefused,
+    GuestTrapped,
+    GuestLimitExceeded,
+    GuestInvalidReply,
+    GuestFailed,
 });
 
 /// Encodes what a statement changed in a state table.
@@ -166,11 +172,31 @@ pub(crate) fn decode_state_change(
 ) -> Result<StateChangeReport, Report<WireDecodeError>> {
     let target = decode_node_ref(decoder, report.entity())?;
     let table = decoder.check_text("StateChangeReport.state_table", report.state_table())?;
-    let Some(table) = target.kind.state_table(table) else {
-        return Err(Report::new(WireDecodeError::InvalidValue {
-            field: "StateChangeReport.state_table",
-            kind: "state table of the graph node's kind",
-        }));
+    let table = if target.kind == ModelKind::WasmProcessor {
+        let Ok(name) = FieldName::parse(table) else {
+            return Err(Report::new(WireDecodeError::InvalidValue {
+                field: "StateChangeReport.state_table",
+                kind: "state table of the graph node's kind",
+            }));
+        };
+        if name
+            .as_str()
+            .eq_ignore_ascii_case(ProcessorStateSection::Header.name())
+        {
+            return Err(Report::new(WireDecodeError::InvalidValue {
+                field: "StateChangeReport.state_table",
+                kind: "changeable guest state table of a WASM processor",
+            }));
+        }
+        ChangedStateTable::Guest(name)
+    } else {
+        let Some(table) = target.kind.state_table(table) else {
+            return Err(Report::new(WireDecodeError::InvalidValue {
+                field: "StateChangeReport.state_table",
+                kind: "state table of the graph node's kind",
+            }));
+        };
+        ChangedStateTable::Builtin(table)
     };
     let partitions = decoder.table_vector(
         "StateChangeReport.partitions",

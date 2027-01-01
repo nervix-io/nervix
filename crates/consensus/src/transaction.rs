@@ -1417,11 +1417,6 @@ pub enum TransactionStepEffect {
         identifier: ResourceName,
         labels: nervix_models::EntityLabels,
     },
-    ResetWasmState {
-        reads: Box<DomainReads>,
-        reset: Box<nervix_models::ResetWasmState>,
-        request: nervix_models::CommandExecutionReference,
-    },
 }
 
 impl TransactionStepEffect {
@@ -1430,8 +1425,7 @@ impl TransactionStepEffect {
         match self {
             Self::ChangeDomainSchedule { change } => &change.reads,
             Self::CreateResourceCatalog { reads, .. }
-            | Self::EditResourceLabels { reads, .. }
-            | Self::ResetWasmState { reads, .. } => reads,
+            | Self::EditResourceLabels { reads, .. } => reads,
         }
     }
 }

@@ -168,9 +168,6 @@ match, and neither does one on which the condition fails, as `100 / state.readin
 reading of zero. A read leaves such rows out. A change treats the failure differently, because it
 cannot tell whether the row was meant: [What A Condition Selects](#what-a-condition-selects).
 
-`RESET WASM PROCESSOR ... STATE` continues to use `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and
-`FOR BRANCH KEY { <field> = <literal>, ... }`.
-
 ### Limits and formats
 
 `LIMIT n` bounds the data rows of one reply and must be positive. Without `LIMIT`, a read returns at
@@ -708,25 +705,34 @@ exception.
 ## WASM Guest State Tables
 
 The bytes a guest saves are opaque to Nervix, so a guest declares its own state tables through the
-required `nervix_state_tables` export and serves paged Arrow batches through the required
-`nervix_scan_state_table` export. Every WASM processor also offers the built-in read-only `header`
-table with its lifecycle, revision, replica and recovery facts. For each selected branch of a
-guest-declared table, the branch's owner creates a scratch instance from the pinned module,
-initializes it with the branch's `BranchInit`, restores the branch's newest save in memory, scans
-batches within bounds, applies `WHERE` in the VM and `LIMIT`, and discards the scratch instance.
-Each scan runs behind the node's data-path semaphore, under the processor's `MAX FUEL`,
-`MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit, state-read memory admission
-and the read's deadline. It never runs on the live instance, so it cannot change, delay or fail the
-branch, and reflects the newest save in memory.
+required `nervix_state_tables` export, serves paged Arrow batches through the required
+`nervix_scan_state_table` export, and applies operator `DELETE` and `UPDATE` statements through the
+required `nervix_delete_state_rows` and `nervix_update_state_rows` exports. Every WASM processor
+also offers the built-in read-only `header` table with its lifecycle, revision, replica and
+recovery facts. For `SHOW`, each selected branch's owner creates a scratch instance from the pinned
+module, initializes it with the branch's `BranchInit`, restores the branch's newest save in memory,
+scans batches within bounds, applies `WHERE` in the VM and `LIMIT`, and discards the scratch
+instance. For `DELETE` and `UPDATE`, the owner runs scan, VM filtering, `SET` evaluation and schema
+validation, the guest change export, and checkpoint publication as one uninterrupted sequence on
+the branch's live instance between callbacks, without refusing input or discarding `REQUIRED WAIT`
+work. Each scan or change runs behind the node's data-path semaphore, under the processor's
+`MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS` limits. A table that does not declare the
+requested change refuses the statement before anything runs, naming every guest table's allowed
+changes.
 
 A branch scan that traps, exhausts a limit, refuses the scan, or returns an invalid or
 schema-mismatching batch skips only that branch, continues scanning other branches, and reports the
 failed branch by fingerprint, typed failure reason and diagnostic in `branch_failures` on the same
 `StateTablePage` reply. It never stops the node, latches the live instance, fails a save, reaches
-the processor's error arms or reaches a session as a runtime error.
+the processor's error arms or reaches a session as a runtime error. During `DELETE` or `UPDATE`, a
+guest refusal leaves the branch unchanged (`GUEST_REFUSED`), and a guest trap or limit exhaustion
+drops the live instance so the next callback restores from the newest save (`GUEST_TRAPPED` or
+`GUEST_LIMIT_EXCEEDED`), while other branches continue.
 [WASM Processor Guests](./wasm-processor-guests.md#state-tables) owns the exports, payloads,
-sensitivity responsibility and validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#declaring-and-scanning-state-tables)
-owns `Processor::state_tables`, `Processor::scan_state_table` and their defaults.
+sensitivity responsibility and validation;
+[Rust WASM Guest SDK](./wasm-guest-sdk.md#declaring-scanning-and-changing-state-tables) owns
+`Processor::state_tables`, `Processor::scan_state_table`, `Processor::delete_state_rows`,
+`Processor::update_state_rows` and their defaults.
 
 ## Summaries In DESCRIBE
 

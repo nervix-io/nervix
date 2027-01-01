@@ -18,10 +18,11 @@ use std::time::Duration;
 
 use arrow_buffer::BooleanBuffer;
 use nervix_execution::HeldBytes;
-use nervix_models::Timestamp;
+use nervix_models::{FieldName, SchemaField, StateChangeFailure, Timestamp};
 use nervix_primitives::sync::{Arc, CancellationToken, StdArc, oneshot};
 use nervix_recovery::NoReceiver as _;
 
+use super::{RecordChange, UnitCondition};
 use crate::runtime::{
     deduplicator::{DeduplicatorKeyspace, PublishedKeys},
     entity_gate::NodeQuiesceWorkGuard,
@@ -71,6 +72,21 @@ pub(in crate::runtime) enum BranchStateChange {
         replacement: Arc<NativeGeneration>,
         ticket: ChangeTicket<u64>,
     },
+    /// Scan, filter, optionally evaluate `SET`, invoke the guest's delete/update export, and save
+    /// the live WASM branch instance between two callbacks in one uninterrupted sequence.
+    ChangeWasmTable {
+        work: Arc<NodeQuiesceWorkGuard>,
+        request: WasmBranchStateChange,
+        ticket: ChangeTicket<Result<u64, StateChangeFailure>>,
+    },
+}
+
+/// Parameters for changing rows of one guest-declared state table on a live WASM branch instance.
+pub(in crate::runtime) struct WasmBranchStateChange {
+    pub(in crate::runtime) table: FieldName,
+    pub(in crate::runtime) columns: Arc<Vec<SchemaField>>,
+    pub(in crate::runtime) condition: Option<UnitCondition>,
+    pub(in crate::runtime) change: RecordChange,
 }
 
 /// The keys a deduplicator branch forgets.
@@ -145,7 +161,8 @@ impl BranchStateChange {
             }
             Self::CaptureInferencer { .. }
             | Self::ClearInferencer { .. }
-            | Self::ReplaceInferencer { .. } => {}
+            | Self::ReplaceInferencer { .. }
+            | Self::ChangeWasmTable { .. } => {}
         }
     }
 
@@ -187,7 +204,9 @@ impl BranchStateChange {
                 begun.finish(replaced);
                 drop(work);
             }
-            Self::CaptureKeys { .. } | Self::ForgetKeys { .. } => {}
+            Self::CaptureKeys { .. }
+            | Self::ForgetKeys { .. }
+            | Self::ChangeWasmTable { .. } => {}
         }
     }
 }

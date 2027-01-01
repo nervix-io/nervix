@@ -50,6 +50,14 @@ pub const ENVELOPE_ADDRESS: usize = 1024;
 pub const STATE_TABLES_ADDRESS: usize = 2048;
 #[allow(dead_code)]
 pub const SCAN_REPLY_ADDRESS: usize = 2560;
+#[allow(dead_code)]
+pub const DELETE_REPLY_ADDRESS: usize = 3584;
+#[allow(dead_code)]
+pub const REFUSE_UPDATE_REPLY_ADDRESS: usize = 3712;
+#[allow(dead_code)]
+pub const RESET_MARKER_ADDRESS: usize = 3968;
+#[allow(dead_code)]
+pub const RESET_MARKER: &str = "__guest_reset__";
 pub const STATE_ADDRESS: usize = 4096;
 pub const TOKENS_ADDRESS: usize = 8192;
 const INPUT_ADDRESS: usize = 65536;
@@ -218,8 +226,8 @@ impl OutputEnvelope {
     }
 }
 
-/// The state-tables declaration (`counters (branch_count I64)`) and 1-row scan reply template
-/// for the branch-counting guest, encoded once by the current guest ABI.
+/// The state-tables declaration (`counters (branch_count I64)`), 1-row scan reply template, and
+/// state-change replies for the branch-counting guest, encoded once by the current guest ABI.
 #[allow(dead_code)]
 pub struct StateTableFixture {
     pub declaration_text: String,
@@ -227,6 +235,10 @@ pub struct StateTableFixture {
     pub scan_reply_text: String,
     pub scan_reply_len: usize,
     pub scan_count_address: usize,
+    pub delete_reply_text: String,
+    pub delete_reply_len: usize,
+    pub refuse_update_reply_text: String,
+    pub refuse_update_reply_len: usize,
 }
 
 #[allow(dead_code)]
@@ -243,7 +255,7 @@ impl StateTableFixture {
                         sensitive: false,
                     }],
                 },
-                allows_delete: false,
+                allows_delete: true,
                 allows_update: false,
             }],
         }
@@ -278,8 +290,21 @@ impl StateTableFixture {
         }
         .encode();
         assert!(
-            SCAN_REPLY_ADDRESS + scan_reply.len() <= STATE_ADDRESS,
-            "scan reply must fit before saved state"
+            SCAN_REPLY_ADDRESS + scan_reply.len() <= DELETE_REPLY_ADDRESS,
+            "scan reply must fit before delete reply"
+        );
+        let delete_reply = nervix_wasm_protocol::StateChangeReply::Changed { rows_changed: 1 }.encode();
+        assert!(
+            DELETE_REPLY_ADDRESS + delete_reply.len() <= REFUSE_UPDATE_REPLY_ADDRESS,
+            "delete reply must fit before refuse update reply"
+        );
+        let refuse_update_reply = nervix_wasm_protocol::StateChangeReply::Refused {
+            reason: "state table 'counters' does not accept UPDATE".to_owned(),
+        }
+        .encode();
+        assert!(
+            REFUSE_UPDATE_REPLY_ADDRESS + refuse_update_reply.len() <= STATE_ADDRESS,
+            "refuse update reply must fit before saved state"
         );
         let count_offsets = offsets_of(&scan_reply, COUNT_PLACEHOLDER.to_le_bytes());
         assert_eq!(
@@ -299,6 +324,16 @@ impl StateTableFixture {
                 .collect(),
             scan_reply_len: scan_reply.len(),
             scan_count_address: SCAN_REPLY_ADDRESS + count_offsets[0],
+            delete_reply_text: delete_reply
+                .iter()
+                .map(|byte| format!("\\{byte:02x}"))
+                .collect(),
+            delete_reply_len: delete_reply.len(),
+            refuse_update_reply_text: refuse_update_reply
+                .iter()
+                .map(|byte| format!("\\{byte:02x}"))
+                .collect(),
+            refuse_update_reply_len: refuse_update_reply.len(),
         }
     }
 }

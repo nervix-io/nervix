@@ -191,7 +191,6 @@ impl TransactionCommitAdmissionPlan {
             } => inputs.model_step_reads(writes, depends_on),
             TransactionCommitStepKind::CreateResource { .. }
             | TransactionCommitStepKind::EditResourceLabels { .. } => inputs.catalog_reads(),
-            TransactionCommitStepKind::ResetWasmState { units, .. } => inputs.reset_reads(units),
         }
     }
 
@@ -214,9 +213,6 @@ impl TransactionCommitAdmissionPlan {
             }
             TransactionCommitStepKind::EditResourceLabels { resource, labels } => {
                 inputs.after_resource_catalog(resource.clone(), labels.clone())
-            }
-            TransactionCommitStepKind::ResetWasmState { units, .. } => {
-                inputs.after_guest_state_reset(units)
             }
         }
     }
@@ -260,8 +256,7 @@ impl FrozenTransactionCommitStep {
                 writes: (**writes).clone(),
             }),
             TransactionCommitStepKind::CreateResource { .. }
-            | TransactionCommitStepKind::EditResourceLabels { .. }
-            | TransactionCommitStepKind::ResetWasmState { .. } => None,
+            | TransactionCommitStepKind::EditResourceLabels { .. } => None,
         }
     }
 
@@ -299,14 +294,6 @@ impl FrozenTransactionCommitStep {
                     labels: applied,
                 }),
             ) => **reads == expected_reads && identifier == resource && applied == labels,
-            (
-                TransactionCommitStepKind::ResetWasmState { reset, request, .. },
-                Some(TransactionStepEffect::ResetWasmState {
-                    reads,
-                    reset: applied_reset,
-                    request: applied_request,
-                }),
-            ) => **reads == expected_reads && reset == applied_reset && request == applied_request,
             (TransactionCommitStepKind::Models { transitions, .. }, None) => transitions.is_empty(),
             (
                 TransactionCommitStepKind::CreateResource {

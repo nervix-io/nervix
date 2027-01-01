@@ -770,9 +770,7 @@ the current statement shape as well, which the statements a transaction keeps ar
 `ALTER PARAMETRIZER`, connector-kinded `ALTER <CONNECTOR> CLIENT` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
 sets and removes keys, an `ALTER INGESTOR` or `ALTER EMITTER` operation that
 changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, one part of a
-construction where it stands, or a list of error arms, including the typed `payload` expression scope and a
-`RESET WASM PROCESSOR ... STATE` that names its processor and scope and takes its domain from
-the transaction, as the step effect and commit plan step keep it too. That shape has a form for
+construction where it stands, or a list of error arms, including the typed `payload` expression scope (and without the removed `RESET WASM PROCESSOR ... STATE` statement, step effect, or commit plan step). That shape has a form for
 every statement, a `SYNC` included, although no transaction queues one. The database also stores
 committed node records under record-family tag `C`, each with the revision that committed it, its
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
@@ -784,7 +782,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 134. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 135. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function

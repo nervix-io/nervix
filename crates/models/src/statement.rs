@@ -50,7 +50,7 @@ use crate::{
     IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName, NodeRef,
     ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
     RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
-    RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
+    RequestedResourceVersion, ResolvedParametrizerPartitions, ResourceName,
     Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, SignalingProtocolName,
     SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName, Unit, VhostName,
     WasmProcessorName, WindowProcessorName, WireSchemaName,
@@ -79,7 +79,6 @@ pub enum Statement {
     ShowCreateUser(crate::ShowCreateUser),
     CreateResource(CreateStatement<CreateResource>),
     RebindResource(RebindResource),
-    ResetWasmState(ResetWasmState),
     UploadResource(UploadResource),
     Backup(Backup),
     Restore(Restore),
@@ -161,7 +160,6 @@ impl Statement {
                     | Self::StopDomain(_)
                     | Self::DrainNode(_)
                     | Self::Relocate(_)
-                    | Self::ResetWasmState(_)
             )
     }
 
@@ -294,8 +292,7 @@ impl Statement {
             | Self::DescribeTransaction(_)
             | Self::DescribeCluster(_)
             | Self::DescribeParametrizer(_)
-            | Self::DescribeLicense(_)
-            | Self::ResetWasmState(_) => false,
+            | Self::DescribeLicense(_) => false,
         }
     }
 }

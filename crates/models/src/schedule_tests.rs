@@ -872,7 +872,7 @@ fn a_relay_scheduled_as_partitions_takes_no_guest_state_lifetime_or_reset() {
     let published = relay.placement.begin_wasm_state_reset(
         request.clone(),
         WasmStateResetScope::Unparametrized,
-        WasmStateResetReason::Operator,
+        WasmStateResetReason::Guest,
         None,
     );
     let completed = relay.placement.complete_wasm_state_reset(&request);

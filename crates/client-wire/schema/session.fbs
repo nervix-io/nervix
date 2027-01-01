@@ -420,19 +420,11 @@ table AllOfParametrizerCoverage {
   parametrizer: string (required);
 }
 
-/// Only the selected concrete keys of the parametrizer participate.
-table SelectedBranchCoverage {
-  parametrizer: string (required);
-  /// Branch key fingerprints; a non-empty set.
-  keys: [Fingerprint] (required);
-}
-
 /// The executions of a relay boundary that an impact covers.
 union BranchCoverage {
   AllBranchCoverage,
   UnparametrizedCoverage,
-  AllOfParametrizerCoverage,
-  SelectedBranchCoverage
+  AllOfParametrizerCoverage
 }
 
 /// What of a node an impact covers: its configuration only, or some of its executions.
@@ -440,8 +432,7 @@ union NodeBranchCoverage {
   ConfigurationCoverage,
   AllBranchCoverage,
   UnparametrizedCoverage,
-  AllOfParametrizerCoverage,
-  SelectedBranchCoverage
+  AllOfParametrizerCoverage
 }
 
 table NodeCoverage {
@@ -537,18 +528,12 @@ table RebindResourceOperation {
   version: ulong;
 }
 
-table ResetWasmStateOperation {
-  domain: string (required);
-  processor: string (required);
-}
-
 union TransactionOperation {
   CreateConfigurationOperation = 1,
   AlterConfigurationOperation = 2,
   DropConfigurationOperation = 3,
   CreateResourceOperation = 7,
   RebindResourceOperation = 8,
-  ResetWasmStateOperation = 9,
   EditResourceLabelsOperation = 10
 }
 
@@ -653,15 +638,10 @@ table ResourceRebindingReason {
   target_version: ulong;
 }
 
-table WasmStateResetReason {
-  node: NodeRef (required);
-}
-
 union OperationImpactReason {
   ConfigurationReason = 1,
   ResourceCatalogReason = 5,
-  ResourceRebindingReason = 6,
-  WasmStateResetReason = 7
+  ResourceRebindingReason = 6
 }
 
 table OperationReason {
@@ -2896,7 +2876,19 @@ enum StateChangeFailure : ubyte {
   Refused,
   /// A value of the SET list could not be computed for the branch's row, so the row stays as it
   /// was.
-  AssignmentFailed
+  AssignmentFailed,
+  /// The WASM guest refused the change, leaving the branch's state as it was.
+  GuestRefused,
+  /// The WASM guest trapped while changing its state; the live instance was dropped so the next
+  /// callback restores from the newest save, leaving the change unapplied.
+  GuestTrapped,
+  /// The WASM guest exceeded its execution limits while changing its state; the live instance was
+  /// dropped and the change was not applied.
+  GuestLimitExceeded,
+  /// The WASM guest returned a scan batch or change reply that did not match its declared table.
+  GuestInvalidReply,
+  /// The WASM guest could not be instantiated, restored, or saved for the change.
+  GuestFailed
 }
 
 /// Every branch of the partition was changed as the statement asks.

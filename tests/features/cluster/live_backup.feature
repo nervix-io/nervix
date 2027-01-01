@@ -37,9 +37,9 @@ Feature: A live backup of a domain that changes meanwhile
     Given node "{{owner}}" will wait before its copy for a backup of domain "{{domain}}"
     When the CLI begins backing up "domain {{domain}} --without-pause" from node "{{leader}}" into "live.nvxb" in the background
     Then node "{{owner}}" waits before its copy for the backup of domain "{{domain}}"
-    When these Plexus commands are executed on the leader node
+    When WASM processor "counting_guest" state is reset for branch
       """
-      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
+      {"tenant":"alpha"}
       """
     Then within "30s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
       """

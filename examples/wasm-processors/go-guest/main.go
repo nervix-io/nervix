@@ -403,6 +403,79 @@ func nervixScanStateTable(ptr int32, size int32) int32 {
 	return int32(len(buffer))
 }
 
+// nervix_delete_state_rows deletes matched rows of a declared state table on the live branch
+// instance between callbacks.
+//
+//export nervix_delete_state_rows
+func nervixDeleteStateRows(ptr int32, size int32) int32 {
+	if !initialized {
+		return errNotInitialized
+	}
+	data, code := readBufferRange(ptr, size)
+	if code != success {
+		return code
+	}
+	request, ok := decodeStateDeleteRequest(data)
+	if !ok {
+		setGlobalError("invalid state delete request")
+		return errEnvelope
+	}
+	if request.Table != "progress" {
+		encoded := encodeStateChangeReplyRefused("state table '" + request.Table + "' does not accept DELETE")
+		buffer = append(buffer[:0], encoded...)
+		return int32(len(buffer))
+	}
+	stream, ok := tinyipc.ParseStream(request.ArrowIPCBatch)
+	if !ok {
+		return errArrowIPC
+	}
+	var changed uint64
+	if stream.RowCount() > 0 {
+		processedRows = 0
+		changed = 1
+	}
+	encoded := encodeStateChangeReplyChanged(changed)
+	buffer = append(buffer[:0], encoded...)
+	return int32(len(buffer))
+}
+
+// nervix_update_state_rows updates matched rows of a declared state table on the live branch
+// instance between callbacks.
+//
+//export nervix_update_state_rows
+func nervixUpdateStateRows(ptr int32, size int32) int32 {
+	if !initialized {
+		return errNotInitialized
+	}
+	data, code := readBufferRange(ptr, size)
+	if code != success {
+		return code
+	}
+	request, ok := decodeStateUpdateRequest(data)
+	if !ok {
+		setGlobalError("invalid state update request")
+		return errEnvelope
+	}
+	if request.Table != "progress" {
+		encoded := encodeStateChangeReplyRefused("state table '" + request.Table + "' does not accept UPDATE")
+		buffer = append(buffer[:0], encoded...)
+		return int32(len(buffer))
+	}
+	newStream, ok := tinyipc.ParseStream(request.NewArrowIPCBatch)
+	if !ok {
+		return errArrowIPC
+	}
+	newValue, found := newStream.FirstUint64Value()
+	var changed uint64
+	if found {
+		processedRows = newValue
+		changed = 1
+	}
+	encoded := encodeStateChangeReplyChanged(changed)
+	buffer = append(buffer[:0], encoded...)
+	return int32(len(buffer))
+}
+
 func setGlobalError(reason string) {
 	globalError = append(globalError[:0], []byte(reason)...)
 }

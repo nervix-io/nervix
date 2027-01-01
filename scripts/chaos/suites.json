@@ -1407,6 +1407,13 @@
           "run": ["wasm-reset-owner-loss"]
         },
         {
+          "id": "wasm-state-delete",
+          "shard": 3,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of State Tables 08: DELETE WASM PROCESSOR ... STATE clears one branch under MODE NO ACK and retrying load with REQUIRED WAIT without losing, duplicating, or refusing any message",
+          "run": ["wasm-state-delete"]
+        },
+        {
           "id": "wasm-change-before-failover",
           "shard": 3,
           "budget_minutes": 12,

@@ -961,8 +961,8 @@ tags = [
   "@kafka_start_generation",
   "@kafka_start_generation_restore",
   "@kafka_allowance_rebalance",
-  "@wasm_reset_authority_recovery",
-  "@wasm_reset_publication_failure",
+  "@wasm_guest_state_reset",
+  "@wasm_state_changes_outline",
   "@client_wire_pause_leadership",
   "@client_wire_pause_lapsed_publication",
   "@client_wire_pause_adopted_drain_timeout",
@@ -5283,10 +5283,6 @@ path = "src/application/transaction.rs"
 workloads = [
   "scenario.command-orphaned-pause",
   "stress.command-orphaned-pause",
-  "scenario.wasm-reset-authority-recovery",
-  "stress.wasm-reset-authority-recovery",
-  "scenario.wasm-reset-publication-failure",
-  "stress.wasm-reset-publication-failure",
   "scenario.command-transaction-retention",
   "stress.command-transaction-retention",
   "scenario.command-transaction-retention-recovery",
@@ -6052,8 +6048,8 @@ workloads = [
 gap = "The tracked lock holding the coordinator's end of guest state resets is taken once, as the node's one coordinator attaches while the node starts. No other path takes it, so it has no order with another tracked lock. The request channel and each branch's waiting flag are async primitives and atomics outside Deloxide."
 path = "src/runtime/wasm_guest_state_reset.rs"
 workloads = [
-  "scenario.wasm-reset-authority-recovery",
-  "stress.wasm-reset-authority-recovery",
+  "scenario.wasm-guest-state-reset",
+  "stress.wasm-guest-state-reset",
 ]
 
 [[owner]]
@@ -7130,43 +7126,43 @@ selections = [
   "deloxide-stress-restore",
 ]
 [[workload]]
-coverage = "Tracked transaction state and impact recording during branch reset application and recovery. Async gates, consensus/network waits and the test-owned fault maps are untracked."
+coverage = "Tracked coordinator and runtime state during guest-requested WASM branch state resets across one and three nodes. Async channels, consensus/network waits and per-branch atomics are untracked."
 examples = 2
 feature = "tests/features/runtime/wasm_state_reset.feature"
-id = "scenario.wasm-reset-authority-recovery"
-invariant = "Typed publication authority refusals leave the same reset applying until READY; replay advances no additional generation and sibling state survives."
+id = "scenario.wasm-guest-state-reset"
+invariant = "A guest-requested reset replaces only its own branch's state lifetime while its sibling branch keeps counting without interruption."
 invocation = "scenarios"
-scenario = "A branch reset survives authority refusals in both application attempts"
+scenario = "A WASM guest replaces the state lifetime of its own branch and leaves its sibling counting"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: Tracked transaction state and impact recording during branch reset application and recovery. Async gates, consensus/network waits and the test-owned fault maps are untracked."
+coverage = "Under scheduling stress: Tracked coordinator and runtime state during guest-requested WASM branch state resets across one and three nodes. Async channels, consensus/network waits and per-branch atomics are untracked."
 examples = 2
 feature = "tests/features/runtime/wasm_state_reset.feature"
-id = "stress.wasm-reset-authority-recovery"
-invariant = "Typed publication authority refusals leave the same reset applying until READY; replay advances no additional generation and sibling state survives."
+id = "stress.wasm-guest-state-reset"
+invariant = "A guest-requested reset replaces only its own branch's state lifetime while its sibling branch keeps counting without interruption."
 invocation = "stress-scenarios"
-scenario = "A branch reset survives authority refusals in both application attempts"
+scenario = "A WASM guest replaces the state lifetime of its own branch and leaves its sibling counting"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Tracked transaction state and impact recording during branch reset application and recovery. Async gates, consensus/network waits and the test-owned fault maps are untracked."
+coverage = "Tracked runtime and state-change coordination during DELETE and UPDATE on a WASM processor's guest-declared state table across one and three nodes. Async channels and Wasmtime execution are untracked."
 examples = 2
-feature = "tests/features/runtime/wasm_state_reset.feature"
-id = "scenario.wasm-reset-publication-failure"
-invariant = "Ordinary graph publications leave the reset fault pending; its delivered genuine failure remains retained after the condition is cleared and replayed exactly, and both branch lifetimes continue."
+feature = "tests/features/runtime/wasm_state_changes.feature"
+id = "scenario.wasm-state-changes"
+invariant = "Deleting and updating guest state rows changes only the matched branch between callbacks without touching its sibling or refusing incoming records."
 invocation = "scenarios"
-scenario = "A genuine reset publication failure retains its failed command outcome"
+scenario = "Deleting and updating guest state rows changes one branch without touching its sibling across <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: Tracked transaction state and impact recording during branch reset application and recovery. Async gates, consensus/network waits and the test-owned fault maps are untracked."
+coverage = "Under scheduling stress: Tracked runtime and state-change coordination during DELETE and UPDATE on a WASM processor's guest-declared state table across one and three nodes. Async channels and Wasmtime execution are untracked."
 examples = 2
-feature = "tests/features/runtime/wasm_state_reset.feature"
-id = "stress.wasm-reset-publication-failure"
-invariant = "Ordinary graph publications leave the reset fault pending; its delivered genuine failure remains retained after the condition is cleared and replayed exactly, and both branch lifetimes continue."
+feature = "tests/features/runtime/wasm_state_changes.feature"
+id = "stress.wasm-state-changes"
+invariant = "Deleting and updating guest state rows changes only the matched branch between callbacks without touching its sibling or refusing incoming records."
 invocation = "stress-scenarios"
-scenario = "A genuine reset publication failure retains its failed command outcome"
+scenario = "Deleting and updating guest state rows changes one branch without touching its sibling across <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]

@@ -87,7 +87,7 @@ pub(super) fn processor_reset_targets(
                 processor: processor.clone(),
             }));
         }
-        (Some(_), WasmStateResetScope::Branch(_) | WasmStateResetScope::AllBranches, None) => {}
+        (Some(_), WasmStateResetScope::Branch(_), None) => {}
         _ => {
             return Err(Report::new(WasmStateResetRuntimeError::InvalidScope {
                 processor: processor.clone(),

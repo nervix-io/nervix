@@ -99,6 +99,11 @@ module RubySuite
           NX::StateChangeFailure::INTERRUPTED => 3,
           NX::StateChangeFailure::REFUSED => 4,
           NX::StateChangeFailure::ASSIGNMENT_FAILED => 5,
+          NX::StateChangeFailure::GUEST_REFUSED => 6,
+          NX::StateChangeFailure::GUEST_TRAPPED => 7,
+          NX::StateChangeFailure::GUEST_LIMIT_EXCEEDED => 8,
+          NX::StateChangeFailure::GUEST_INVALID_REPLY => 9,
+          NX::StateChangeFailure::GUEST_FAILED => 10,
         },
         NX::SyncLevel => {
           NX::SyncLevel::DURABLE_TO_OWNER => 1,

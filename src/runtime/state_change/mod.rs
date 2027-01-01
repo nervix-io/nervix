@@ -29,6 +29,7 @@ pub(in crate::runtime) mod records;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 mod tables;
+pub(in crate::runtime) mod wasm;
 
 use std::future::Future;
 
@@ -36,9 +37,9 @@ use arrow_schema::FieldRef;
 use nervix_execution::Executor;
 use nervix_interconnect::state_change::{ConfirmedBranchTables, UnitTaskId};
 use nervix_models::{
-    BranchKeyPosition, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
+    BranchKeyPosition, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef, FieldName,
     InferencerName, ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName,
-    ResolvedParametrization, Unit,
+    ResolvedParametrization, SchemaField, Unit, WasmProcessorName,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc, watch},
@@ -60,6 +61,7 @@ use self::{
     moves::VisitedKeys,
     page::{ChangePage, PageCut},
     records::RelayRecordsChange,
+    wasm::WasmStateChange,
 };
 use super::{
     BranchKeyOrder, ProcessorUnitRead, RelayProcessorOperationTemplate, RelayUnitRef, Runtime,
@@ -158,6 +160,13 @@ pub(crate) enum ChangedTable {
         inferencer: InferencerName,
         change: RecordChange,
     },
+    /// One guest-declared state table of a WASM processor.
+    WasmTable {
+        processor: WasmProcessorName,
+        table: FieldName,
+        columns: Vec<SchemaField>,
+        change: RecordChange,
+    },
 }
 
 /// What becomes of the records a statement selects.
@@ -179,6 +188,9 @@ impl ChangedTable {
             Self::RelayRecord { relay, .. } => NodeRef::new(ModelKind::Relay, relay),
             Self::InferencerState { inferencer, .. } => {
                 NodeRef::new(ModelKind::Inferencer, inferencer)
+            }
+            Self::WasmTable { processor, .. } => {
+                NodeRef::new(ModelKind::WasmProcessor, processor)
             }
         }
     }
@@ -254,6 +266,14 @@ enum StateOwner {
         plan: InferencerStatePlan,
         change: RecordChange,
     },
+    /// The supervisor of a WASM processor's unit, whose branch tasks run live guest instances.
+    WasmProcessor {
+        reads: mpsc::Sender<ProcessorUnitRead>,
+        restore: watch::Receiver<UnitRestore>,
+        table: FieldName,
+        columns: Arc<Vec<SchemaField>>,
+        change: RecordChange,
+    },
 }
 
 impl StateOwner {
@@ -261,9 +281,9 @@ impl StateOwner {
     /// never does.
     async fn restored(&self) {
         let mut restore = match self {
-            Self::Deduplicator { restore, .. } | Self::Inferencer { restore, .. } => {
-                restore.clone()
-            }
+            Self::Deduplicator { restore, .. }
+            | Self::Inferencer { restore, .. }
+            | Self::WasmProcessor { restore, .. } => restore.clone(),
             // The unit of a relay has its rows before its task runs.
             Self::Relay { .. } => return,
         };
@@ -354,6 +374,23 @@ impl Runtime {
                         reads: task.reads.clone(),
                         restore: task.restore.clone(),
                         plan: plan.clone(),
+                        change: change.clone(),
+                    };
+                    (owner, task.change_turn.clone(), transition, order)
+                }
+                ChangedTable::WasmTable {
+                    table,
+                    columns,
+                    change,
+                    ..
+                } => {
+                    let unit_ref = NodeUnitRef::new(node.clone(), unit);
+                    let task = execution.node_tasks.get(&unit_ref)?;
+                    let owner = StateOwner::WasmProcessor {
+                        reads: task.reads.clone(),
+                        restore: task.restore.clone(),
+                        table: table.clone(),
+                        columns: Arc::new(columns.clone()),
                         change: change.clone(),
                     };
                     (owner, task.change_turn.clone(), transition, order)
@@ -547,6 +584,26 @@ impl StateChangeUnit {
                     visited,
                     reads,
                     plan,
+                    condition,
+                    change,
+                    stop,
+                }
+                .change(page)
+                .await
+            }
+            StateOwner::WasmProcessor {
+                reads,
+                table,
+                columns,
+                change,
+                ..
+            } => {
+                WasmStateChange {
+                    unit: self,
+                    visited,
+                    reads,
+                    table,
+                    columns,
                     condition,
                     change,
                     stop,

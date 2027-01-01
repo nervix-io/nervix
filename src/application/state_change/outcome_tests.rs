@@ -18,7 +18,9 @@ fn counts(examined: u64, changed: u64, rows: u64) -> StateChangeCounts {
 fn report(partitions: Vec<PartitionStateChange>) -> StateChangeReport {
     StateChangeReport {
         target: NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("seen_txns")),
-        table: StateTable::Section(ProcessorStateSection::Keys),
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Section(
+            ProcessorStateSection::Keys,
+        )),
         operation: StateChangeOperation::Delete,
         partitions,
         failed_branches: FailedBranchChanges::default(),
@@ -56,7 +58,7 @@ fn an_applied_change_completes_and_says_what_changed_in_all_and_in_each_partitio
 fn an_update_says_what_it_updated_and_which_values_it_could_not_compute() {
     let mut change = StateChangeReport {
         target: NodeRef::new(ModelKind::Relay, named::<ModelName>("profiles")),
-        table: StateTable::Record,
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Record),
         operation: StateChangeOperation::Update,
         ..report(vec![
             partition(0, counts(1, 1, 1), PartitionChangeOutcome::Applied),

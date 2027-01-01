@@ -345,3 +345,82 @@ fn bolero_reset_and_rejection_codes_preserve_typed_distinctions() {
             }
         });
 }
+
+#[test]
+fn bolero_state_change_messages_roundtrip_with_borrowed_slices() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(1024)
+        .for_each(|bytes| {
+            let mut values = WasmValues::new(bytes);
+            let delete_req = values.state_delete_request();
+            for original in [
+                delete_req,
+                StateDeleteRequest {
+                    table: "profiles".to_string(),
+                    arrow_ipc_batch: vec![],
+                },
+                StateDeleteRequest {
+                    table: "entries".to_string(),
+                    arrow_ipc_batch: vec![1, 2, 3, 4],
+                },
+            ] {
+                let encoded = original.encode();
+                assert_eq!(
+                    StateDeleteRequest::decode(&encoded).assured("valid delete request decodes"),
+                    original
+                );
+                let mut builder = FlatBufferBuilder::with_capacity(1);
+                original.encode_in(&mut builder);
+                assert_eq!(builder.finished_data(), encoded);
+            }
+
+            let update_req = values.state_update_request();
+            for original in [
+                update_req,
+                StateUpdateRequest {
+                    table: "profiles".to_string(),
+                    current_arrow_ipc_batch: vec![],
+                    new_arrow_ipc_batch: vec![],
+                },
+                StateUpdateRequest {
+                    table: "entries".to_string(),
+                    current_arrow_ipc_batch: vec![1, 2, 3],
+                    new_arrow_ipc_batch: vec![4, 5, 6, 7],
+                },
+            ] {
+                let encoded = original.encode();
+                assert_eq!(
+                    StateUpdateRequest::decode(&encoded).assured("valid update request decodes"),
+                    original
+                );
+                let mut builder = FlatBufferBuilder::with_capacity(1);
+                original.encode_in(&mut builder);
+                assert_eq!(builder.finished_data(), encoded);
+            }
+
+            let reply = values.state_change_reply();
+            for original in [
+                reply,
+                StateChangeReply::Changed { rows_changed: 0 },
+                StateChangeReply::Changed {
+                    rows_changed: u64::MAX,
+                },
+                StateChangeReply::Refused {
+                    reason: String::new(),
+                },
+                StateChangeReply::Refused {
+                    reason: "read-only table".to_string(),
+                },
+            ] {
+                let encoded = original.encode();
+                assert_eq!(
+                    StateChangeReply::decode(&encoded).assured("valid state change reply decodes"),
+                    original
+                );
+                let mut builder = FlatBufferBuilder::with_capacity(1);
+                original.encode_in(&mut builder);
+                assert_eq!(builder.finished_data(), encoded);
+            }
+        });
+}

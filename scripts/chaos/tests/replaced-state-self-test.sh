@@ -184,6 +184,7 @@ UPLOAD RESOURCE running_model VERSION '/chaos-resource';
 UPLOAD RESOURCE running_model VERSION '/chaos-resource';
 CREATE RESOURCE counter_guest;
 UPLOAD RESOURCE counter_guest VERSION '/chaos-resource';
+UPLOAD RESOURCE counter_guest VERSION '/chaos-resource';
 RESOURCES
     for file in onnx/models/running_sum.onnx wasm/processors/branch-counter.wat; do
         cmp -s "${chaos_dir}/fixtures/${file}" "${tmp_dir}/fixtures/${file}" \
@@ -219,7 +220,7 @@ ALTER SCHEMA reverted_reading DROP FIELD note;
 COMMIT;
 ALTER DEDUPLICATOR rekeyed_deduplicator SET DEDUPLICATE ON SCHEMA reading_slot SET slot = input.sequence % 3;
 REBIND RESOURCE running_model TO VERSION 2 FOR INFERENCER rebound_inferencer;
-RESET WASM PROCESSOR reset_guest STATE FOR ALL BRANCHES;
+REBIND RESOURCE counter_guest TO VERSION 2 FOR WASM PROCESSOR reset_guest;
 CHANGES
     exit 0
 ) || exit 1

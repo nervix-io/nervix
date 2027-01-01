@@ -356,6 +356,7 @@ fn completion_leads_through_a_delete_and_leaks_no_clause_of_a_read() {
             "RELAY",
             "REORDERER",
             "USER",
+            "WASM PROCESSOR",
             "WINDOW PROCESSOR",
         ],
         "\"DELETE \""
@@ -368,9 +369,80 @@ fn completion_leads_through_a_delete_and_leaks_no_clause_of_a_read() {
             "INFERENCER",
             "RELAY",
             "REORDERER",
+            "WASM PROCESSOR",
             "WINDOW PROCESSOR",
         ],
         "\"UPDATE \""
+    );
+}
+
+#[test]
+fn a_wasm_processor_change_parses_and_completes_like_other_state_tables() {
+    let delete = parsed(
+        "DELETE WASM PROCESSOR scorer STATE profiles WHERE branch.user_id = 102 CANCEL AFTER 5s;",
+    );
+    assert_eq!(
+        delete.target,
+        StateTableTarget::Processor(StateInspectedProcessor::WasmProcessor(
+            nervix_models::WasmProcessorName::parse("scorer").assured("the fixture name is valid")
+        ))
+    );
+    assert_eq!(delete.table.as_str(), "profiles");
+    assert_eq!(delete.change, StateRowChange::Delete);
+    assert_eq!(delete.cancel_after, Some(Duration::from_secs(5)));
+
+    let update = parsed(
+        "UPDATE WASM PROCESSOR scorer STATE profiles SET risk_tier = 'low', score = state.score + \
+         1 WHERE branch.user_id = 102;",
+    );
+    assert_eq!(
+        update.target,
+        StateTableTarget::Processor(StateInspectedProcessor::WasmProcessor(
+            nervix_models::WasmProcessorName::parse("scorer").assured("the fixture name is valid")
+        ))
+    );
+    assert_eq!(update.table.as_str(), "profiles");
+    assert_eq!(
+        assigned(&update),
+        [
+            ("risk_tier".to_string(), "'low'".to_string()),
+            ("score".to_string(), "state.score + 1".to_string()),
+        ]
+    );
+    assert!(update.where_clause.is_some());
+    assert_eq!(update.cancel_after, None);
+
+    assert_eq!(
+        suggest_statement("DELETE WASM PROCESSOR ", "DELETE WASM PROCESSOR ".len()),
+        ["ref:wasm_processor"]
+    );
+    assert_eq!(
+        suggest_statement(
+            "DELETE WASM PROCESSOR scorer STATE ",
+            "DELETE WASM PROCESSOR scorer STATE ".len()
+        ),
+        ["ref:state_table"]
+    );
+    assert_eq!(
+        suggest_statement(
+            "UPDATE WASM PROCESSOR scorer STATE ",
+            "UPDATE WASM PROCESSOR scorer STATE ".len()
+        ),
+        ["ref:state_table"]
+    );
+    assert_eq!(
+        suggest_statement(
+            "UPDATE WASM PROCESSOR scorer STATE profiles ",
+            "UPDATE WASM PROCESSOR scorer STATE profiles ".len()
+        ),
+        ["SET"]
+    );
+    assert_eq!(
+        suggest_statement(
+            "UPDATE WASM PROCESSOR scorer STATE profiles SET ",
+            "UPDATE WASM PROCESSOR scorer STATE profiles SET ".len()
+        ),
+        ["set_assignments"]
     );
 }
 

@@ -324,7 +324,7 @@ Only the bound domain's replicated configuration effects may be queued:
 
 - model `CREATE`, supported model `ALTER`, and model `DROP` statements;
 - `REBIND RESOURCE`, as one atomic model-mutation batch;
-- `CREATE RESOURCE`, `SET LABELS ON RESOURCE`, and `RESET WASM PROCESSOR ... STATE`.
+- `CREATE RESOURCE` and `SET LABELS ON RESOURCE`.
 
 `START` and `STOP` switch the domain's processing on and off and change none of its configuration,
 so they never run inside a transaction. Queuing either is refused at once with
@@ -839,10 +839,8 @@ reference resumes the same generation and starts the branches that have not star
 start another lifetime. Restart, leadership change, and owner recovery read the published phase and
 follow the same path. Offline replicas catch up under the new generation, and a stale former owner,
 replica, or handoff preparation cannot reinstall bytes from the generation that was replaced. This
-one operation serves every trigger: the `RESET WASM PROCESSOR ... STATE` statement, which a
-transaction records as an ordered effect rather than a model mutation, a guest's request for a new
-lifetime of its own branch, and `ON REJECTED STATE RESET`. See [Coordinated
-Reset](./wasm-state.md#coordinated-reset).
+one operation serves both internal triggers: a guest's request for a new lifetime of its own
+branch, and `ON REJECTED STATE RESET`. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
 
 ## Starting A Domain
 

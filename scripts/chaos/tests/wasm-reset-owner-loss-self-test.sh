@@ -71,16 +71,27 @@ jq -e -s 'all(.[]; .sequence < 32)' "$(replica_loss_fixture_file ack counted_8)"
 
 # --- The resets and the takeover -----------------------------------------------------------------
 
-replica_loss_cli() { printf '%s\n' "$1" >>"${tmp_dir}/commands.txt"; }
-reset_owner_loss_reset "${case_dir}" || fail 'the resets were not asked for'
-[[ "$(<"${tmp_dir}/commands.txt")" == "RESET WASM PROCESSOR replica_loss_counter STATE FOR BRANCH KEY { branch_name = 'no_ack-a' };
-RESET WASM PROCESSOR replica_loss_counter STATE FOR BRANCH KEY { branch_name = 'ack-a' };" ]] \
-    || fail "the resets do not name one branch of each source: $(<"${tmp_dir}/commands.txt")"
+burst_load_produce() {
+    printf '%s %s %s\n' "$1" "$2" "$(cat "$3")" >>"${tmp_dir}/triggers.txt"
+}
+wait_for() { shift 2; "$@"; }
+replica_loss_cli() {
+    printf '%s\n' "$1" >>"${tmp_dir}/commands.txt"
+    printf '{"outcome":"table","rows":1}\n'
+}
+reset_owner_loss_reset "${case_dir}" || fail 'the guest-requested resets did not run'
+[[ "$(<"${tmp_dir}/commands.txt")" == "SHOW WASM PROCESSOR replica_loss_counter STATE header WHERE branch.branch_name = 'no_ack-a' AND state.generation >= 2 FORMAT JSON;
+SHOW WASM PROCESSOR replica_loss_counter STATE header WHERE branch.branch_name = 'ack-a' AND state.generation >= 2 FORMAT JSON;" ]] \
+    || fail "the resets do not check generation advancement for one branch of each source: $(<"${tmp_dir}/commands.txt")"
+grep -Fq '"branch_name":"no_ack-a"' "${tmp_dir}/triggers.txt" \
+    && grep -Fq '"branch_name":"ack-a"' "${tmp_dir}/triggers.txt" \
+    && grep -Fq '"content":"__guest_reset__"' "${tmp_dir}/triggers.txt" \
+    || fail "the guest reset triggers were not produced for both branches: $(<"${tmp_dir}/triggers.txt")"
 replica_loss_cli() { return 1; }
 if reset_owner_loss_reset "${case_dir}" 2>"${tmp_dir}/refused.txt"; then
-    fail 'a refused reset was accepted'
+    fail 'an unadvanced guest reset was accepted'
 fi
-grep -Fq 'the reset of no_ack-a was refused' "${tmp_dir}/refused.txt" || fail 'a refused reset is not named'
+grep -Fq 'the guest-requested reset of no_ack-a did not advance generation' "${tmp_dir}/refused.txt" || fail 'a failed guest reset is not named'
 
 replica_loss_cli() { printf '%s\n' 'wasm processor: replica_loss_counter' 'owner: node-3' 'replicas: -'; }
 reset_owner_loss_promoted node-3 "${tmp_dir}/promoted.txt" || fail 'the server that took over was not recognized'

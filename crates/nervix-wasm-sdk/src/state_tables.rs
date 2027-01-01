@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
-use arrow_ipc::writer::StreamWriter;
+use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
 use arrow_schema::{Field, Schema};
 use error_stack::{Report, Result};
 use nervix_wasm_protocol::{
-    MAX_STATE_SCAN_POSITION_BYTES, ProcessorField, ProcessorSchema, StateScanReply,
-    StateTableDeclaration, StateTablesDeclaration,
+    MAX_STATE_SCAN_POSITION_BYTES, ProcessorField, ProcessorSchema, StateChangeReply,
+    StateScanReply, StateTableDeclaration, StateTablesDeclaration,
 };
 
 use crate::{envelope::ProcessorTypeArrow as _, error::GuestError};
@@ -188,6 +188,38 @@ impl StateScanBatch {
     pub(crate) fn encode(self) -> Vec<u8> {
         self.reply.encode()
     }
+}
+
+/// Outcome returned by [`crate::Processor::delete_state_rows`] and
+/// [`crate::Processor::update_state_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateChangeOutcome {
+    /// The processor applied the change and reports how many rows it changed.
+    Changed(u64),
+    /// The processor refused the change, leaving branch state unchanged and without latching error
+    /// state.
+    Refused(String),
+}
+
+impl StateChangeOutcome {
+    pub(crate) fn into_reply(self) -> StateChangeReply {
+        match self {
+            Self::Changed(rows_changed) => StateChangeReply::Changed { rows_changed },
+            Self::Refused(reason) => StateChangeReply::Refused { reason },
+        }
+    }
+}
+
+/// Decodes an Arrow IPC stream carried by a state-change request into record batches.
+pub(crate) fn decode_ipc_batches(bytes: &[u8]) -> Result<Vec<RecordBatch>, GuestError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reader = StreamReader::try_new(bytes, None)
+        .map_err(|source| Report::new(GuestError::ArrowIpc(source)))?;
+    reader
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|source| Report::new(GuestError::ArrowIpc(source)))
 }
 
 #[cfg(test)]

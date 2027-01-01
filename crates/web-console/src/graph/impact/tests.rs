@@ -1,6 +1,6 @@
 use nervix_models::{
     ActualExecutionStepImpact, ActualQuiescence, AttributedGateBoundary, AttributedImpactNode,
-    BranchKeyFingerprint, CanonicalImpactSet, ConfigurationImpact, ForceFlushImpact,
+    CanonicalImpactSet, ConfigurationImpact, ForceFlushImpact,
     ImpactGateBoundary, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
     ImpactTopologyEdge, ModelName, PlannedExecutionStepImpact, QuiesceSubgraph, RelayName,
     ResourceBindingImpact, ResourceCatalogImpact, TransactionOperation, TransactionPosition,
@@ -1086,14 +1086,9 @@ fn every_role_is_attached_to_the_item_it_names() {
 #[test]
 fn explicit_branch_coverage_is_kept_on_every_role() {
     let parametrizer: ParametrizerName = named("by_tenant");
-    let keys = BranchCoverage::selected(
-        parametrizer.clone(),
-        [
-            BranchKeyFingerprint::new([1; 32]),
-            BranchKeyFingerprint::new([2; 32]),
-        ],
-    )
-    .expect("two keys select branches");
+    let keys = BranchCoverage::AllOfParametrizer {
+        parametrizer: parametrizer.clone(),
+    };
     let relay = ImpactNodeCoverage::execution(node(ModelKind::Relay, "orders"), keys.clone());
     let step = planned_step(
         range(1, 1),

@@ -14,7 +14,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{ExecutionStepImpactReport, TransactionOperationNumber, TransactionPreviewIdentity};
-use crate::{ChangeDependencies, DomainWrites, Model, NodeUnitRef, RelayName, ResourceName};
+use crate::{ChangeDependencies, DomainWrites, Model, RelayName, ResourceName};
 
 /// One exact Model transition captured by commit admission.
 #[derive(
@@ -65,12 +65,6 @@ pub enum TransactionCommitStepKind {
     EditResourceLabels {
         resource: ResourceName,
         labels: crate::EntityLabels,
-    },
-    ResetWasmState {
-        reset: Box<crate::ResetWasmState>,
-        request: crate::CommandExecutionReference,
-        /// The units whose guest state the step resets.
-        units: Vec<NodeUnitRef>,
     },
 }
 

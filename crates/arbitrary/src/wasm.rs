@@ -15,8 +15,8 @@ use nervix_models::{DecimalType, DecimalValue};
 use nervix_wasm_protocol::{
     AckSidecar, AckToken, AckTokenSet, BranchInit, DecimalDigits, Envelope, GuestSnapshot,
     MessageErrorSet, NackSet, OutputColumnRef, OutputRow, ProcessorField, ProcessorSchema,
-    ProcessorType, RoutedOutput, StateScanReply, StateScanRequest, StateTableDeclaration,
-    StateTablesDeclaration,
+    ProcessorType, RoutedOutput, StateChangeReply, StateDeleteRequest, StateScanReply,
+    StateScanRequest, StateTableDeclaration, StateTablesDeclaration, StateUpdateRequest,
 };
 
 use crate::{Arbitrary, Domain, Entropy};
@@ -272,6 +272,36 @@ impl<'a> WasmValues<'a> {
         StateScanReply {
             arrow_ipc_batch: self.bytes(),
             next_position,
+        }
+    }
+
+    /// A guest state-table delete request.
+    pub fn state_delete_request(&mut self) -> StateDeleteRequest {
+        StateDeleteRequest {
+            table: self.arbitrary.name_text(),
+            arrow_ipc_batch: self.bytes(),
+        }
+    }
+
+    /// A guest state-table update request.
+    pub fn state_update_request(&mut self) -> StateUpdateRequest {
+        StateUpdateRequest {
+            table: self.arbitrary.name_text(),
+            current_arrow_ipc_batch: self.bytes(),
+            new_arrow_ipc_batch: self.bytes(),
+        }
+    }
+
+    /// A guest state-table change reply.
+    pub fn state_change_reply(&mut self) -> StateChangeReply {
+        if self.entropy().flag() {
+            StateChangeReply::Refused {
+                reason: self.arbitrary.string(),
+            }
+        } else {
+            StateChangeReply::Changed {
+                rows_changed: self.entropy().any_u64(),
+            }
         }
     }
 }

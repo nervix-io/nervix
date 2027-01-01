@@ -345,10 +345,7 @@ impl ImpactItem {
             self.branches_before.as_ref()
         };
         match coverage {
-            Some(
-                BranchCoverage::AllOfParametrizer { parametrizer }
-                | BranchCoverage::Selected { parametrizer, .. },
-            ) => Some(parametrizer.clone()),
+            Some(BranchCoverage::AllOfParametrizer { parametrizer }) => Some(parametrizer.clone()),
             Some(BranchCoverage::All | BranchCoverage::Unparametrized) | None => None,
         }
     }

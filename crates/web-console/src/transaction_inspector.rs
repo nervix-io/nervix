@@ -855,9 +855,6 @@ fn operation_label(operation: &OperationImpactReport) -> String {
         TransactionOperation::RebindResource { resource, .. } => {
             format!("REBIND RESOURCE {resource}")
         }
-        TransactionOperation::ResetWasmState { processor, .. } => {
-            format!("RESET WASM PROCESSOR {processor}")
-        }
     }
 }
 
@@ -1702,8 +1699,6 @@ mod tests {
         );
         let resource =
             ResourceName::parse("inspected_bundle").assured("the test resource name is valid");
-        let processor =
-            WasmProcessorName::parse("inspected_guest").assured("the test processor name is valid");
         let mut report = inspected.report.operations()[0].clone();
         for (operation, expected) in [
             (
@@ -1742,10 +1737,6 @@ mod tests {
                     version: 3,
                 },
                 "REBIND RESOURCE inspected_bundle",
-            ),
-            (
-                TransactionOperation::ResetWasmState { domain, processor },
-                "RESET WASM PROCESSOR inspected_guest",
             ),
         ] {
             report.operation = operation;

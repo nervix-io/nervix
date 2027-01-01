@@ -234,7 +234,7 @@ impl SessionServiceImpl {
         }
         let mut report = StateChangeReport {
             target: change.target.node_ref(),
-            table: change.table,
+            table: change.table.clone(),
             operation: change.row_change.operation(),
             partitions: Vec::with_capacity(tallies.len()),
             failed_branches: FailedBranchChanges::default(),
