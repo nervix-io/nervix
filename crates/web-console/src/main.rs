@@ -90,6 +90,7 @@ mod request_handoff;
 mod resource_upload;
 mod tab_restoration;
 mod transaction_inspector;
+mod users_panel;
 
 use backup_dialog::{
     BackupCommand, BackupDialog, BackupMenuButton, BackupSignals, ConsoleHandles,
@@ -114,6 +115,11 @@ use tab_restoration::{
     AfterFailure, RestorationFailure, RestorationPause, RestorationWait, TabRestoration,
 };
 use transaction_inspector::{InspectorSignals, TransactionInspector};
+use users_panel::{
+    UsersCommandPurpose, UsersPanel,
+    draft::{ReplUserEffect, classify_repl_user_mutation},
+    state::UsersSignals,
+};
 
 const RUNTIME_VERSION_LABEL: &str = concat!("nervix runtime v", env!("CARGO_PKG_VERSION"));
 /// How long typing must pause before the REPL asks the server for completions, so a burst of
@@ -219,6 +225,7 @@ impl WebConsoleSession {
 
 #[derive(Clone, Copy)]
 struct WebConsoleSignals {
+    input: RwSignal<String>,
     terminal_lines: RwSignal<TermLineHistory>,
     suggestions: RwSignal<Vec<WireSuggestion>>,
     suggestion_status: RwSignal<Option<SuggestionStatus>>,
@@ -250,8 +257,10 @@ struct WebConsoleSignals {
     domains_loaded: RwSignal<bool>,
     credentials: Credentials,
     auth_error: RwSignal<Option<String>>,
+    auth_recovery_reference: RwSignal<Option<CommandExecutionReference>>,
     session_generation: RwSignal<u64>,
     create: CreateSignals,
+    users: UsersSignals,
     selected_resource: RwSignal<Option<String>>,
     upload_status: RwSignal<UploadStatus>,
     backups: BackupSignals,
@@ -358,9 +367,13 @@ impl WebConsoleSignals {
         opening
     }
 
-    /// A replacement credential starts a separate view of the cluster. No tab, suggestion, or
-    /// observed graph from the previous identity may remain visible to the new session.
+    /// A replacement credential starts a separate view of the cluster. No tab, suggestion,
+    /// transient secret, or observed graph from the previous identity may remain visible to the
+    /// new session.
     fn clear_authenticated_view(self) {
+        self.input.update(|text| {
+            zeroize::Zeroize::zeroize(text);
+        });
         self.active_domain.set(None);
         self.clock_display.set(ClockDisplay::NoDomain);
         self.transaction_status.set(None);
@@ -377,7 +390,8 @@ impl WebConsoleSignals {
         self.suggestion_query.set(None);
         self.suggestion_continuation.set(None);
         self.terminal_lines.set(TermLineHistory::default());
-        self.create.connection_lost();
+        self.create.clear_for_sign_out();
+        self.users.clear_for_sign_out();
         self.selected_resource.set(None);
         self.upload_status.set(UploadStatus::Idle);
         self.backups.clear();
@@ -724,6 +738,8 @@ enum CommandPurpose {
     EntityLabels { sequence: u64 },
     /// The REPL prints a `BACKUP`'s outcome, and the backup dialog downloads its archive.
     Backup(BackupCommand),
+    /// The cluster-level Users panel reads directory/detail views or runs a lifecycle action.
+    Users(UsersCommandPurpose),
 }
 
 impl ConsoleRequest {
@@ -1484,13 +1500,16 @@ impl SessionRequests {
 
     /// Drops every held request, because the session they were issued for is over.
     fn clear_held(&mut self) {
-        self.held.clear();
+        for mut request in std::mem::take(&mut self.held).into_values() {
+            zeroize_command_secret(&mut request);
+        }
         self.command_retries.clear();
         self.replay_waits_for_opening = None;
         self.unconfirmed_commands = None;
         self.forget_owed_attach();
         let connection_held = std::mem::take(&mut self.connection_held);
-        for held in connection_held.into_values() {
+        for mut held in connection_held.into_values() {
+            zeroize_command_secret(&mut held.request);
             let request = held.request;
             self.supersede_lookup(&request);
             if let ConsoleRequest::AttachTransaction(_) = request {
@@ -1970,8 +1989,10 @@ fn App() -> impl IntoView {
     let credentials = Credentials::new(web_console_auth_token_from_location());
     let auth_token = credentials.token();
     let auth_error = RwSignal::new(None::<String>);
+    let auth_recovery_reference = RwSignal::new(None::<CommandExecutionReference>);
     let session_generation = RwSignal::new(0_u64);
     let create = CreateSignals::new();
+    let users = UsersSignals::new();
     let selected_resource = RwSignal::new(None::<String>);
     let upload_status = RwSignal::new(UploadStatus::Idle);
     let leader = LeaderWatch::new(web_console_http_base_url());
@@ -1987,6 +2008,7 @@ fn App() -> impl IntoView {
         boxed_session_storage(),
     );
     let signals = WebConsoleSignals {
+        input,
         terminal_lines,
         suggestions,
         suggestion_status,
@@ -2008,8 +2030,10 @@ fn App() -> impl IntoView {
         domains_loaded,
         credentials,
         auth_error,
+        auth_recovery_reference,
         session_generation,
         create,
+        users,
         selected_resource,
         upload_status,
         backups,
@@ -2485,7 +2509,8 @@ fn App() -> impl IntoView {
     });
     let known_label_targets = Signal::derive(move || {
         let entities = active_entities();
-        domains.with(|domains| label_target_choices(entities, domains))
+        let known_users = users.known_user_names();
+        domains.with(|domains| label_target_choices(entities, domains, &known_users))
     });
     let submit_create = move |submission: CreateSubmission, attempt: u64, draft_revision: u64| {
         let CreateSubmission {
@@ -2523,7 +2548,12 @@ fn App() -> impl IntoView {
             when=move || auth_token.get().is_some()
             fallback=move || {
                 view! {
-                    <AuthPanel credentials=credentials auth_error=auth_error />
+                    <AuthPanel
+                        credentials=credentials
+                        auth_error=auth_error
+                        auth_recovery_reference=auth_recovery_reference
+                        last_self_password_change=users.last_self_password_change
+                    />
                 }
             }
         >
@@ -2539,6 +2569,11 @@ fn App() -> impl IntoView {
                     transaction_status=transaction_status
                     inspector=inspector
                     create=create
+                    users=users
+                    credentials=credentials
+                    auth_error=auth_error
+                    auth_recovery_reference=auth_recovery_reference
+                    request_tx=web_console_session.request_tx
                     backups=backups
                     open_labels=open_labels
                 />
@@ -2551,17 +2586,33 @@ fn App() -> impl IntoView {
                             request_tx=web_console_session.request_tx
                             run_command=run_command
                         />
-                        <GraphPanel
-                            active_domain=active_domain
-                            domains=domains
-                            websocket_state=web_console_session.state
-                            pacing=web_console_session.pacing
-                            domain=active_graph
-                            run_command=run_command
-                            create=create
-                            open_endpoint_pause=open_endpoint_pause
-                            open_labels=open_labels
-                        />
+                        <Show
+                            when=move || users.open.get()
+                            fallback=move || view! {
+                                <GraphPanel
+                                    active_domain=active_domain
+                                    domains=domains
+                                    websocket_state=web_console_session.state
+                                    pacing=web_console_session.pacing
+                                    domain=active_graph
+                                    run_command=run_command
+                                    create=create
+                                    open_endpoint_pause=open_endpoint_pause
+                                    open_labels=open_labels
+                                />
+                            }
+                        >
+                            <UsersPanel
+                                users=users
+                                create=create
+                                active_domain=active_domain
+                                websocket_state=web_console_session.state
+                                transaction_status=transaction_status
+                                request_tx=web_console_session.request_tx
+                                terminal_lines=terminal_lines
+                                open_labels=open_labels
+                            />
+                        </Show>
                         <ReplPanel
                             domain=active_domain_name
                             input=input
@@ -2865,22 +2916,36 @@ fn reread_saved_labels(signals: WebConsoleSignals, requests: &mut SessionRequest
     let Some(target) = signals.create.label_edit_saved() else {
         return;
     };
+    let is_user = matches!(
+        target.entity(),
+        EntityLabelTarget::Administrative(AdministrativeLabelTarget::User(_))
+    );
     let sequence = signals.create.begin_label_read(target.clone());
     let issued = requests.issue(label_read_request(&target, sequence));
     requests.hold_again(issued);
+    if is_user {
+        enqueue_users_requests(requests, signals.users.prepare_refresh_if_open());
+    }
 }
 
-/// The entities the label editor offers by name: the cluster's domains and the selected domain's
-/// Models and resources. Users are named by the operator, since the console lists none.
+/// The entities the label editor offers by name: the cluster's domains, loaded cluster users, and
+/// the selected domain's Models and resources.
 fn label_target_choices(
     entities: Vec<EntityView>,
     domains: &[DomainView],
+    users: &[nervix_models::UserName],
 ) -> Vec<KnownLabelTarget> {
     let mut known = Vec::new();
     for domain in domains {
         known.push(KnownLabelTarget {
             kind: LabelTargetKind::Domain,
             name: domain.domain.to_string(),
+        });
+    }
+    for user in users {
+        known.push(KnownLabelTarget {
+            kind: LabelTargetKind::User,
+            name: user.as_str().to_string(),
         });
     }
     for entity in entities {
@@ -2893,7 +2958,12 @@ fn label_target_choices(
 }
 
 #[component]
-fn AuthPanel(credentials: Credentials, auth_error: RwSignal<Option<String>>) -> impl IntoView {
+fn AuthPanel(
+    credentials: Credentials,
+    auth_error: RwSignal<Option<String>>,
+    auth_recovery_reference: RwSignal<Option<CommandExecutionReference>>,
+    last_self_password_change: RwSignal<Option<nervix_models::UserName>>,
+) -> impl IntoView {
     let username = RwSignal::new("default".to_string());
     let password = RwSignal::new(String::new());
     let submit = move |event: ev::SubmitEvent| {
@@ -2909,6 +2979,8 @@ fn AuthPanel(credentials: Credentials, auth_error: RwSignal<Option<String>>) -> 
         zeroize::Zeroize::zeroize(&mut password_value);
         password.set(String::new());
         auth_error.set(None);
+        auth_recovery_reference.set(None);
+        last_self_password_change.set(None);
         credentials.sign_in(token);
     };
 
@@ -2939,6 +3011,19 @@ fn AuthPanel(credentials: Credentials, auth_error: RwSignal<Option<String>>) -> 
                 </label>
                 <Show when=move || auth_error.get().is_some() fallback=|| ()>
                     <p class="auth-error">{move || auth_error.get().unwrap_or_default()}</p>
+                </Show>
+                <Show when=move || auth_recovery_reference.get().is_some() fallback=|| ()>
+                    <div class="auth-recovery-box">
+                        <span class="auth-recovery-label">"Execution reference:"</span>
+                        <code class="auth-recovery-reference">
+                            {move || {
+                                auth_recovery_reference
+                                    .get()
+                                    .map(|reference| reference.as_str().to_string())
+                                    .unwrap_or_default()
+                            }}
+                        </code>
+                    </div>
                 </Show>
                 <button class="auth-submit" type="submit">"Connect"</button>
             </form>
@@ -3001,6 +3086,7 @@ async fn run_websocket_session(
             session_auth_token = next_auth_token.clone();
             redirected_url = None;
             if previous_was_authenticated {
+                requests.clear_held();
                 requests = SessionRequests::new(None);
                 queued.discard_waiting();
                 let own_console = web_console_http_base_url();
@@ -3547,12 +3633,14 @@ fn end_requests_of_connection(signals: WebConsoleSignals, requests: &mut Session
             .update(|terminal| terminal.extend(lost_update_lines(&query)));
     }
     signals.create.connection_lost();
+    signals.users.connection_lost();
 }
 
 fn authentication_ended_message(requests: &SessionRequests, signals: WebConsoleSignals) -> String {
     use std::fmt::Write as _;
 
     let mut message = "Authentication has ended. Sign in again.".to_string();
+    let mut first_reference: Option<CommandExecutionReference> = None;
     for (order, request) in &requests.held {
         let ConsoleRequest::Command { request, .. } = request else {
             continue;
@@ -3562,6 +3650,9 @@ fn authentication_ended_message(requests: &SessionRequests, signals: WebConsoleS
             .is_some_and(|last| *order <= last)
             || requests.command_retries.is_uncertain(*order)
         {
+            if first_reference.is_none() {
+                first_reference = Some(request.execution_reference.clone());
+            }
             write!(
                 message,
                 " Use execution reference {} to recover the command's outcome.",
@@ -3571,6 +3662,9 @@ fn authentication_ended_message(requests: &SessionRequests, signals: WebConsoleS
         }
     }
     if let Some(reference) = signals.backups.unanswered_restore() {
+        if first_reference.is_none() {
+            first_reference = Some(reference.clone());
+        }
         write!(
             message,
             " Use execution reference {reference} to recover the restore's outcome."
@@ -3587,7 +3681,33 @@ fn authentication_ended_message(requests: &SessionRequests, signals: WebConsoleS
         )
         .assured("formatting an upload identity into a string cannot fail");
     }
+    signals.auth_recovery_reference.set(first_reference.clone());
+    if first_reference.is_none()
+        && let Some(user) = signals.users.last_self_password_change.get_untracked()
+    {
+        return format!(
+            "Authentication has ended. Password for '{}' was changed. Sign in again with the new \
+             password.",
+            user.as_str()
+        );
+    }
     message
+}
+
+/// Overwrites any cleartext password carried by `request` once its lifetime ends.
+pub(crate) fn zeroize_command_secret(request: &mut ConsoleRequest) {
+    if let ConsoleRequest::Command { request, .. } = request
+        && nervix_plexus::user::contains_user_password(&request.query)
+    {
+        zeroize::Zeroize::zeroize(&mut request.query);
+    }
+}
+
+fn enqueue_users_requests(requests: &mut SessionRequests, prepared: Vec<ConsoleRequest>) {
+    for request in prepared {
+        let issued = requests.issue(request);
+        requests.hold_again(issued);
+    }
 }
 
 /// The terminal lines about the statement `query`, which updates state rows and whose connection
@@ -3668,7 +3788,7 @@ async fn send_admission(
         Admission::Held => true,
         Admission::Refused(refused) => {
             let RefusedRequest { request, refusal } = *refused;
-            let pause = fail_request(signals, request, refusal.to_string());
+            let pause = fail_request(signals, request, refusal.to_string(), false);
             requests.tab_pauses.extend(pause);
             true
         }
@@ -3695,7 +3815,7 @@ async fn send_message(
                     EncodingRefusal::Unsent(unsent) => {
                         requests.command_retries.finished(unsent.order);
                         let reason = format!("the request cannot be sent: {error:#}");
-                        let pause = fail_request(signals, unsent.request, reason);
+                        let pause = fail_request(signals, unsent.request, reason, false);
                         requests.tab_pauses.extend(pause);
                     }
                     EncodingRefusal::ReplayRetained { reference, create } => {
@@ -3987,6 +4107,9 @@ fn apply_leadership(
     state.set(ConsoleConnectionState::Connected);
     requests.confirm_leader();
     signals.leader.leader_named();
+    if !already_served && signals.users.open.get_untracked() {
+        enqueue_users_requests(requests, signals.users.prepare_refresh_all());
+    }
     SessionStep::LeaderConfirmed
 }
 
@@ -4162,13 +4285,19 @@ fn apply_reply(
     match (request, body) {
         (request, ReplyBody::Rejected(rejected)) => {
             requests.command_retries.finished(order);
-            let pause = fail_request(signals, request, rejected.message);
+            let pause = fail_request(signals, request, rejected.message, false);
             requests.tab_pauses.extend(pause);
             SessionStep::Continue
         }
         (request, ReplyBody::Cancelled(cancelled)) => {
             requests.command_retries.finished(order);
-            let pause = fail_request(signals, request, cancellation_reason(cancelled));
+            let after_admission = cancelled.stage == CancellationStage::AfterAdmission;
+            let pause = fail_request(
+                signals,
+                request,
+                cancellation_reason(cancelled),
+                after_admission,
+            );
             requests.tab_pauses.extend(pause);
             SessionStep::Continue
         }
@@ -4333,12 +4462,18 @@ fn apply_command_outcome(
         );
     }
     if let CommandDisposition::NotLeader(redirect) = &outcome.disposition {
-        if let CommandPurpose::Create(context) = &purpose
-            && redirect_console(redirect).is_some()
-        {
-            signals
-                .create
-                .queued_reconnect(context.attempt, context.draft_revision);
+        if redirect_console(redirect).is_some() {
+            match &purpose {
+                CommandPurpose::Create(context) => {
+                    signals
+                        .create
+                        .queued_reconnect(context.attempt, context.draft_revision);
+                }
+                CommandPurpose::Users(users_purpose) => {
+                    signals.users.mark_queued_reconnect(users_purpose);
+                }
+                _ => {}
+            }
         }
         let issued = IssuedRequest {
             order,
@@ -4349,6 +4484,11 @@ fn apply_command_outcome(
     if matches!(outcome.disposition, CommandDisposition::OutcomeUnknown(_))
         && !query_updates_state_rows(&request.query)
     {
+        if let CommandPurpose::Users(users_purpose) = &purpose {
+            signals
+                .users
+                .mark_uncertain(users_purpose, outcome.message.clone());
+        }
         let wait = requests.command_retries.wait(
             order,
             RetryCause::OutcomeUnknown,
@@ -4375,8 +4515,25 @@ fn apply_command_outcome(
     requests.command_retries.finished(order);
     // The leader answered, so the next refusal without one is worth a line of its own.
     requests.last_unresolved_redirect = None;
+    let mut query = request.query;
     match purpose {
-        CommandPurpose::Repl => show_command_outcome(signals, order, &request.query, outcome),
+        CommandPurpose::Repl => {
+            let disposition = outcome.disposition.clone();
+            show_command_outcome(signals, order, &query, outcome);
+            if matches!(
+                disposition,
+                CommandDisposition::Completed { .. } | CommandDisposition::Unchanged
+            ) && let ReplUserEffect::Mutated { password_changed } =
+                classify_repl_user_mutation(&query)
+            {
+                if let Some(changed) = password_changed
+                    && signals.users.current_user.get_untracked().as_ref() == Some(&changed)
+                {
+                    signals.users.last_self_password_change.set(Some(changed));
+                }
+                enqueue_users_requests(requests, signals.users.prepare_refresh_if_open());
+            }
+        }
         CommandPurpose::Create(context) => {
             show_create_outcome(
                 signals,
@@ -4408,8 +4565,18 @@ fn apply_command_outcome(
         }
         CommandPurpose::Backup(command) => {
             signals.backups.backup_outcome(&command, &outcome);
-            show_command_outcome(signals, order, &request.query, outcome);
+            show_command_outcome(signals, order, &query, outcome);
         }
+        CommandPurpose::Users(users_purpose) => {
+            let follow_ups =
+                signals
+                    .users
+                    .handle_outcome(users_purpose, outcome, signals.terminal_lines);
+            enqueue_users_requests(requests, follow_ups);
+        }
+    }
+    if nervix_plexus::user::contains_user_password(&query) {
+        zeroize::Zeroize::zeroize(&mut query);
     }
     SessionStep::Continue
 }
@@ -4452,10 +4619,16 @@ fn refuse_foreign_outcome(
     signals
         .terminal_lines
         .update(|lines| lines.push(TermLine::error(violation.to_string())));
-    if let CommandPurpose::Create(context) = &purpose {
-        signals
-            .create
-            .queued_reconnect(context.attempt, context.draft_revision);
+    match &purpose {
+        CommandPurpose::Create(context) => {
+            signals
+                .create
+                .queued_reconnect(context.attempt, context.draft_revision);
+        }
+        CommandPurpose::Users(users_purpose) => {
+            signals.users.mark_queued_reconnect(users_purpose);
+        }
+        _ => {}
     }
     requests.hold_unanswered(IssuedRequest {
         order,
@@ -4506,6 +4679,9 @@ fn show_create_outcome(
     }
     if context.kind == CreateKind::EntityLabels {
         reread_saved_labels(signals, requests);
+    }
+    if context.kind == CreateKind::User {
+        enqueue_users_requests(requests, signals.users.prepare_refresh_if_open());
     }
     if context.kind == CreateKind::Domain
         && let Some(domain) = context.created_domain
@@ -4804,9 +4980,11 @@ fn apply_unsubscribe_outcome(
 #[must_use = "the session loop times the pause of a tab that could not be restored"]
 fn fail_request(
     signals: WebConsoleSignals,
-    request: ConsoleRequest,
+    mut request: ConsoleRequest,
     reason: String,
+    after_admission: bool,
 ) -> Option<TabPause> {
+    zeroize_command_secret(&mut request);
     match request {
         ConsoleRequest::Command {
             purpose: CommandPurpose::Repl,
@@ -4865,6 +5043,17 @@ fn fail_request(
                 .terminal_lines
                 .update(|lines| lines.push(TermLine::error(reason.clone())));
             signals.backups.backup_refused(&command, reason);
+        }
+        ConsoleRequest::Command {
+            purpose: CommandPurpose::Users(users_purpose),
+            ..
+        } => {
+            signals.users.fail_request(
+                users_purpose,
+                reason,
+                after_admission,
+                signals.terminal_lines,
+            );
         }
         ConsoleRequest::SubscriptionStart { tab_id, origin, .. } => {
             let pause = fail_subscription_start(
@@ -5648,6 +5837,11 @@ fn Header(
     transaction_status: RwSignal<Option<TransactionStatus>>,
     inspector: InspectorSignals,
     create: CreateSignals,
+    users: UsersSignals,
+    credentials: Credentials,
+    auth_error: RwSignal<Option<String>>,
+    auth_recovery_reference: RwSignal<Option<CommandExecutionReference>>,
+    request_tx: RwSignal<Option<RequestSender>>,
     backups: BackupSignals,
     open_labels: Callback<LabelOpening>,
 ) -> impl IntoView {
@@ -5671,6 +5865,34 @@ fn Header(
             <span class="crumb">"console"</span>
             <div class="topbar-status">
                 <CreateMenu signals=create active_domain=active_domain />
+                <button
+                    id="users-panel-button"
+                    class="users-menu-button"
+                    class:active=move || users.open.get()
+                    type="button"
+                    aria-expanded=move || users.open.get().to_string()
+                    title="Open cluster user directory and account management"
+                    on:click=move |_| {
+                        if users.open.get_untracked() {
+                            users.close_panel();
+                        } else {
+                            users.open_panel(request_tx);
+                        }
+                    }
+                >
+                    <span>"Users"</span>
+                    <Show when=move || users.current_user.get().is_some() fallback=|| ()>
+                        <span class="users-menu-current">
+                            {move || {
+                                users
+                                    .current_user
+                                    .get()
+                                    .map(|name| name.as_str().to_string())
+                                    .unwrap_or_default()
+                            }}
+                        </span>
+                    </Show>
+                </button>
                 <button
                     id="labels-menu-button"
                     class="labels-menu-button"
@@ -5775,6 +5997,20 @@ fn Header(
                 />
                 <ClockStatus display=clock_display />
                 <span>{RUNTIME_VERSION_LABEL}</span>
+                <button
+                    id="sign-out-button"
+                    class="sign-out-button"
+                    type="button"
+                    title="Sign out of the web console and clear current session views"
+                    on:click=move |_| {
+                        auth_error.set(None);
+                        auth_recovery_reference.set(None);
+                        users.last_self_password_change.set(None);
+                        credentials.sign_out();
+                    }
+                >
+                    "Sign out"
+                </button>
                 <div class="menu-wrap">
                     <button
                         class="theme-button"
@@ -10330,6 +10566,7 @@ mod tests {
             None,
         );
         WebConsoleSignals {
+            input: RwSignal::new(String::new()),
             terminal_lines,
             suggestions: RwSignal::new(Vec::new()),
             suggestion_status: RwSignal::new(None),
@@ -10359,8 +10596,10 @@ mod tests {
             domains_loaded: RwSignal::new(true),
             credentials,
             auth_error: RwSignal::new(None),
+            auth_recovery_reference: RwSignal::new(None),
             session_generation: RwSignal::new(0),
             create: CreateSignals::new(),
+            users: UsersSignals::new(),
             selected_resource: RwSignal::new(None),
             upload_status: RwSignal::new(UploadStatus::Idle),
             backups,
@@ -12375,7 +12614,12 @@ mod tests {
                 let attach = ConsoleRequest::AttachTransaction(AttachTransactionRequest {
                     transaction_id: "transaction".to_string(),
                 });
-                let pause = fail_request(signals, attach, "the attach was rejected".to_string());
+                let pause = fail_request(
+                    signals,
+                    attach,
+                    "the attach was rejected".to_string(),
+                    false,
+                );
                 assert_eq!(pause, None, "only a tab's restoration takes a pause");
             },
         ];
@@ -12464,7 +12708,10 @@ mod tests {
                 }
             );
             let RefusedRequest { request, refusal } = *refused;
-            assert_eq!(fail_request(signals, request, refusal.to_string()), None);
+            assert_eq!(
+                fail_request(signals, request, refusal.to_string(), false),
+                None
+            );
             assert_eq!(
                 signals.terminal_lines.get_untracked().into_lines()[0]
                     .line
@@ -12478,7 +12725,10 @@ mod tests {
                 panic!("a completion request past the outstanding bound is refused");
             };
             let RefusedRequest { request, refusal } = *refused;
-            assert_eq!(fail_request(signals, request, refusal.to_string()), None);
+            assert_eq!(
+                fail_request(signals, request, refusal.to_string(), false),
+                None
+            );
             assert!(signals.suggestions.get_untracked().is_empty());
             assert_eq!(
                 signals.suggestion_status.get_untracked(),

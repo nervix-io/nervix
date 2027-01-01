@@ -6416,6 +6416,21 @@ test_target = "bin:nervix-web-console"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/web-console/src/users_panel/__fuzz__/users_panel__tests__bolero_users_panel_drafts_build_canonical_plexus_and_mask_secrets/corpus"
+domain_version = 1
+features = []
+id = "console-users-panel-drafts"
+invariant = "Users panel page sizes and keyset cursor stacks render canonical SHOW USERS statements that reparse exactly, and every lifecycle action and recovery draft reparses to its exact semantic user Statement, preserves any explicit execution reference, and keeps passwords absent from previews, presentations and Debug formatting."
+manifest = "Cargo.toml"
+max_input_bytes = 96
+package = "nervix-web-console"
+random_iterations = 256
+source = "crates/web-console/src/users_panel/tests.rs"
+test = "users_panel::tests::bolero_users_panel_drafts_build_canonical_plexus_and_mask_secrets"
+test_target = "bin:nervix-web-console"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/web-console/src/backup_dialog/tests/__fuzz__/backup_dialog__tests__properties__bolero_pending_backups_survive_a_reload/corpus"
 domain_version = 35
 features = []
