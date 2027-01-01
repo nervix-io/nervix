@@ -50,7 +50,7 @@ use nervix_primitives::sync::futures::Notified;
 use super::{
     emitter_buffer::EmitterHeldMessages, entity_gate::DomainDrainStatus,
     force_flush::ForceFlushCompletionObserver, local_drain::LocalDomainDrainStatus,
-    relay_channel::RelayAdmissionWait, task_status::TaskStatus, *,
+    task_status::TaskStatus, *,
 };
 use crate::runtime_drain_count::{DrainCount, DrainCountObserver};
 
@@ -324,7 +324,6 @@ pub(in crate::runtime) enum DrainRun {
 struct DomainDrainRegistration<'a> {
     owners: &'a DomainDrainOwners,
     counts: Vec<DrainCountObserver<'a>>,
-    consumer_releases: Vec<RelayAdmissionWait<'a, RelayRecordBatch>>,
     flush_completions: Option<ForceFlushCompletionObserver<'a>>,
 }
 
@@ -350,6 +349,7 @@ impl DomainDrainOwners {
         }
         for relay in &self.relays {
             counts.push(relay.transit().drain_count().observe());
+            counts.push(relay.shared().unread().observe());
         }
         if let Some(generators) = &self.generators {
             counts.push(generators.observe());
@@ -360,16 +360,9 @@ impl DomainDrainOwners {
         for confirmations in &self.emitter_confirmations {
             counts.push(confirmations.observe());
         }
-        let mut consumer_releases = Vec::new();
-        for relay in &self.relays {
-            let consumers = relay.consumers();
-            consumer_releases.push(consumers.attached_runtime_consumers.observe_releases());
-            consumer_releases.push(consumers.detached_runtime_consumers.observe_releases());
-        }
         DomainDrainRegistration {
             owners: self,
             counts,
-            consumer_releases,
             flush_completions: self
                 .flushes
                 .as_ref()
@@ -385,9 +378,6 @@ impl DomainDrainRegistration<'_> {
         let mut notifications = Vec::new();
         for count in &self.counts {
             notifications.push(count.signal().notified());
-        }
-        for releases in &self.consumer_releases {
-            notifications.push(releases.signal().notified());
         }
         if let Some(completions) = &self.flush_completions {
             notifications.push(completions.signal().notified());
@@ -407,9 +397,6 @@ impl DomainDrainRegistration<'_> {
     fn synchronize(&self) {
         for count in &self.counts {
             count.synchronize();
-        }
-        for releases in &self.consumer_releases {
-            releases.synchronize();
         }
     }
 }

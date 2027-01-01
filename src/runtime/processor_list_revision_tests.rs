@@ -20,7 +20,7 @@ use super::*;
 impl RepartitionedUnit {
     /// Starts the unit on the list its node stored, in the change of the count its template takes
     /// part in, or outside any.
-    async fn restart(&self, input: &RelayBroadcast<RelayRecordBatch>) -> RunningProcessor {
+    async fn restart(&self, input: &ProcessorFeed) -> RunningProcessor {
         if self.fixture.template.partition_transition.is_some() {
             return self.start(input).await;
         }
@@ -67,7 +67,7 @@ async fn a_unit_gives_the_list_of_another_change_its_next_revision() {
                 .await;
             let stored = unit.stored_list();
 
-            let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+            let input = unit.feed();
             let processor = unit.restart(&input).await;
             let list = processor.restored_lifecycle().await;
             let case = format!("stored during {stored_during:?}, started during {present:?}");
@@ -91,7 +91,7 @@ async fn a_unit_gives_the_list_of_another_change_its_next_revision() {
 async fn a_quiet_units_list_gets_a_new_revision_as_its_change_ends() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
     unit.store_crashed_unit(&tenant("gamma")).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let processor = unit.start(&input).await;
     let during = processor.present_list().await;
 
@@ -112,7 +112,7 @@ async fn a_units_list_gets_a_new_revision_as_its_branches_go_to_its_next_task() 
     let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
     unit.end_transition();
     unit.store_crashed_unit(&tenant("gamma")).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let former = unit.restart(&input).await;
     let before = former.restored_lifecycle().await;
 

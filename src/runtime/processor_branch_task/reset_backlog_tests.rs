@@ -84,7 +84,7 @@ impl CoveredUnit {
         let domain = domain("default");
         runtime.inner.relay_boundary_fanouts.insert(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, Self::relay()),
-            RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(capacity)),
+            RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(capacity)),
         );
         let processor = NodeRef::new(
             ModelKind::WasmProcessor,

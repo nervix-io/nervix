@@ -144,42 +144,10 @@ impl RowAcks {
         Self::unanswered(self.rows.len(), self.branch().cloned())
     }
 
-    /// Leaves the rows to such readers, once every consumer has them. No branch counts them from
-    /// here on or waits for their answer, but their sources do.
-    pub(crate) fn leave_to_readers(&mut self) {
-        for row in &mut self.rows {
-            row.leave_to_readers();
-        }
-        self.branch = RowsBranch::watched(self.branch().cloned());
-    }
-
-    /// Another share of every row's acknowledgement for whoever hands the rows to such readers.
-    /// The rows' sources wait for its answer, and no branch does.
-    pub(crate) fn attached_for_readers(&self) -> Self {
-        Self {
-            rows: self.rows.iter().map(AckSet::attached_for_readers).collect(),
-            branch: RowsBranch::watched(self.branch().cloned()),
-        }
-    }
-
-    /// Whether the rows are left to readers that keep no branch alive.
-    pub(crate) fn are_left_to_readers(&self) -> bool {
-        matches!(self.branch, RowsBranch::Watched(_))
-    }
-
     /// Counts the rows in the branch that takes them in, and in no other one.
     pub(crate) fn count_in(&mut self, branch: BranchHold) {
         self.leave_branch();
         self.branch = RowsBranch::Counted(branch);
-    }
-
-    /// Counts rows that were left to readers in their branch again, for a consumer that takes them
-    /// after all. They count as accepted, because rows left to readers do not keep where they came
-    /// from. For what the branch made by itself, its `TTL` then starts once more.
-    pub(crate) fn return_to_branch(&mut self) {
-        if let RowsBranch::Watched(branch) = &self.branch {
-            self.branch = RowsBranch::Counted(branch.carry_on(WorkOrigin::Accepted));
-        }
     }
 
     /// The hold that counts all these rows in their one branch.

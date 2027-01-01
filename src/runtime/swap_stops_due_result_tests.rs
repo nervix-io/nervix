@@ -152,8 +152,10 @@ impl RunningWindow {
             .with_ingested_at_watermarks(now);
         let batch = RelayRecordBatch::single(schema, None, row, source.clone())
             .assured("the row matches the schema of the relay");
-        let taken = relay_services(&self.runtime, &self.domain, "incoming")
-            .enqueue_owner_batch(&batch, Unit::SINGLE)
+        let services = relay_services(&self.runtime, &self.domain, "incoming");
+        let taken = self
+            .runtime
+            .ingest_stream_boundary_message(&self.domain, &named("incoming"), &services, &batch)
             .await;
         assert!(
             taken.is_ok(),
@@ -384,8 +386,9 @@ async fn feed_single_row(
         .with_ingested_at_watermarks(now);
     let batch = RelayRecordBatch::single(schema, None, row, source.clone())
         .assured("the row matches the schema of the relay");
-    let taken = relay_services(runtime, domain, relay)
-        .enqueue_owner_batch(&batch, Unit::SINGLE)
+    let services = relay_services(runtime, domain, relay);
+    let taken = runtime
+        .ingest_stream_boundary_message(domain, &named(relay), &services, &batch)
         .await;
     assert!(
         taken.is_ok(),
@@ -424,7 +427,8 @@ fn a_planned_move_of_a_reorderer_and_its_output_relay_delivers_due_rows_once(
         let runtime = node_running("node-1", &domain, installed.clone()).await;
         let work = runtime.node_quiesce_counters(&domain, reorderer_node());
         let mut observed = relay_services(&runtime, &domain, "result")
-            .add_local_runtime_consumer(AckMode::Attached);
+            .fanout
+            .register_reader(&test_reader("observed"), AckMode::Attached);
 
         let clock = runtime
             .domain_clock_lifecycle(&domain)
@@ -569,7 +573,8 @@ fn a_planned_move_of_a_correlator_and_its_timeout_relay_delivers_timed_out_rows_
         let runtime = node_running("node-1", &domain, installed.clone()).await;
         let work = runtime.node_quiesce_counters(&domain, correlator_node());
         let mut observed = relay_services(&runtime, &domain, "aside")
-            .add_local_runtime_consumer(AckMode::Attached);
+            .fanout
+            .register_reader(&test_reader("observed"), AckMode::Attached);
 
         let clock = runtime
             .domain_clock_lifecycle(&domain)
@@ -657,7 +662,9 @@ fn a_planned_move_error_arm_writing_into_a_held_relay_finishes_and_delivers_once
         let installed = planned_move_reorderer_schedule(&domain, false);
         let runtime = node_running("node-1", &domain, installed).await;
         let result_services = relay_services(&runtime, &domain, "result");
-        let mut observed = result_services.add_local_runtime_consumer(AckMode::Attached);
+        let mut observed = result_services
+            .fanout
+            .register_reader(&test_reader("observed"), AckMode::Attached);
 
         let last = NodeRef::new(ModelKind::Junction, named::<ModelName>("last"));
         let coord =
@@ -718,8 +725,6 @@ fn a_planned_move_error_arm_writing_into_a_held_relay_finishes_and_delivers_once
                 &named("result"),
                 &result_services,
                 &batch,
-                runtime.executor(),
-                OwnerEntry::Produced,
             ),
         )
         .await

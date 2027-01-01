@@ -24,7 +24,7 @@
 
 use error_stack::ResultExt as _;
 
-use super::*;
+use super::{relay_sending::Departure, *};
 
 #[cfg_attr(
     nervix_lint,
@@ -42,10 +42,9 @@ const BRANCH_HANDOFF_CAPACITY: usize = 1;
 /// ends it at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum RouteStop {
-    /// A change of a running domain ends the route. It takes its remaining input, waits for every
-    /// branch's dispatch in hand and every one queued behind it, then writes its final branch
-    /// snapshot and removes its branches. It asks the owner of a branch's partition for as long as
-    /// that owner can still answer.
+    /// A change of a running domain ends the route. It takes its remaining input, waits until every
+    /// batch of it is dispatched, then writes its final branch snapshot and removes its branches. It
+    /// asks the owner of a branch's partition for as long as that owner can still answer.
     Finish,
     /// An in-place swap replaces this unit with a local successor on this same node. Any batch
     /// already admitted flushes normally; any batch whose partition owner rests (for example, a
@@ -335,8 +334,7 @@ struct BranchAdmission(u64);
 ///
 /// The route counts a batch while it buffers it. The hand-over takes up that count before the route
 /// lowers its own, and keeps it until the root relay holds the batch, so a drain never reads the
-/// node as holding nothing while the batch waits in the hand-over channel or behind its branch's
-/// dispatch in hand.
+/// node as holding nothing while the batch waits in the hand-over channel or at the supervisor.
 pub(super) struct BranchHandOver {
     pub(super) batch: RelayRecordBatch,
     pub(super) work: NodeQuiesceWorkGuard,
@@ -360,9 +358,41 @@ struct AdmittedBranchDispatch {
     batch: RelayRecordBatch,
     /// The node's count of the batch, which the dispatch releases once the root relay holds it.
     work: NodeQuiesceWorkGuard,
-    /// While the hand-over queues behind its branch's dispatch in hand, which waits for the relay
-    /// to take its batch: what it carries, in the node's line for what waits for room.
-    waiting: Option<nervix_execution::HeldBytes>,
+}
+
+/// The one accepted hand-over whose batch still waits here. The supervisor takes no other meanwhile,
+/// so a route takes nothing further from its source while a batch in its hand waits, whatever the
+/// branch of the next one.
+enum WaitingHandOver {
+    /// An earlier batch of its branch is still being dispatched, and this one follows it.
+    BehindItsBranch {
+        dispatch: AdmittedBranchDispatch,
+        /// What the batch carries, in the node's line for what waits for room.
+        _room: nervix_execution::HeldBytes,
+    },
+    /// Its dispatch is in hand and has not said yet that the batch departed.
+    Dispatched {
+        key: Option<BranchKey>,
+        departure: Departure,
+    },
+}
+
+impl WaitingHandOver {
+    fn key(&self) -> &Option<BranchKey> {
+        match self {
+            Self::BehindItsBranch { dispatch, .. } => &dispatch.batch.key,
+            Self::Dispatched { key, .. } => key,
+        }
+    }
+
+    /// Resolves once the batch of `waiting` departed. Any other wait ends with a dispatch in hand:
+    /// the batch's own, or the one ahead of it.
+    async fn departed(waiting: Option<&Self>) {
+        match waiting {
+            Some(Self::Dispatched { departure, .. }) => departure.announced().await,
+            Some(Self::BehindItsBranch { .. }) | None => std::future::pending().await,
+        }
+    }
 }
 
 /// A checkpoint request the supervisor holds until the hand-overs admitted before it have left.
@@ -370,7 +400,7 @@ struct HeldBranchCheckpoint {
     reply: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
     /// The latest admission the request waits for.
     admitted_by: BranchAdmission,
-    /// How many hand-overs admitted no later than `admitted_by` are still in hand or queued.
+    /// How many hand-overs admitted no later than `admitted_by` have not left yet.
     outstanding: usize,
 }
 
@@ -382,7 +412,7 @@ struct HeldBranchCheckpoint {
                   ticks"
     )
 )]
-struct BranchDispatchLanes {
+pub(super) struct BranchDispatchLanes {
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -390,26 +420,20 @@ struct BranchDispatchLanes {
             reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
         )
     )]
-    active: HashSet<Option<BranchKey>>,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-        )
-    )]
-    queued: HashMap<Option<BranchKey>, VecDeque<AdmittedBranchDispatch>>,
+    pub(super) active: HashSet<Option<BranchKey>>,
     pending: FuturesUnordered<PendingBranchDispatch>,
+    /// The hand-over that still waits here, for which the supervisor takes no other.
+    waiting: Option<WaitingHandOver>,
     /// The admission the next accepted hand-over takes.
     admission: BranchAdmission,
     /// The one checkpoint request held for the hand-overs admitted before it.
     held_checkpoint: Option<HeldBranchCheckpoint>,
     /// The node's line for batches that wait for room in a relay, resolved when the lanes were
     /// opened.
-    waiting: nervix_execution::HeldLine,
+    waiting_for_room: nervix_execution::HeldLine,
 }
 
-/// Lanes whose queued hand-overs count in a line no node shows, for a test that opens them alone.
+/// Lanes whose waiting hand-over counts in a line no node shows, for a test that opens them alone.
 #[cfg(test)]
 impl Default for BranchDispatchLanes {
     fn default() -> Self {
@@ -422,7 +446,7 @@ impl Default for BranchDispatchLanes {
 
 /// What the supervisor does with a checkpoint request it takes.
 enum BranchCheckpointRequest {
-    /// Nothing admitted before the request is still in hand or queued, so it is answered now.
+    /// Every hand-over admitted before the request has left, so it is answered now.
     AnswerNow(oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>),
     /// The request waits for the hand-overs admitted before it.
     Held,
@@ -433,15 +457,16 @@ impl BranchDispatchLanes {
         self.pending.is_empty()
     }
 
-    /// Lanes whose queued hand-overs count in `waiting`, the node's line for what waits for room.
-    fn new(waiting: nervix_execution::HeldLine) -> Self {
+    /// Lanes whose waiting hand-over counts in `waiting_for_room`, the node's line for what waits
+    /// for room.
+    fn new(waiting_for_room: nervix_execution::HeldLine) -> Self {
         Self {
             active: HashSet::default(),
-            queued: HashMap::default(),
             pending: FuturesUnordered::new(),
+            waiting: None,
             admission: BranchAdmission::default(),
             held_checkpoint: None,
-            waiting,
+            waiting_for_room,
         }
     }
 
@@ -452,7 +477,6 @@ impl BranchDispatchLanes {
             admission: self.admission,
             batch,
             work,
-            waiting: None,
         }
     }
 
@@ -461,9 +485,9 @@ impl BranchDispatchLanes {
         self.held_checkpoint.is_some()
     }
 
-    /// Takes a checkpoint request. It is answered now when nothing is in hand or queued, and held
-    /// otherwise until every hand-over admitted before it has left, while later admissions take
-    /// a later place that the request does not wait for.
+    /// Takes a checkpoint request. It is answered now when nothing is in hand and nothing waits,
+    /// and held otherwise until every hand-over admitted before it has left, while later admissions
+    /// take a later place that the request does not wait for.
     fn request_checkpoint(
         &mut self,
         reply: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
@@ -473,10 +497,10 @@ impl BranchDispatchLanes {
             "the supervisor takes a checkpoint request only while it holds none"
         );
         let mut outstanding = self.pending.len();
-        for queued in self.queued.values() {
+        if let Some(WaitingHandOver::BehindItsBranch { .. }) = &self.waiting {
             outstanding = outstanding
-                .checked_add(queued.len())
-                .assured("hand-overs in hand and queued are counted in memory that holds them");
+                .checked_add(1)
+                .assured("hand-overs in hand are counted in memory that holds them");
         }
         if outstanding == 0 {
             return BranchCheckpointRequest::AnswerNow(reply);
@@ -498,14 +522,7 @@ impl BranchDispatchLanes {
     /// Records that a hand-over left the supervisor: its dispatch completed, or it was refused
     /// before its dispatch started.
     fn release(&mut self, admission: BranchAdmission) {
-        Self::release_held(&mut self.held_checkpoint, admission);
-    }
-
-    fn release_held(
-        held_checkpoint: &mut Option<HeldBranchCheckpoint>,
-        admission: BranchAdmission,
-    ) {
-        let Some(held) = held_checkpoint.as_mut() else {
+        let Some(held) = self.held_checkpoint.as_mut() else {
             return;
         };
         if admission > held.admitted_by {
@@ -532,49 +549,40 @@ impl BranchDispatchLanes {
         Some(held.reply)
     }
 
-    fn queue(&mut self, key: Option<BranchKey>, mut dispatch: AdmittedBranchDispatch) {
-        dispatch.waiting = Some(self.waiting.hold_shared(dispatch.batch.held_bytes()));
-        self.queued.entry(key).or_default().push_back(dispatch);
+    /// Keeps `dispatch` until the dispatch of its branch that is in hand has ended.
+    fn wait_behind_its_branch(&mut self, dispatch: AdmittedBranchDispatch) {
+        debug_assert!(
+            self.waiting.is_none(),
+            "the supervisor takes no hand-over while another one waits"
+        );
+        let room = self
+            .waiting_for_room
+            .hold_shared(dispatch.batch.held_bytes());
+        self.waiting = Some(WaitingHandOver::BehindItsBranch {
+            dispatch,
+            _room: room,
+        });
     }
 
-    fn take_next(&mut self, key: &Option<BranchKey>) -> Option<AdmittedBranchDispatch> {
-        let queue = self.queued.get_mut(key)?;
-        let next = queue.pop_front();
-        let empty = queue.is_empty();
-        if empty {
-            self.queued.remove(key);
+    /// Records that the dispatch of `key` ended, and takes the hand-over that waited behind it. If
+    /// the batch of that very dispatch had not departed, nothing waits any more.
+    fn end_dispatch(&mut self, key: &Option<BranchKey>) -> Option<AdmittedBranchDispatch> {
+        let was_active = self.active.remove(key);
+        debug_assert!(was_active, "completed branch dispatch must own its lane");
+        match self.waiting.take_if(|waiting| waiting.key() == key)? {
+            WaitingHandOver::BehindItsBranch { dispatch, .. } => Some(dispatch),
+            WaitingHandOver::Dispatched { .. } => None,
         }
-        next
     }
 
-    fn reject_queued(&mut self, key: &Option<BranchKey>, reason: &str) {
-        let Some(queued) = self.queued.remove(key) else {
+    /// Holds nothing back any more, for an enforced stop: refuses the hand-over that waits behind its
+    /// branch. A batch whose dispatch is in hand ends with that dispatch.
+    fn refuse_waiting_for_stop(&mut self) {
+        let Some(WaitingHandOver::BehindItsBranch { dispatch, .. }) = self.waiting.take() else {
             return;
         };
-        for dispatch in queued {
-            Self::refuse(&mut self.held_checkpoint, dispatch, reason);
-        }
-    }
-
-    /// Refuses every batch queued behind a branch's dispatch in hand, for every branch.
-    fn reject_all_queued(&mut self, reason: &str) {
-        for (_, queued) in self.queued.drain() {
-            for dispatch in queued {
-                Self::refuse(&mut self.held_checkpoint, dispatch, reason);
-            }
-        }
-    }
-
-    /// Refuses a queued hand-over with `reason`, which releases it from a held checkpoint.
-    fn refuse(
-        held_checkpoint: &mut Option<HeldBranchCheckpoint>,
-        dispatch: AdmittedBranchDispatch,
-        reason: &str,
-    ) {
-        for ack in dispatch.batch.acks.iter() {
-            ack.no_ack(reason.to_string());
-        }
-        Self::release_held(held_checkpoint, dispatch.admission);
+        refuse_batch_for_stop(&dispatch.batch);
+        self.release(dispatch.admission);
     }
 }
 
@@ -1060,7 +1068,9 @@ impl BranchRuntime {
         }
     }
 
-    pub(super) async fn dispatch(&mut self, batch: RelayRecordBatch) {
+    /// Dispatches `batch` into the branch's root relay and answers it. Tells `departure` once the
+    /// batch waits for nothing of that relay on this node any more.
+    pub(super) async fn dispatch(&mut self, batch: RelayRecordBatch, departure: &Departure) {
         self.rebind_input_origin(&batch.key);
         if let Err(error) = self.refresh_domain_routing() {
             for ack in &batch.acks {
@@ -1084,7 +1094,10 @@ impl BranchRuntime {
             );
         }
         self.metrics.source_dirty.mark();
-        if let Err(rejected) = self.dispatch_stream(&root_relay, &batch).await {
+        if let Err(rejected) = self
+            .dispatch_stream(&root_relay, &batch, Some(departure))
+            .await
+        {
             // The relay's owner on another node can take the first rows before the rest fails.
             let refused = rejected.release_taken(&batch.acks);
             let error = rejected
@@ -1119,6 +1132,7 @@ impl BranchRuntime {
         &'a mut self,
         relay: &'a RelayName,
         batch: &'a RelayRecordBatch,
+        departure: Option<&'a Departure>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RelayDispatchResult> + Send + 'a>> {
         Box::pin(async move {
             let Some(runtime_stream) = self.relays.get_mut(relay) else {
@@ -1127,7 +1141,9 @@ impl BranchRuntime {
                     Report::new(RelayRefusal::MissingBranchPart),
                 ));
             };
-            runtime_stream.dispatch_boundary(batch).await?;
+            runtime_stream
+                .dispatch_boundary_with_executor(&self.executor, batch, departure)
+                .await?;
             self.materialize_stream_batch(relay, batch).await;
             self.retry_materialized_waiters(relay).await;
 
@@ -1254,7 +1270,7 @@ impl BranchRuntime {
                 Report::new(RelayRefusal::InjectedForwardRefusal),
             ));
         }
-        self.dispatch_stream(&output.relay, batch).await
+        self.dispatch_stream(&output.relay, batch, None).await
     }
 
     /// Runs the due work of every processor this branch holds, in a unit on `course`.
@@ -1460,6 +1476,17 @@ pub(super) use lru_snapshot::{
 use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
 use table_following::{EntrypointBranchMetricGuard, wait_for_entrypoint_branch_table_change};
 
+/// What resolving a batch's branch produced for the entry-point supervisor.
+enum BranchForBatch {
+    /// The branch runtime is ready to accept the batch.
+    Ready(Arc<BranchLaneRuntime>),
+    /// The batch was refused or failed, and its acknowledgements have already been answered.
+    Answered,
+    /// An in-place swap woke an owner question on a resting partition; carry this batch to the
+    /// local replacement route.
+    Carry,
+}
+
 impl BranchExecutionRuntime {
     /// Learns the branch that takes a batch which waited here, and counts `acks`, its rows, in it.
     ///
@@ -1515,6 +1542,9 @@ impl BranchExecutionRuntime {
         branch
     }
 
+    /// Starts the dispatch of `message` on a task of its own, or keeps the hand-over when an earlier
+    /// dispatch of its branch is still in hand. Either way it is then the one that waits, until its
+    /// batch departs.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1546,17 +1576,6 @@ impl BranchExecutionRuntime {
         );
     }
 
-    fn refuse_enforced_inputs(
-        lanes: &mut BranchDispatchLanes,
-        first: AdmittedBranchDispatch,
-        rest: std::vec::IntoIter<AdmittedBranchDispatch>,
-    ) {
-        for refused in std::iter::once(first).chain(rest) {
-            refuse_batch_for_stop(&refused.batch);
-            lanes.release(refused.admission);
-        }
-    }
-
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1567,12 +1586,102 @@ impl BranchExecutionRuntime {
                      branch owner"
         )
     )]
-    async fn enqueue_prepared_inputs(
+    async fn dispatch_hand_over(
         context: BranchExecutionDispatchContext<'_>,
         instances: &mut EntrypointBranches,
-        inputs: Vec<AdmittedBranchDispatch>,
+        mut message: AdmittedBranchDispatch,
         lanes: &mut BranchDispatchLanes,
     ) {
+        let key = message.batch.key.clone();
+        // What feeds the route ends before an enforced stop ends the route itself, and a feeder that
+        // still has input for the route ends only once the route took it. So the route holds nothing
+        // back from the stop's announcement on.
+        let enforced = context.ending.borrow().stop() == Some(RouteStop::Now);
+        if lanes.active.contains(&key) {
+            if enforced {
+                refuse_batch_for_stop(&message.batch);
+                lanes.release(message.admission);
+            } else {
+                lanes.wait_behind_its_branch(message);
+            }
+            return;
+        }
+        let state = match Self::branch_of(context, instances, &mut message.batch).await {
+            BranchForBatch::Ready(state) => state,
+            BranchForBatch::Answered => {
+                lanes.release(message.admission);
+                return;
+            }
+            BranchForBatch::Carry => {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "RouteBranch::Carry runs once as the branch lane stops for a local in-place \
+                     swap",
+                    Self::carry_prepared_inputs(
+                        context.runtime_handle,
+                        context.domain,
+                        context.template,
+                        lanes,
+                        message,
+                        Vec::new().into_iter(),
+                    )
+                );
+                return;
+            }
+        };
+        let AdmittedBranchDispatch {
+            admission,
+            batch,
+            work,
+        } = message;
+        let acks = batch.acks.clone();
+        let departure = Departure::new();
+        let announced = departure.clone();
+        let handle = AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
+            let mut branch = state.lock().await;
+            branch.dispatch(batch, &announced).await;
+            // The root relay holds the batch now, or the dispatch refused it, so the node no longer
+            // holds it as hand-over work.
+            drop(work);
+            branch.next_deadline(UnitCourse::RunsOn)
+        }));
+        lanes.active.insert(key.clone());
+        if !enforced {
+            lanes.waiting = Some(WaitingHandOver::Dispatched {
+                key: key.clone(),
+                departure,
+            });
+        }
+        lanes.pending.push(Box::pin(async move {
+            BranchDispatchCompletion {
+                key,
+                admission,
+                acks,
+                result: handle.await,
+            }
+        }));
+    }
+
+    /// The branch that runs `batch`, which starts here when the route runs none of the key's present
+    /// lifetime. No dispatch of the key is in hand, so a branch of a lifetime that the partition's
+    /// owner replaced ends first and loses nothing it took.
+    ///
+    /// There is none for a batch the route cannot run, which is answered then.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the branch lane serializes its own state while consuming admitted input",
+            key = "one branch",
+            bound = "one admitted batch, expiry, eviction or tick is processed by its retained \
+                     branch owner"
+        )
+    )]
+    async fn branch_of(
+        context: BranchExecutionDispatchContext<'_>,
+        instances: &mut EntrypointBranches,
+        batch: &mut RelayRecordBatch,
+    ) -> BranchForBatch {
         let BranchExecutionDispatchContext {
             runtime_handle,
             domain,
@@ -1581,13 +1690,10 @@ impl BranchExecutionRuntime {
             domain_clock,
             ending: _,
         } = context;
-        if inputs.is_empty() {
-            return;
-        }
-
-        // Branch activity is the domain time at which these inputs were accepted. The supervisor
-        // reads it here, after the wait that delivered them, so an idle supervisor never records
-        // the activity of a live branch at the instant it started waiting.
+        let key = batch.key.clone();
+        // Branch activity is the domain time at which the input was accepted. The supervisor reads
+        // it here, after the wait that delivered the input, so an idle supervisor never records the
+        // activity of a live branch at the instant it started waiting.
         let accepted_at = match domain_clock.snapshot() {
             Ok(snapshot) => snapshot.now(),
             Err(error) => {
@@ -1596,160 +1702,113 @@ impl BranchExecutionRuntime {
                     domain,
                     ingestor,
                     template,
-                    inputs.iter().flat_map(|message| message.batch.acks.iter()),
+                    &batch.acks,
                     &error.change_context(BranchEntrypointError::AcceptedInputClock),
                 );
-                for message in inputs {
-                    lanes.release(message.admission);
-                }
-                return;
+                return BranchForBatch::Answered;
             }
         };
-
-        let mut inputs = inputs.into_iter();
-        while let Some(mut message) = inputs.next() {
-            nervix_primitives::task::consume_budget().await;
-            let key = message.batch.key.clone();
-            let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
-                (Some(parametrizer), Some(branch_key)) => {
-                    match Self::dispatch_branch(
-                        context,
-                        parametrizer,
-                        branch_key,
-                        accepted_at,
-                        &mut message.batch.acks,
-                    )
-                    .await
-                    {
-                        RouteBranch::Held(hold) => Some(hold.branch().incarnation()),
-                        RouteBranch::Unnamed(error) => {
-                            refuse_unnamed_batch(domain, ingestor, &message.batch, &error);
-                            lanes.release(message.admission);
-                            continue;
-                        }
-                        RouteBranch::Carry => {
-                            nervix_primitives::expect_lint!(
-                                nervix::lifecycle_call,
-                                "RouteBranch::Carry runs once as the branch lane stops for a \
-                                 local in-place swap",
-                                Self::carry_prepared_inputs(
-                                    runtime_handle,
-                                    domain,
-                                    template,
-                                    lanes,
-                                    message,
-                                    inputs,
-                                )
-                            );
-                            return;
-                        }
-                        RouteBranch::Enforced => {
-                            Self::refuse_enforced_inputs(lanes, message, inputs);
-                            return;
-                        }
-                    }
-                }
-                _ => None,
-            };
-            // A branch of a lifetime the partition's owner replaced ends before the new lifetime's
-            // branch takes this batch, and the batches queued for the key follow it there in their
-            // order. While a dispatch still delivers the old branch, this batch waits behind that
-            // dispatch on the key's lane instead and comes here again in its turn, so nothing the
-            // old branch took is refused.
-            if let Some(incarnation) = owned_incarnation
-                && instances
-                    .incarnation_of(&key)
-                    .is_some_and(|stored| stored != incarnation)
-                && !instances.get(&key).is_some_and(|state| state.delivers())
-            {
-                Self::end_branch(instances, &key).await;
-            }
-            if (key
-                .as_ref()
-                .is_some_and(|key| key.external_partition().is_some())
-                || template
-                    .partition_transition
-                    .as_ref()
-                    .is_some_and(|transition| transition.needs_key_lookup()))
-                && instances
-                    .stored_key(&key)
-                    .is_some_and(|stored| BranchKey::replaces_origin(stored, &key))
-            {
-                instances.replace_key(key.clone());
-            }
-            let instance = if let Some(state) = instances.touch(&key, accepted_at) {
-                GetOrCreateBranch {
-                    state,
-                    created: false,
-                }
-            } else {
-                let incarnation = owned_incarnation.unwrap_or_else(|| instances.next_incarnation());
-                let state = match nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "the missing branch is installed once under its branch key and incarnation \
-                     before batch dispatch",
-                    template.instantiate(
-                        runtime_handle,
-                        domain,
-                        key.clone(),
-                        incarnation,
-                        BranchWasmGeneration::Recorded,
-                        &RetainedStateOpening::OnNodeExecutor,
-                    )
+        let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
+            (Some(parametrizer), Some(branch_key)) => {
+                match Self::dispatch_branch(
+                    context,
+                    parametrizer,
+                    branch_key,
+                    accepted_at,
+                    &mut batch.acks,
                 )
                 .await
                 {
-                    Ok(state) => state,
-                    Err(error) => {
-                        Self::report_dispatch_error(
-                            runtime_handle,
-                            domain,
-                            ingestor,
-                            template,
-                            message.batch.acks.iter(),
-                            &error.change_context(BranchEntrypointError::Instantiate {
-                                branch: BranchScope::from(&key),
-                            }),
-                        );
-                        lanes.release(message.admission);
-                        continue;
+                    RouteBranch::Held(hold) => Some(hold.branch().incarnation()),
+                    RouteBranch::Unnamed(error) => {
+                        refuse_unnamed_batch(domain, ingestor, batch, &error);
+                        return BranchForBatch::Answered;
                     }
-                };
-                let state = match owned_incarnation {
-                    Some(incarnation) => instances.insert_external_changed(
-                        key.clone(),
-                        accepted_at,
-                        incarnation,
-                        state,
-                    ),
-                    None => instances.insert_changed(key.clone(), accepted_at, state),
-                };
-                GetOrCreateBranch {
-                    state,
-                    created: true,
+                    RouteBranch::Carry => return BranchForBatch::Carry,
+                    RouteBranch::Enforced => {
+                        refuse_batch_for_stop(batch);
+                        return BranchForBatch::Answered;
+                    }
                 }
-            };
-            if instance.created && template.parametrizer.is_none() {
-                nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "the branch creation transition registers its one metric identity",
-                    runtime_handle.observe_branch_created(
-                        domain,
-                        template.parametrizer.as_ref(),
-                        &key,
-                    )
-                );
-                debug!(
-                    domain = domain.as_str(),
-                    ingestor = ingestor.as_str(),
-                    scope = %BranchScope::from(&key),
-                    "created branch runtime"
-                );
             }
-            if template.parametrizer.is_none()
-                && let Some(max_branches) = template.branch_max_branches
-            {
-                let evicted = evict_branches_to_capacity(
+            _ => None,
+        };
+        let key = &key;
+        if let Some(incarnation) = owned_incarnation
+            && instances
+                .incarnation_of(key)
+                .is_some_and(|stored| stored != incarnation)
+        {
+            Self::end_branch(instances, key).await;
+        }
+        if (key
+            .as_ref()
+            .is_some_and(|key| key.external_partition().is_some())
+            || template
+                .partition_transition
+                .as_ref()
+                .is_some_and(|transition| transition.needs_key_lookup()))
+            && instances
+                .stored_key(key)
+                .is_some_and(|stored| BranchKey::replaces_origin(stored, key))
+        {
+            instances.replace_key(key.clone());
+        }
+        if let Some(state) = instances.touch(key, accepted_at) {
+            return BranchForBatch::Ready(state);
+        }
+
+        let incarnation = owned_incarnation.unwrap_or_else(|| instances.next_incarnation());
+        let state = match nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the missing branch is installed once under its branch key and incarnation before \
+             batch dispatch",
+            template.instantiate(
+                runtime_handle,
+                domain,
+                key.clone(),
+                incarnation,
+                BranchWasmGeneration::Recorded,
+                &RetainedStateOpening::OnNodeExecutor,
+            )
+        )
+        .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                Self::report_dispatch_error(
+                    runtime_handle,
+                    domain,
+                    ingestor,
+                    template,
+                    &batch.acks,
+                    &error.change_context(BranchEntrypointError::Instantiate {
+                        branch: BranchScope::from(key),
+                    }),
+                );
+                return BranchForBatch::Answered;
+            }
+        };
+        let state = match owned_incarnation {
+            Some(incarnation) => {
+                instances.insert_external_changed(key.clone(), accepted_at, incarnation, state)
+            }
+            None => instances.insert_changed(key.clone(), accepted_at, state),
+        };
+        if template.parametrizer.is_none() {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the branch creation transition registers its one metric identity",
+                runtime_handle.observe_branch_created(domain, template.parametrizer.as_ref(), key)
+            );
+            debug!(
+                domain = domain.as_str(),
+                ingestor = ingestor.as_str(),
+                scope = %BranchScope::from(key),
+                "created branch runtime"
+            );
+            if let Some(max_branches) = template.branch_max_branches {
+                evict_branches_to_capacity(
                     runtime_handle,
                     domain,
                     ingestor,
@@ -1758,52 +1817,13 @@ impl BranchExecutionRuntime {
                     instances,
                 )
                 .await;
-                for evicted_key in evicted {
-                    lanes.reject_queued(
-                        &evicted_key,
-                        "branch generation was evicted before queued dispatch",
-                    );
-                }
             }
-            if !lanes.active.insert(key.clone()) {
-                lanes.queue(key, message);
-                continue;
-            }
-            let state = instance.state.clone();
-            let dispatch_key = key.clone();
-            let AdmittedBranchDispatch {
-                admission,
-                batch,
-                work,
-                waiting: _,
-            } = message;
-            let dispatch_acks = batch.acks.clone();
-            let (started, started_rx) = oneshot::channel();
-            let handle = AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
-                let mut branch = state.lock().await;
-                started
-                    .send(())
-                    .means_shutdown("branch lifecycle dispatch scheduler");
-                branch.dispatch(batch).await;
-                // The root relay holds the batch now, or the dispatch refused it, so the node no
-                // longer holds it as hand-over work.
-                drop(work);
-                branch.next_deadline(UnitCourse::RunsOn)
-            }));
-            started_rx
-                .await
-                .assured("the spawned dispatch signals after acquiring its infallible branch lock");
-            lanes.pending.push(Box::pin(async move {
-                BranchDispatchCompletion {
-                    key: dispatch_key,
-                    admission,
-                    acks: dispatch_acks,
-                    result: handle.await,
-                }
-            }));
         }
+        BranchForBatch::Ready(state)
     }
 
+    /// Takes the outcome of a dispatch that ended, and hands on the batch that waited behind it.
+    /// When none did, a branch that its partition's owner ended meanwhile ends here too.
     async fn finish_dispatch(
         context: BranchExecutionDispatchContext<'_>,
         instances: &mut EntrypointBranches,
@@ -1822,13 +1842,8 @@ impl BranchExecutionRuntime {
             completion,
         );
         lanes.release(admission);
-        let was_active = lanes.active.remove(&key);
-        debug_assert!(was_active, "completed branch dispatch must own its lane");
-        // A batch that is refused, or whose branch cannot start, never takes the lane, so no
-        // completion follows it. The batch queued behind it then takes its turn at once.
-        while let Some(next) = lanes.take_next(&key) {
-            nervix_primitives::task::consume_budget().await;
-            Self::enqueue_prepared_inputs(context, instances, vec![next], lanes).await;
+        if let Some(next) = lanes.end_dispatch(&key) {
+            Self::dispatch_hand_over(context, instances, next, lanes).await;
             if lanes.active.contains(&key) {
                 return;
             }
@@ -1847,13 +1862,36 @@ impl BranchExecutionRuntime {
         }
     }
 
+    /// Waits until no accepted hand-over waits here, so that the next one can be taken.
+    async fn until_nothing_waits(
+        context: BranchExecutionDispatchContext<'_>,
+        instances: &mut EntrypointBranches,
+        lanes: &mut BranchDispatchLanes,
+        next_deadline: &mut Option<Timestamp>,
+    ) {
+        while lanes.waiting.is_some() {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                biased;
+                completion = lanes.pending.next() => {
+                    let completion = completion.verified(
+                        "a hand-over waits only for a dispatch in hand, its own or its branch's",
+                    );
+                    Self::finish_dispatch(context, instances, lanes, next_deadline, completion)
+                        .await;
+                }
+                () = WaitingHandOver::departed(lanes.waiting.as_ref()) => lanes.waiting = None,
+            }
+        }
+    }
+
     /// Ends the route as `stop` asks, with no limit of its own. Either way the route stops taking
     /// input and every dispatch in hand completes, so the branches it removes afterwards hold
     /// nothing in flight.
     ///
-    /// A planned stop dispatches the input it had not taken yet and every batch queued behind a
-    /// branch's dispatch in hand, however long their deliveries wait. An enforced stop ends the
-    /// delivery of every branch at once and refuses those batches with a reason.
+    /// A planned stop dispatches the input it had not taken yet, each batch once the one before it
+    /// departed, however long their deliveries wait. An enforced stop ends the delivery of every
+    /// branch at once and refuses the other batches with a reason.
     async fn end_route(
         context: BranchExecutionDispatchContext<'_>,
         stop: RouteStop,
@@ -1864,28 +1902,28 @@ impl BranchExecutionRuntime {
     ) {
         input.close();
         match stop {
-            RouteStop::Finish | RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain => {
-                while let Some(message) = input.recv().await {
-                    nervix_primitives::task::consume_budget().await;
-                    let admitted = lanes.admit(*message);
-                    Self::enqueue_prepared_inputs(context, instances, vec![admitted], lanes).await;
-                }
-            }
+            RouteStop::Finish | RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain => loop {
+                nervix_primitives::task::consume_budget().await;
+                Self::until_nothing_waits(context, instances, lanes, next_deadline).await;
+                let Some(message) = input.recv().await else {
+                    break;
+                };
+                let admitted = lanes.admit(*message);
+                Self::dispatch_hand_over(context, instances, admitted, lanes).await;
+            },
             RouteStop::Now => {
                 while let Some(message) = input.recv().await {
                     nervix_primitives::task::consume_budget().await;
-                    for ack in message.batch.acks.iter() {
-                        ack.no_ack(ENFORCED_ROUTE_STOP.to_string());
-                    }
+                    refuse_batch_for_stop(&message.batch);
                 }
                 for (_, branch) in instances.branches() {
                     branch.delivery_lifetime.cancel();
                 }
-                lanes.reject_all_queued(ENFORCED_ROUTE_STOP);
+                lanes.refuse_waiting_for_stop();
             }
         }
-        // A planned stop starts each queued batch as the dispatch ahead of it completes. After an
-        // enforced stop nothing is queued, and every dispatch in hand ends with its delivery.
+        // Nothing waits behind a dispatch any more, and after an enforced stop every dispatch in hand
+        // ends with its delivery.
         while let Some(completion) = lanes.pending.next().await {
             nervix_primitives::task::consume_budget().await;
             Self::finish_dispatch(context, instances, lanes, next_deadline, completion).await;
@@ -1963,12 +2001,13 @@ impl BranchExecutionRuntime {
                 .held_memory()
                 .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
         );
-        let admitted = inputs
-            .into_iter()
-            .map(|batch| lanes.admit(BranchHandOver::counted_apart(batch)))
-            .collect();
-        Self::enqueue_prepared_inputs(context, instances, admitted, &mut lanes).await;
         let mut next_deadline = None;
+        for batch in inputs {
+            nervix_primitives::task::consume_budget().await;
+            Self::until_nothing_waits(context, instances, &mut lanes, &mut next_deadline).await;
+            let admitted = lanes.admit(BranchHandOver::counted_apart(batch));
+            Self::dispatch_hand_over(context, instances, admitted, &mut lanes).await;
+        }
         while let Some(completion) = lanes.pending.next().await {
             nervix_primitives::task::consume_budget().await;
             Self::finish_dispatch(
@@ -1997,12 +2036,11 @@ impl BranchExecutionRuntime {
         template: &BranchTemplate,
         now: Timestamp,
         instances: &mut EntrypointBranches,
-        lanes: &mut BranchDispatchLanes,
     ) {
         if template.parametrizer.is_none()
             && let Some(branch_ttl) = template.branch_ttl
         {
-            let expired = expire_branches(
+            expire_branches(
                 runtime_handle,
                 domain,
                 ingestor,
@@ -2012,12 +2050,6 @@ impl BranchExecutionRuntime {
                 instances,
             )
             .await;
-            for expired_key in expired {
-                lanes.reject_queued(
-                    &expired_key,
-                    "branch generation expired before queued dispatch",
-                );
-            }
         }
     }
 
@@ -2119,17 +2151,15 @@ impl BranchExecutionRuntime {
             if template.parametrizer.is_none()
                 && let Some(max_branches) = template.branch_max_branches
             {
-                drop(
-                    evict_branches_to_capacity(
-                        &runtime_handle,
-                        &domain,
-                        &ingestor,
-                        &template,
-                        max_branches,
-                        &mut instances,
-                    )
-                    .await,
-                );
+                evict_branches_to_capacity(
+                    &runtime_handle,
+                    &domain,
+                    &ingestor,
+                    &template,
+                    max_branches,
+                    &mut instances,
+                )
+                .await;
             }
             let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
             branch_metric.record(instances.len());
@@ -2217,7 +2247,6 @@ impl BranchExecutionRuntime {
                         &template,
                         now,
                         &mut instances,
-                        &mut lanes,
                     )
                     .await;
                     next_expiration_scan = Instant::now() + expiration_scan_interval;
@@ -2282,7 +2311,7 @@ impl BranchExecutionRuntime {
                     biased;
                     change = wait_for_entrypoint_branch_table_change(&mut branch_changes) => {
                         Self::handle_entrypoint_branch_table_change(
-                            &runtime_handle, &domain, &template, &mut instances, change,
+                            &runtime_handle, &domain, &template, &mut instances, &mut lanes, change,
                         ).await;
                     }
                     checkpoint = checkpoint_requests.recv(), if checkpoint_requests_open && !lanes.holds_checkpoint() => {
@@ -2335,7 +2364,11 @@ impl BranchExecutionRuntime {
                         )
                         .await;
                     }
-                    message = input.recv(), if !ownership_frozen => {
+                    () = WaitingHandOver::departed(lanes.waiting.as_ref()), if lanes.waiting.is_some() => {
+                        lanes.waiting = None;
+                    }
+                    // While a batch in the route's hand waits, the route takes nothing further.
+                    message = input.recv(), if !ownership_frozen && lanes.waiting.is_none() => {
                         let Some(message) = message else {
                             while let Some(completion) = lanes.pending.next().await {
                                 nervix_primitives::task::consume_budget().await;
@@ -2358,7 +2391,7 @@ impl BranchExecutionRuntime {
                             break;
                         };
                         let admitted = lanes.admit(*message);
-                        Self::enqueue_prepared_inputs(
+                        Self::dispatch_hand_over(
                             BranchExecutionDispatchContext {
                                 runtime_handle: &runtime_handle,
                                 domain: &domain,
@@ -2368,7 +2401,7 @@ impl BranchExecutionRuntime {
                                 ending: &ending_observer,
                             },
                             &mut instances,
-                            vec![admitted],
+                            admitted,
                             &mut lanes,
                         )
                         .await;
@@ -2380,6 +2413,10 @@ impl BranchExecutionRuntime {
                             Err(_) => RouteStop::Finish,
                             Ok(()) => match *ending_rx.borrow_and_update() {
                                 RouteEnding::Ending(stop) => stop,
+                                RouteEnding::Announced(RouteStop::Now) => {
+                                    lanes.refuse_waiting_for_stop();
+                                    continue;
+                                }
                                 RouteEnding::Running | RouteEnding::Announced(_) => continue,
                             },
                         };
@@ -2558,22 +2595,6 @@ impl BranchLaneRuntime {
         self.state.lock().await
     }
 
-    /// Whether a dispatch holds the branch now, with its delivery in hand. Only the route's
-    /// supervisor and the dispatches it starts take this lock, and the supervisor asks between its
-    /// own steps, so a lock it cannot take is a dispatch that has not completed.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "the retained branch serializes access to its own execution state",
-            key = "one branch",
-            bound = "one look at whether a dispatch holds the branch state"
-        )
-    )]
-    pub(super) fn delivers(&self) -> bool {
-        self.state.try_lock().is_err()
-    }
-
     pub(super) fn into_inner(self) -> BranchRuntime {
         self.state.into_inner()
     }
@@ -2606,15 +2627,7 @@ pub(super) async fn expire_branches(
     now: Timestamp,
     expiration_after: Duration,
     instances: &mut EntrypointBranches,
-) -> Vec<Option<BranchKey>> {
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-        )
-    )]
-    let mut expired_keys = Vec::new();
+) {
     for (key, state) in instances.expire(now, expiration_after) {
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -2635,9 +2648,7 @@ pub(super) async fn expire_branches(
             scope = %BranchScope::from(&key),
             "expired parametrized processor root"
         );
-        expired_keys.push(key);
     }
-    expired_keys
 }
 
 #[cfg_attr(
@@ -2657,15 +2668,7 @@ pub(super) async fn evict_branches_to_capacity(
     template: &BranchTemplate,
     max_branches: NonZeroUsize,
     instances: &mut EntrypointBranches,
-) -> Vec<Option<BranchKey>> {
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-        )
-    )]
-    let mut evicted_keys = Vec::new();
+) {
     for (key, state) in instances.evict_lru_to_capacity(max_branches) {
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -2687,9 +2690,7 @@ pub(super) async fn evict_branches_to_capacity(
             max_branches,
             "evicted branch runtime by lru"
         );
-        evicted_keys.push(key);
     }
-    evicted_keys
 }
 
 #[cfg_attr(

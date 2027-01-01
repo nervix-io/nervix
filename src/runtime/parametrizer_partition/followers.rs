@@ -157,6 +157,26 @@ impl PartitionFollowers {
     }
 }
 
+/// Why a follower did not take a partition owner's news.
+#[derive(Debug)]
+pub(super) enum FollowerTellRefusal {
+    /// The follower runs no graph (or has not prepared its first revision yet).
+    RunsNoGraph,
+    /// The follower left the cluster while the news was in flight.
+    LeftCluster,
+    /// Another operation or transport refusal while the follower remained reachable.
+    Operation(RemoteOperationFailure),
+}
+
+impl From<BranchExchangeRefusal> for FollowerTellRefusal {
+    fn from(refusal: BranchExchangeRefusal) -> Self {
+        match refusal {
+            BranchExchangeRefusal::RunsNoGraph => Self::RunsNoGraph,
+            BranchExchangeRefusal::Operation(failure) => Self::Operation(failure),
+        }
+    }
+}
+
 /// How the news of a partition's owner leaves its node.
 pub(super) trait FollowerNews {
     /// Whether `follower` is within reach now.
@@ -194,7 +214,7 @@ pub(super) trait FollowerNews {
         &self,
         follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> impl Future<Output = Result<HeldBranchTable, BranchExchangeRefusal>> + Send;
+    ) -> impl Future<Output = Result<HeldBranchTable, FollowerTellRefusal>> + Send;
 }
 
 impl ParametrizerPartition {
@@ -291,13 +311,18 @@ impl ParametrizerPartition {
                     // The follower lost the table it had confirmed, as when its node restarted, or
                     // runs its first graphs since it was told last. The change is not enough.
                     Ok(_) => {}
-                    Err(BranchExchangeRefusal::RunsNoGraph) => {
+                    Err(FollowerTellRefusal::RunsNoGraph) => {
                         self.followers
                             .answered(follower, FollowerTable::WithoutGraphs);
                         continue;
                     }
-                    Err(BranchExchangeRefusal::Operation(error)) => {
-                        failure.get_or_insert(error);
+                    Err(FollowerTellRefusal::LeftCluster) => {
+                        continue;
+                    }
+                    Err(FollowerTellRefusal::Operation(error)) => {
+                        if news.reaches(&follower) {
+                            failure.get_or_insert(error);
+                        }
                         continue;
                     }
                 }
@@ -307,7 +332,9 @@ impl ParametrizerPartition {
             if self.needs_store_before_table() {
                 news.store(self)?;
             }
-            if let Err(error) = self.send_table(&follower, news).await {
+            if let Err(error) = self.send_table(&follower, news).await
+                && news.reaches(&follower)
+            {
                 failure.get_or_insert(error);
             }
         }
@@ -396,12 +423,13 @@ impl ParametrizerPartition {
                 subject_failure(&self.subject),
                 "a follower holds another table revision than the one it was sent",
             )),
-            Err(BranchExchangeRefusal::RunsNoGraph) => {
+            Err(FollowerTellRefusal::RunsNoGraph) => {
                 self.followers
                     .answered(follower.clone(), FollowerTable::WithoutGraphs);
                 Ok(())
             }
-            Err(BranchExchangeRefusal::Operation(error)) => Err(error),
+            Err(FollowerTellRefusal::LeftCluster) => Ok(()),
+            Err(FollowerTellRefusal::Operation(error)) => Err(error),
         }
     }
 }

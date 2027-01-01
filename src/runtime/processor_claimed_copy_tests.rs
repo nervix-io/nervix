@@ -57,11 +57,7 @@ impl RepartitionedUnit {
     /// Runs the unit over `input` until it claimed `key`, which had left the unit before, from
     /// another unit. A window the key once left here is on the unit's node, and the one it comes
     /// back with has a row of latency 10. A row of latency 20 has run since.
-    async fn claim_back(
-        &self,
-        input: &RelayBroadcast<RelayRecordBatch>,
-        key: &BranchKey,
-    ) -> RunningProcessor {
+    async fn claim_back(&self, input: &ProcessorFeed, key: &BranchKey) -> RunningProcessor {
         let left_behind = OpenBranch {
             key: Some(key.clone()),
             incarnation: 2,
@@ -106,7 +102,7 @@ impl RepartitionedUnit {
 async fn a_units_lists_say_which_copy_a_branch_was_claimed_with_while_it_stays_in_the_unit() {
     let unit = RepartitionedUnit::replicated(&[]).await;
     let beta = tenant("beta");
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let claimed = unit.claimed_with(&beta, LEFT_BEHIND + 1);
 
     let claimant = unit.claim_back(&input, &beta).await;
@@ -161,7 +157,7 @@ async fn a_released_branch_keeps_the_copy_it_was_claimed_with() {
     let mut unit = RepartitionedUnit::replicated(&[]).await;
     unit.decide_inherited_partitions();
     let beta = inherited_tenant_key("beta", 5, PartitionEpochNumber::FIRST);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let claimed = unit.claimed_with(&beta, LEFT_BEHIND + 1);
     unit.claim_back(&input, &beta).await.stop().await;
     let claimant = unit.start(&input).await;
@@ -238,7 +234,7 @@ fn a_branch_keeps_the_copy_it_was_claimed_with_while_a_step_changes_it() {
 async fn a_units_lists_name_no_claimed_copy_once_the_branchs_state_began_anew() {
     let unit = RepartitionedUnit::replicated(&[]).await;
     let beta = tenant("beta");
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let claimant = unit.claim_back(&input, &beta).await;
     let handed_over = claimant.handoff().await;
     assert_eq!(
@@ -288,7 +284,7 @@ async fn a_unit_restored_during_a_change_offers_its_renewed_list_at_once() {
     partition.replace(1, [(beta.clone(), 4)]);
     unit.store_crashed_unit(&beta).await;
     let restored = unit.stored_list().lsm;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let claimant = unit.start(&input).await;
 
     timeout(WAIT, async {

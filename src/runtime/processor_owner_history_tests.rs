@@ -79,8 +79,7 @@ struct OwnedUnit {
     fixture: OpenWindowFixture,
     runtime: Runtime,
     domain: DomainName,
-    input: RelayBroadcast<RelayRecordBatch>,
-    output: RelayOwnerTask,
+    input: ProcessorFeed,
     _directory: tempfile::TempDir,
 }
 
@@ -89,13 +88,13 @@ impl OwnedUnit {
         let fixture = OpenWindowFixture::new();
         let directory = tempfile::tempdir().expect("the state directory opens");
         let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
-        let output = fixture.start_output(&runtime, &domain);
+        fixture.publish_schemas(&runtime, &domain);
+        let input = fixture.feed(&runtime, &domain);
         let unit = Self {
             fixture,
             runtime,
             domain,
-            input: RelayBroadcast::with_capacity(nonzero_capacity(4)),
-            output,
+            input,
             _directory: directory,
         };
         let schedule = unit.learn_owner(LOCAL, FIRST_HISTORY);
@@ -181,9 +180,8 @@ impl OwnedUnit {
     async fn begin_branch(&self, branch: &Option<BranchKey>) {
         let (acks, completion) = AckSet::root();
         self.input
-            .broadcast(self.fixture.input_batch(branch, 10, acks))
-            .await
-            .expect("the branch's row queues");
+            .publish(self.fixture.input_batch(branch, 10, acks))
+            .await;
         assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     }
 
@@ -247,13 +245,6 @@ impl OwnedUnit {
             .replicated_branch_lifecycle(&placement)
             .install(StdArc::new(BranchLifecycleCheckpoint::new(lifecycle)));
     }
-
-    async fn end(self) {
-        self.output
-            .stop(TaskStopWait::Finish { report_after: WAIT })
-            .await
-            .expect("the fixture relay owner stops");
-    }
 }
 
 fn messages(count: u64) -> nervix_models::WindowBound {
@@ -283,7 +274,6 @@ async fn a_unit_another_node_took_over_stores_its_last_lifecycle_in_its_own_hist
     let expected = FormedLifecycle::naming(FIRST_HISTORY, &[&alpha, &gamma]);
     assert_eq!(unit.stored(), expected);
     assert_eq!(unit.held(), expected);
-    unit.end().await;
 }
 
 /// The new owner may begin a branch of the same key, whose window is another one. A branch that
@@ -303,7 +293,6 @@ async fn a_branch_that_begins_on_a_lost_unit_keeps_its_window_in_the_units_histo
     assert_eq!(unit.window_history(&alpha).await, FIRST_HISTORY);
     assert_eq!(unit.window_history(&gamma).await, FIRST_HISTORY);
     processor.stop().await;
-    unit.end().await;
 }
 
 /// The checkpoint a unit hands over is its own as well, and so is the lifecycle it leaves behind
@@ -321,7 +310,6 @@ async fn a_unit_that_is_handed_over_leaves_its_lifecycle_in_its_own_history() {
     let expected = FormedLifecycle::naming(FIRST_HISTORY, &[&alpha]);
     assert_eq!(unit.stored(), expected);
     assert_eq!(unit.held(), expected);
-    unit.end().await;
 }
 
 /// A change can fail on a node after the node learned the unit's new owner. The node then puts back
@@ -345,7 +333,6 @@ async fn a_unit_put_back_after_a_failed_change_goes_on_in_its_own_history() {
     let expected = FormedLifecycle::naming(FIRST_HISTORY, &[&alpha, &gamma]);
     assert_eq!(unit.stored(), expected);
     assert_eq!(unit.held(), expected);
-    unit.end().await;
 }
 
 /// A unit its node owns again, after another node owned it, starts in the history that ownership
@@ -370,7 +357,6 @@ async fn a_unit_its_node_owns_again_goes_on_in_the_latest_history() {
     let expected = FormedLifecycle::naming(LATEST_HISTORY, &[&alpha, &gamma]);
     assert_eq!(unit.stored(), expected);
     assert_eq!(unit.held(), expected);
-    unit.end().await;
 }
 
 /// A unit of a stopped domain keeps its owner, whose history can go on meanwhile, as it does when
@@ -393,7 +379,6 @@ async fn a_unit_whose_domain_starts_again_goes_on_in_the_history_that_began_mean
     let expected = FormedLifecycle::naming(LATER_HISTORY, &[&alpha, &gamma]);
     assert_eq!(unit.stored(), expected);
     assert_eq!(unit.held(), expected);
-    unit.end().await;
 }
 
 /// An owner that stays goes on into a later history of its own with the unit it runs, so whatever
@@ -413,7 +398,6 @@ async fn a_unit_whose_owner_stays_stores_its_last_lifecycle_in_the_later_history
     let expected = FormedLifecycle::naming(LATER_HISTORY, &[&alpha, &gamma]);
     assert_eq!(unit.stored(), expected);
     assert_eq!(unit.held(), expected);
-    unit.end().await;
 }
 
 /// A node that already keeps the new owner's lifecycle keeps it while it ends the unit it lost: the
@@ -435,5 +419,4 @@ async fn a_units_last_lifecycle_never_replaces_the_new_owners() {
     let expected = FormedLifecycle::naming(LATER_HISTORY, &[&alpha, &beta]);
     assert_eq!(unit.stored(), expected);
     assert_eq!(unit.held(), expected);
-    unit.end().await;
 }

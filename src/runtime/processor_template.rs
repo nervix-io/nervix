@@ -1219,6 +1219,12 @@ impl BranchTemplate {
         let own_wasm_generation =
             self.own_wasm_generation(runtime, domain, &key, incarnation, wasm_generation);
         let delivery_lifetime = CancellationToken::new();
+        // Unparametrized execution runs outside every branch, so its relays have no lifetime either.
+        let branch_incarnation = if key.is_some() {
+            Some(incarnation)
+        } else {
+            None
+        };
         // The branch's work, its deliveries to other nodes included, reserves through its unit's
         // executor, bound to the unit's quiesce scope.
         let executor =
@@ -1235,8 +1241,8 @@ impl BranchTemplate {
                         relay: relay.clone(),
                         services: template.services.clone(),
                         key: key.clone(),
+                        incarnation: branch_incarnation,
                         delivery_lifetime: delivery_lifetime.clone(),
-                        executor: executor.clone(),
                     }),
                 )
             })

@@ -26,7 +26,7 @@ use nervix_models::{
 use nonzero_ext::nonzero;
 
 use super::*;
-use crate::runtime::{relay_boundary::RelayUnitOwner, runtime_lifecycle::ExecutionsStop};
+use crate::runtime::runtime_lifecycle::ExecutionsStop;
 
 #[nervix_primitives::test]
 async fn scheduled_relay_placement_does_not_create_metric_replication_state() {
@@ -491,13 +491,12 @@ async fn an_installed_owner_route_names_the_committed_revision_it_came_from() {
             .relay_services
             .get(&relay)
             .expect("the domain's execution has the relay");
-        assert_eq!(
-            services.owner_of(Unit::SINGLE),
-            Some(RelayUnitOwner {
-                node: owner,
-                installed_by: Some(revision),
-            })
-        );
+        let route = services
+            .unit(Unit::SINGLE)
+            .expect("an unparametrized relay is one unit")
+            .owner_route();
+        assert_eq!(route.owner(), Some(&owner));
+        assert_eq!(route.installed_by(), Some(revision));
     }
     let built = built.assured("the loop above applied two revisions");
     assert!(

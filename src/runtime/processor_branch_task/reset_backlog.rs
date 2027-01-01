@@ -19,7 +19,7 @@ use super::*;
 use crate::runtime::entity_gate::WasmStateResetGate;
 
 /// Why a unit refuses input of a reset's scope while nobody goes on with the reset.
-const RESET_STOPPED: &str = "WASM guest-state reset is not ready for this branch";
+pub(super) const RESET_STOPPED: &str = "WASM guest-state reset is not ready for this branch";
 
 /// The keys a WASM state reset covers in its unit during one turn of the unit's loop.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +93,8 @@ enum ResetGate {
 }
 
 /// What happens to input that reaches the unit now.
-enum InputFate {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputFate {
     Runs,
     Waits,
     Refused,
@@ -203,7 +204,7 @@ impl ResetBacklog {
     }
 
     /// What happens to input of `key` that reaches the unit now.
-    fn fate_of(&self, cover: ResetCover, key: &Option<BranchKey>) -> InputFate {
+    pub(super) fn fate_of(&self, cover: ResetCover, key: &Option<BranchKey>) -> InputFate {
         if cover.is_open() {
             return InputFate::Runs;
         }
@@ -227,6 +228,7 @@ impl ResetBacklog {
 
     /// Passes on `input`, which just left its relay, unless input that a reset let go of has yet to
     /// run: then it runs after that.
+    #[cfg(test)]
     pub(super) fn line_up(&mut self, input: ProcessorBranchInput) -> Option<ProcessorBranchInput> {
         if self.input.due.is_empty() {
             return Some(input);
@@ -236,6 +238,7 @@ impl ResetBacklog {
     }
 
     /// Passes on `input` unless the reset covers its key.
+    #[cfg(test)]
     pub(super) fn pass(
         &mut self,
         cover: ResetCover,
@@ -251,6 +254,7 @@ impl ResetBacklog {
 
     /// Passes on input that a claim or a retired transition released, except what the reset covers.
     /// The unit took that in before any input of its key that waits here, so it waits ahead of it.
+    #[cfg(test)]
     pub(super) fn pass_released(
         &mut self,
         cover: ResetCover,
@@ -273,6 +277,7 @@ impl ResetBacklog {
 
     /// Whether the unit leaves further input in its relays: while it runs what a reset let go of, or
     /// while as much waits here as the relays keep for the unit.
+    #[cfg(test)]
     pub(super) fn pauses_input(&self) -> bool {
         let capacity = match &self.gate {
             ResetGate::Closed(gate) => gate.capacity().max(1),
@@ -296,22 +301,19 @@ impl ResetBacklog {
     }
 
     /// Whether the unit has input to take that a reset let go of.
+    #[cfg(test)]
     pub(super) fn input_is_due(&self) -> bool {
         !self.input.due.is_empty()
     }
 
+    #[cfg(test)]
     pub(super) fn next_input(&mut self) -> Option<ProcessorBranchInput> {
         self.input.due.pop_front()
-    }
-
-    /// The input left here, for a unit that ends. Its claims end with it.
-    pub(super) fn into_input(self) -> impl Iterator<Item = ProcessorBranchInput> {
-        let Backlog { waiting, due } = self.input;
-        due.into_iter().chain(waiting)
     }
 }
 
 /// Refuses input of a scope whose reset stopped before it was ready: its source sends it again.
+#[cfg(test)]
 pub(super) fn refuse_stopped(input: ProcessorBranchInput) {
     input.return_to_source(RESET_STOPPED);
 }

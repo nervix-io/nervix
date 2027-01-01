@@ -21,8 +21,6 @@
     )
 )]
 
-use std::ops::Range;
-
 use error_stack::ResultExt as _;
 use nervix_interconnect::{
     RelayGrantRefusal, RelayQuestion, RelaySendProgress, RelayUndecidedRun, RemoteAckWatchCharge,
@@ -30,12 +28,9 @@ use nervix_interconnect::{
 };
 
 use super::{
-    relay_batch_delivery::{BatchDelivery, DeliveryEnd},
-    relay_boundary::{RelayDeliveryChannel, SubscribedNodes, UnusedRelayPosition, payload_branch},
-    relay_delivery_charge::{DeliveryCourse, OutboundQuestion, PreparationStep},
-    relay_held_messages::RelayHeldMessages,
+    relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
+    relay_delivery_charge::{DeliveryCourse, OutboundQuestion},
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
-    relay_slicing::{EncodedRelayBody, OutboundRelayBody},
     remote_ack_owner::RecordsReturn,
     remote_ack_registrar::{RegistrarLook, RegistrarPresence},
     remote_ack_watcher::RemoteAckWatcher,
@@ -255,6 +250,23 @@ pub(super) enum RemoteDispatchError {
         target: ClusterNodeName,
         sequence: u64,
     },
+    /// Another node owns the relay unit by a newer committed graph than the sender followed, so
+    /// the receiver gave the delivery back unadmitted.
+    #[error(
+        "relay delivery {sequence} was given back by node '{target}' because another node owns \
+         the unit"
+    )]
+    OwnedElsewhere {
+        target: ClusterNodeName,
+        sequence: u64,
+    },
+    /// This node is installing a newer graph that waits for the work this delivery belongs to, so
+    /// the delivery cannot wait for that installation to publish the next route.
+    #[error(
+        "cannot await a newer route past node '{target}' while an installation waits for work in \
+         hand"
+    )]
+    NoRouteBeforeWorkEnds { target: ClusterNodeName },
     #[error("relay delivery {sequence} on node '{target}' returned a non-terminal admission state")]
     AdmissionNonTerminal {
         target: ClusterNodeName,
@@ -272,7 +284,13 @@ impl RemoteDispatchError {
     /// unadmitted: no run of its receiver admitted one, and none can any more. Those rows can
     /// go to another owner without reaching two.
     pub(super) fn leaves_rows_unadmitted(&self) -> bool {
-        matches!(self, Self::Unreached { .. } | Self::Unadmitted { .. })
+        matches!(
+            self,
+            Self::Unreached { .. }
+                | Self::Unadmitted { .. }
+                | Self::OwnedElsewhere { .. }
+                | Self::NoRouteBeforeWorkEnds { .. }
+        )
     }
 
     /// What `refusal` asks of a batch for `target` that was too large as it was sent, or `None`
@@ -349,9 +367,9 @@ pub(crate) enum RemoteRelayDecodeError {
 }
 
 /// The rows a remote relay payload carries, decoded, and the branch they belong to.
-struct DecodedRemoteRows {
-    batch: RuntimeRecordBatch,
-    key: Option<BranchKey>,
+pub(super) struct DecodedRemoteRows {
+    pub(super) batch: RuntimeRecordBatch,
+    pub(super) key: Option<BranchKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -360,27 +378,6 @@ pub(super) enum RelayAdmissionUpdate {
     Alive,
     Admitted,
     Rejected(String),
-}
-
-/// A relay delivery as the transport hands it to the runtime, for tests that build one themselves.
-#[cfg(test)]
-pub(super) struct GrantedRelayPayload {
-    payload: RelayPayload,
-    ack_watches: Option<RemoteAckWatchCharge>,
-}
-
-struct RemoteRelayAdmissionContext<'a> {
-    registration: &'a RemoteAckRegistration,
-    transport: &'a RelayAdmission,
-    admitted: &'a mut bool,
-}
-
-/// Completes once the transport has cancelled the delivery `admission` belongs to.
-async fn until_delivery_cancelled(admission: Option<&RemoteRelayAdmissionContext<'_>>) {
-    match admission {
-        Some(admission) => admission.transport.cancelled().await,
-        None => std::future::pending().await,
-    }
 }
 
 /// One row's receiver-side acknowledgement, owned by the batch that admitted it. The batch
@@ -1072,6 +1069,7 @@ impl RemoteDispatcher {
                 // The receiver holds nothing of the delivery to cancel or reconcile.
                 RemoteDispatchError::ReceiveBounds { .. }
                 | RemoteDispatchError::DescriptionLimit { .. }
+                | RemoteDispatchError::OwnedElsewhere { .. }
                 | RemoteDispatchError::GrantRefused {
                     refusal: RelayGrantRefusal::ChannelUnopened,
                     ..
@@ -1251,6 +1249,7 @@ impl RemoteDispatcher {
             match answer {
                 Ok(
                     status @ (RelayAdmissionStatus::Admitted
+                    | RelayAdmissionStatus::OwnedElsewhere
                     | RelayAdmissionStatus::Rejected(_)
                     | RelayAdmissionStatus::BodyInterrupted
                     | RelayAdmissionStatus::Cancelled
@@ -1306,6 +1305,17 @@ impl RemoteDispatcher {
             RelayAdmissionStatus::Admitted => {
                 cancellation_guard.disarm();
                 FailedRelayAdmissionResolution::Admitted
+            }
+            RelayAdmissionStatus::OwnedElsewhere => {
+                cancellation_guard.disarm();
+                FailedRelayAdmissionResolution::Failed(
+                    original_error
+                        .change_context(TransportError::RelayOwnedElsewhere)
+                        .change_context(RemoteDispatchError::OwnedElsewhere {
+                            target: node_id.clone(),
+                            sequence: delivery.sequence,
+                        }),
+                )
             }
             RelayAdmissionStatus::Rejected(reason) => {
                 cancellation_guard.disarm();
@@ -1536,140 +1546,6 @@ impl RemoteDispatcher {
         StdArc::clone(&self.cluster.subscription_interest_index())
     }
 
-    /// Hands `batch`, which answers nothing and keeps no branch alive, to every node that the
-    /// channels of `nodes` lead to for its sessions.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "subscription delivery keeps its ordering state in its selected outbound \
-                      channel",
-            key = "subscription channel incarnation",
-            bound = "one admitted subscription payload at a time per retained channel"
-        )
-    )]
-    pub(super) async fn dispatch_subscription_fanout(
-        &self,
-        nodes: &SubscribedNodes<'_>,
-        unit: Unit,
-        batch: &RelayRecordBatch,
-        excluded_nodes: &BTreeSet<ClusterNodeName>,
-    ) {
-        let domain = nodes.domain;
-        let relay = nodes.relay;
-        let channels = &nodes.channels;
-        let local_node_id = self.local_node_id();
-        // One encode for the whole fanout. Every interested node carries this same allocation,
-        // and the first one serializes it inside its own outbound slot: the slot is what orders
-        // the batches a node receives, so an encode performed ahead of it lets a later batch
-        // overtake an earlier one. Each delivery to a node takes its share of this node's relay
-        // memory as one charge while it holds none of it: its question to the node, and the body
-        // too unless the batch's earlier node left one that the question finds room beside at
-        // once.
-        let mut outbound = OutboundRelayBody::new(&batch.batch);
-        for node_id in channels.subscribers() {
-            nervix_primitives::task::consume_budget().await;
-            if node_id == local_node_id || excluded_nodes.contains(node_id) {
-                continue;
-            }
-            let Some(outbound_slot) = channels.slot(node_id, relay) else {
-                continue;
-            };
-            let Some(_slot) = outbound_slot.lock_for_delivery().await else {
-                continue;
-            };
-            let timing = self.registry.timing();
-            let deadline = self.delivery_deadline(timing);
-            let course = DeliveryCourse {
-                node: node_id,
-                channel: RelayDeliveryChannel::new(&outbound_slot, None, nodes.executor),
-                deadline,
-                timing,
-                parts_memory: None,
-            };
-            let payload_of =
-                |rows: Range<usize>, encoded: EncodedRelayBody, acks, delivery| RelayPayload {
-                    ack_timing: timing,
-                    decoded_bytes: encoded.decoded_bytes,
-                    delivery,
-                    route: RelayPayloadRoute::SubscriptionFanout,
-                    domain: domain.clone(),
-                    relay: relay.clone(),
-                    unit,
-                    branch: payload_branch(batch),
-                    key: BranchKey::to_remote_key(&batch.key),
-                    batch_ipc: encoded.batch_ipc,
-                    metadata: batch.metadata.slice(rows.start, rows.len()).to_remote(),
-                    acks,
-                    admission: None,
-                };
-            // A subscriber node that applies backpressure holds the relay owner's fan-out back,
-            // as a BLOCKING session's full queue does. The delivery ends sooner only when the node
-            // withdraws its interest in the relay, as its last subscription to the relay ends,
-            // when it leaves the cluster, or when the delivery's admission bound passes. A node
-            // that withdrew takes nothing more, so its delivery is given up where it stands: the
-            // transport asks the node on its own to cancel whatever the delivery started there,
-            // and the fan-out goes on to the next node.
-            let withdrawn = self.subscription_interest.until_withdrawn(
-                node_id,
-                domain.as_str(),
-                relay.as_str(),
-            );
-            let sending = self.deliver_batch(course, &mut outbound, None, &payload_of);
-            let sent = nervix_primitives::select! {
-                biased;
-                () = withdrawn => None,
-                delivery = sending => Some(delivery),
-            };
-            let end = match sent {
-                Some(BatchDelivery::Admitted(_)) => continue,
-                Some(BatchDelivery::Ended(undelivered)) => undelivered.end,
-                None => {
-                    debug!(
-                        target_node = %node_id,
-                        domain = domain.as_str(),
-                        relay = relay.as_str(),
-                        "a subscriber node withdrew its interest in the relay, so the fan-out to \
-                         it ended"
-                    );
-                    continue;
-                }
-            };
-            match end {
-                DeliveryEnd::Cancelled => debug!(
-                    target_node = %node_id,
-                    domain = domain.as_str(),
-                    relay = relay.as_str(),
-                    "a subscriber node's channel ended before its delivery took its relay memory"
-                ),
-                // Every node takes the same body, so what cannot be encoded for one reaches none.
-                DeliveryEnd::Unprepared {
-                    failure,
-                    step: PreparationStep::Encoding,
-                } => {
-                    warn!(
-                        domain = domain.as_str(),
-                        relay = relay.as_str(),
-                        error = %format_args!("{failure:#}"),
-                        "failed to serialize remote subscription batch"
-                    );
-                    return;
-                }
-                DeliveryEnd::Unprepared {
-                    failure,
-                    step: PreparationStep::Charge,
-                }
-                | DeliveryEnd::Refused(failure) => warn!(
-                    target_node = %node_id,
-                    domain = domain.as_str(),
-                    relay = relay.as_str(),
-                    error = %format_args!("{failure:#}"),
-                    "failed to dispatch remote subscription payload"
-                ),
-            }
-        }
-    }
-
     /// Send `payload` to `node_id` until its receiver takes it in, under the retry policy of
     /// [`RelaySendAttempts`]: a capacity refusal or a failed send holds the delivery back and asks
     /// again, every time with `question`, so asking again takes no memory, until a permanent
@@ -1740,6 +1616,12 @@ impl RemoteDispatcher {
                         ));
                     }
                     return Err(error.change_context(RemoteDispatchError::BodyInterrupted {
+                        target: node_id.clone(),
+                        sequence: payload.delivery.sequence,
+                    }));
+                }
+                TransportError::RelayOwnedElsewhere => {
+                    return Err(error.change_context(RemoteDispatchError::OwnedElsewhere {
                         target: node_id.clone(),
                         sequence: payload.delivery.sequence,
                     }));
@@ -1860,72 +1742,13 @@ impl RemoteDispatcher {
     }
 }
 
-pub(super) fn push_remote_runtime_consumer(
-    consumers: &mut Vec<RemoteRuntimeConsumer>,
-    node_id: &ClusterNodeName,
-    relay: &RelayName,
-    mode: AckMode,
-) {
-    push_remote_scoped_runtime_consumer(consumers, node_id, relay, mode, None);
-}
-
-pub(super) fn push_remote_scoped_runtime_consumer(
-    consumers: &mut Vec<RemoteRuntimeConsumer>,
-    node_id: &ClusterNodeName,
-    relay: &RelayName,
-    mode: AckMode,
-    unit: Option<Unit>,
-) {
-    if let Some(existing) = consumers
-        .iter_mut()
-        .find(|consumer| consumer.node_id == node_id.clone() && consumer.relay == *relay)
-    {
-        let selected = match unit {
-            Some(unit) => existing.unit_modes.entry(unit).or_insert(mode),
-            None => existing.mode.get_or_insert(mode),
-        };
-        if mode == AckMode::Attached {
-            *selected = AckMode::Attached;
-        }
-        return;
-    }
-
-    consumers.push(RemoteRuntimeConsumer {
-        node_id: node_id.clone(),
-        relay: relay.clone(),
-        mode: unit.is_none().then_some(mode),
-        unit_modes: match unit {
-            Some(unit) => BTreeMap::from([(unit, mode)]),
-            None => BTreeMap::new(),
-        },
-    });
-}
-
 /// The instantiated relay a remote payload is delivered into: the boundary services that own it,
 /// the schema its Arrow batch must decode against, and the parametrizer whose partitions decide
 /// about its branches.
 pub(in crate::runtime) struct RemoteRelayTarget {
     pub(super) services: Arc<RelayBoundaryServices>,
     pub(super) schema: Arc<CompiledSchema>,
-    parametrizer: Option<ParametrizerName>,
-}
-
-/// The unit the rows of an ingress delivery enter their relay at, as the delivery's sender names it.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::runtime) struct RelayIngress {
-    pub(super) unit: Unit,
-    /// The committed runtime revision that installed the route the sender followed to the unit's
-    /// owner; absent for a route no committed revision installed.
-    pub(super) followed: Option<u64>,
-}
-
-/// Whether the rows of an ingress delivery enter on this node, by the route it installed.
-enum RelayIngressOwnership {
-    Local,
-    /// This node has yet to install the change that settles whose unit it is: the one the sender's
-    /// route came from, or the failover of an owner that left the cluster.
-    AwaitingRoute,
-    Other,
+    pub(super) parametrizer: Option<ParametrizerName>,
 }
 
 impl Runtime {
@@ -2009,85 +1832,6 @@ impl Runtime {
         dispatcher.local_node_id() == node_id
     }
 
-    pub(crate) async fn handle_remote_stream(
-        &self,
-        payload: RelayPayload,
-        mut transport_admission: RelayAdmission,
-        routing: &mut DomainRoutingCache,
-    ) -> Result<(), Report<RuntimeError>> {
-        let Some(admission) = payload.admission.clone() else {
-            let error = Report::new(RemoteRelayDecodeError::MissingAdmission).change_context(
-                RuntimeError::decode_remote_relay(&payload.domain, &payload.relay),
-            );
-            return Err(error);
-        };
-        let branch = match BranchKey::from_remote_key(payload.key.clone()) {
-            Ok(Some(branch)) => Some(branch.as_str().to_string()),
-            Ok(None) | Err(_) => None,
-        };
-        self.inner
-            .fault_injection
-            .pause_remote_relay_admission_if_armed(&payload.domain, branch.as_deref())
-            .await;
-        let ack_watches = transport_admission.take_ack_watches();
-        let mut admitted = false;
-        let result = match payload.route {
-            RelayPayloadRoute::Routed(_) => {
-                self.handle_remote_stream_payload_with_admission(
-                    payload,
-                    ack_watches,
-                    None,
-                    routing,
-                    Some(RemoteRelayAdmissionContext {
-                        registration: &admission,
-                        transport: &transport_admission,
-                        admitted: &mut admitted,
-                    }),
-                )
-                .await
-            }
-            RelayPayloadRoute::SubscriptionFanout => {
-                self.handle_remote_subscription_payload_with_admission(
-                    payload,
-                    routing,
-                    Some(RemoteRelayAdmissionContext {
-                        registration: &admission,
-                        transport: &transport_admission,
-                        admitted: &mut admitted,
-                    }),
-                )
-                .await
-            }
-            RelayPayloadRoute::Ingress { installed_by } => {
-                let ingress = RelayIngress {
-                    unit: payload.unit,
-                    followed: installed_by,
-                };
-                self.handle_remote_stream_payload_with_admission(
-                    payload,
-                    ack_watches,
-                    Some(ingress),
-                    routing,
-                    Some(RemoteRelayAdmissionContext {
-                        registration: &admission,
-                        transport: &transport_admission,
-                        admitted: &mut admitted,
-                    }),
-                )
-                .await
-            }
-        };
-        if !admitted && let Err(error) = &result {
-            self.send_remote_relay_admission_outcome(
-                &admission,
-                RemoteAckOutcome::NoAck(format!("{error:#}")),
-            )
-            .await;
-        }
-        result?;
-        Ok(())
-    }
-
     pub(super) async fn send_remote_relay_admission_outcome(
         &self,
         admission: &RemoteAckRegistration,
@@ -2139,193 +1883,14 @@ impl Runtime {
         })
     }
 
-    /// Whether the rows of `ingress` enter `services` on this node. `applied` is the newest
-    /// runtime revision this node is known to have applied before `services` was read.
-    fn relay_ingress_ownership(
-        &self,
-        services: &RelayBoundaryServices,
-        ingress: RelayIngress,
-        applied: Option<u64>,
-    ) -> RelayIngressOwnership {
-        if services.is_dropped() {
-            return RelayIngressOwnership::Local;
-        }
-        let owners = services.owners.load();
-        let dispatcher = self.inner.remote_dispatcher.load();
-        match (owners.owner_of(ingress.unit), dispatcher.as_deref()) {
-            (Some(owner), Some(dispatcher)) if owner == dispatcher.local_node_id() => {
-                RelayIngressOwnership::Local
-            }
-            (None, None) => RelayIngressOwnership::Local,
-            (Some(owner), Some(dispatcher)) if !dispatcher.interconnect.target_is_live(owner) => {
-                RelayIngressOwnership::AwaitingRoute
-            }
-            _ if owners.is_behind(ingress.followed, applied) => {
-                RelayIngressOwnership::AwaitingRoute
-            }
-            _ => RelayIngressOwnership::Other,
-        }
-    }
-
-    /// The relay a delivery's rows enter on this node, once this node instantiates it.
-    ///
-    /// A delivery can reach this node before the installation that instantiates its relay
-    /// publishes it: the delivery is held, with the room its grant reserved, until the relay is
-    /// instantiated, and asks again at the delivery's retry cadence. The hold ends with the
-    /// delivery: `None` once `cancelled` resolves, when its sender cancelled it or its sender's run
-    /// ended, and the relay's absence once the delivery's own admission bound passes.
-    ///
-    /// An ingress delivery whose unit the installed route gives to another node also waits, while
-    /// this node has yet to install the change that settles whose the unit is. Every node installs
-    /// a change on its own, so the sender can already be on the route that names this node while
-    /// this node still installs the same change, and a failover is still to come for an owner that
-    /// left. When the sender is the one behind, the delivery is refused at once: held, it would
-    /// keep the sender from installing the change that ends it.
-    pub(in crate::runtime) async fn wait_for_remote_stream_target(
-        &self,
-        routing: &mut DomainRoutingCache,
-        domain: &DomainName,
-        relay: &RelayName,
-        ingress: Option<RelayIngress>,
-        timing: nervix_models::RemoteAckTiming,
-        cancelled: impl std::future::Future<Output = ()>,
-    ) -> error_stack::Result<Option<RemoteRelayTarget>, RuntimeError> {
-        let deadline = Instant::now()
-            .checked_add(timing.remote_relay_total_timeout)
-            .assured("a validated total admission budget fits the monotonic clock");
-        let mut waits = RuntimeReconnectBackoff {
-            initial: timing.retry_interval(),
-            next: timing.retry_interval(),
-            max: timing.retry_ceiling(),
-            settings: nervix_connector::RetryBackoffSettings::default(),
-        };
-        tokio::pin!(cancelled);
-        // Read before the routes it is compared with, so the routes show every change it counts.
-        // The first look goes without it: the relay's own route settles nearly every delivery, and
-        // one it does not settle is asked about again.
-        let mut applied = None;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let error = match self.remote_stream_target(routing.load(), domain, relay) {
-                Ok(target) => {
-                    let ownership = match ingress {
-                        Some(ingress) => {
-                            self.relay_ingress_ownership(&target.services, ingress, applied)
-                        }
-                        None => RelayIngressOwnership::Local,
-                    };
-                    match ownership {
-                        RelayIngressOwnership::Local => return Ok(Some(target)),
-                        RelayIngressOwnership::AwaitingRoute => {
-                            Report::new(RuntimeError::relay_not_instantiated(domain, relay))
-                        }
-                        RelayIngressOwnership::Other => {
-                            return Err(Report::new(RuntimeError::relay_not_instantiated(
-                                domain, relay,
-                            )));
-                        }
-                    }
-                }
-                Err(error) => error,
-            };
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(error);
-            }
-            let ask_again = now
-                .checked_add(waits.take_next_delay())
-                .assured("a wait bounded by the retry ceiling fits the monotonic clock")
-                .min(deadline);
-            nervix_primitives::select! {
-                biased;
-                () = &mut cancelled => return Ok(None),
-                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Held delivery waits for its relay to be instantiated. https://app.clickup.com/t/86bd8220c", sleep_until(ask_again)) => {}
-            }
-            applied = self.latest_applied_runtime_revision();
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) async fn handle_remote_stream_payload_with_owner_ingress(
-        &self,
-        remote: RelayPayload,
-        owner_ingress: bool,
-    ) -> error_stack::Result<(), RuntimeError> {
-        self.handle_granted_relay_payload(self.granted_relay_payload(remote), owner_ingress)
-            .await
-    }
-
-    /// `payload` as the transport hands it to the runtime once it granted the delivery: its body
-    /// under the grant's charge, beside the grant's charge of the watches of the rows it registers.
-    #[cfg(test)]
-    pub(super) fn granted_relay_payload(&self, mut payload: RelayPayload) -> GrantedRelayPayload {
-        let body = payload.batch_ipc.to_vec();
-        payload.batch_ipc = crate::runtime_schema::granted_relay_body(self.executor(), body);
-        let watches = NonZeroUsize::new(payload.acks.iter().flatten().count());
-        let ack_watches = watches.map(|watches| self.charged_ack_watches(watches));
-        GrantedRelayPayload {
-            payload,
-            ack_watches,
-        }
-    }
-
-    /// The charge of `watches` acknowledgement watches, as the grant of their delivery takes it.
-    #[cfg(test)]
-    pub(super) fn charged_ack_watches(&self, watches: NonZeroUsize) -> RemoteAckWatchCharge {
-        let bytes = RemoteAckWatchCharge::bytes(watches);
-        let charge = self
-            .executor()
-            .try_reserve(nervix_execution::DataKind::Arriving, bytes)
-            .assured("the fixture grants its delivery while the node's Data total has room");
-        let (ack_watches, rest) = RemoteAckWatchCharge::split_from(charge, watches)
-            .assured("the charge covers exactly the watches");
-        assert_eq!(rest.bytes(), 0);
-        ack_watches
-    }
-
-    #[cfg(test)]
-    pub(super) async fn handle_granted_relay_payload(
-        &self,
-        granted: GrantedRelayPayload,
-        owner_ingress: bool,
-    ) -> error_stack::Result<(), RuntimeError> {
-        let GrantedRelayPayload {
-            payload,
-            ack_watches,
-        } = granted;
-        let Some(mut routing) = self.domain_routing_cache(&payload.domain) else {
-            return Err(Report::new(RuntimeError::relay_not_instantiated(
-                &payload.domain,
-                &payload.relay,
-            )));
-        };
-        let followed = match payload.route {
-            RelayPayloadRoute::Ingress { installed_by } => installed_by,
-            RelayPayloadRoute::Routed(_) | RelayPayloadRoute::SubscriptionFanout => None,
-        };
-        let ingress = owner_ingress.then_some(RelayIngress {
-            unit: payload.unit,
-            followed,
-        });
-        self.handle_remote_stream_payload_with_admission(
-            payload,
-            ack_watches,
-            ingress,
-            &mut routing,
-            None,
-        )
-        .await
-    }
-
     /// The rows `remote` carries, decoded against `schema` and checked against the metadata and
     /// acknowledgement sidecars that travel with them, and the branch they belong to.
     ///
     /// The grant the body arrived under charged room to decode it. Once it is decoded, the body's
     /// charge keeps the body and the decoded columns, which the runtime holds until it has taken
     /// the batch in, and returns the decode room they did not need, so a delivery waiting for its
-    /// relay's buffer holds no more memory in the node's total than its data. The decoding runs
-    /// through `executor`, which counts for the relay the delivery reached.
-    async fn decode_remote_rows(
+    /// relay's buffer holds no more memory in the node's total than its data.
+    pub(super) async fn decode_remote_rows(
         &self,
         executor: &Executor,
         schema: &CompiledSchema,
@@ -2364,17 +1929,14 @@ impl Runtime {
                 rows,
             }));
         }
-        let key = BranchKey::from_remote_key(std::mem::replace(
-            &mut remote.key,
-            nervix_models::RemoteBranchKey::Unparametrized,
-        ))
-        .change_context(RemoteRelayDecodeError::BranchKey)?;
+        let key = BranchKey::from_remote_key(remote.key.clone())
+            .change_context(RemoteRelayDecodeError::BranchKey)?;
         Ok(DecodedRemoteRows { batch, key })
     }
 
     /// Checks that the unit a payload is addressed to is the unit of the relay its key lands in, so
     /// a batch never enters the buffer, presence or state of a partition that does not own its key.
-    fn check_remote_unit(
+    pub(super) fn check_remote_unit(
         services: &RelayBoundaryServices,
         key: &Option<BranchKey>,
         addressed: Unit,
@@ -2394,7 +1956,7 @@ impl Runtime {
     /// The first rows of a branch can arrive before the partition's decision to create it does. So
     /// the owner's table is read for a branch this node does not know, and while the owner cannot
     /// be reached, the rows count ahead of this node's table.
-    async fn branch_of_received_rows(
+    pub(super) async fn branch_of_received_rows(
         &self,
         remote: &RelayPayload,
         parametrizer: Option<&ParametrizerName>,
@@ -2413,7 +1975,7 @@ impl Runtime {
 
     /// The branch that has the rows of `remote`, received under `key` for the sessions here, as
     /// this node counts it. `None` when no partition decides about the rows.
-    fn branch_of_session_rows(
+    pub(super) fn branch_of_session_rows(
         &self,
         remote: &RelayPayload,
         parametrizer: Option<&ParametrizerName>,
@@ -2427,329 +1989,6 @@ impl Runtime {
             key?,
             incarnation,
         )
-    }
-
-    /// Take the rows `remote` carries into this node's relay: at the relay's owner here for a
-    /// delivery that names an `ingress`, and for the relay's consumers here otherwise.
-    ///
-    /// The delivery holds all the relay memory it needs when it comes here: its body carries the
-    /// grant's charge, which pays for the decoding too, and `ack_watches` is the grant's charge of
-    /// the watches of the rows it registers. No step here asks the relay class for more, because
-    /// it would wait behind the deliveries that wait for this one's memory.
-    async fn handle_remote_stream_payload_with_admission(
-        &self,
-        mut remote: RelayPayload,
-        ack_watches: Option<RemoteAckWatchCharge>,
-        ingress: Option<RelayIngress>,
-        routing: &mut DomainRoutingCache,
-        admission: Option<RemoteRelayAdmissionContext<'_>>,
-    ) -> error_stack::Result<(), RuntimeError> {
-        let target = trace_relay_admission_step(
-            "relay target",
-            self.wait_for_remote_stream_target(
-                routing,
-                &remote.domain,
-                &remote.relay,
-                ingress,
-                remote.ack_timing,
-                until_delivery_cancelled(admission.as_ref()),
-            ),
-        )
-        .await?;
-        let Some(RemoteRelayTarget {
-            services,
-            schema,
-            parametrizer,
-        }) = target
-        else {
-            return Ok(());
-        };
-        // The delivery reached its relay: its body, the rows it decodes into and the watches of
-        // those rows count for the relay from here on. Until now they counted for the node alone.
-        let executor = services.executor_for_relay(self.executor());
-        remote.batch_ipc = remote.batch_ipc.counted_for(&executor);
-        let ack_watches = ack_watches.map(|watches| watches.counted_for(&executor));
-        let dispatcher = self.inner.remote_dispatcher.load_full();
-        if let Some(dispatcher) = &dispatcher
-            && ack_watches.is_some()
-        {
-            self.inner
-                .fault_injection
-                .fill_transfer_room_before_decoding_if_armed(
-                    dispatcher.local_node_id(),
-                    &dispatcher.executor,
-                );
-        }
-        let row_decode = trace_relay_admission_step(
-            "relay row decode",
-            self.decode_remote_rows(&executor, &schema, &mut remote),
-        )
-        .await;
-        let decoded = match row_decode {
-            Ok(decoded) => decoded,
-            Err(report) => {
-                return Err(report.change_context(RuntimeError::decode_remote_relay(
-                    &remote.domain,
-                    &remote.relay,
-                )));
-            }
-        };
-        if let Err(report) = Self::check_remote_unit(&services, &decoded.key, remote.unit) {
-            return Err(report.change_context(RuntimeError::decode_remote_relay(
-                &remote.domain,
-                &remote.relay,
-            )));
-        }
-        let span = match remote.route {
-            RelayPayloadRoute::Routed(first) => {
-                let rows = decoded.batch.batch().num_rows().arch_into();
-                let span = first
-                    .span(rows)
-                    .ok_or_else(|| Report::new(RemoteRelayDecodeError::MessageSpan { rows }))
-                    .change_context(RuntimeError::decode_remote_relay(
-                        &remote.domain,
-                        &remote.relay,
-                    ))?;
-                Some(span)
-            }
-            RelayPayloadRoute::Ingress { .. } | RelayPayloadRoute::SubscriptionFanout => None,
-        };
-        // The sender counts the rows in their branch until this node has admitted them, so this
-        // node counts them before it does. From then on it counts them, and each row's answer until
-        // the sender has it.
-        let branch = nervix_primitives::select! {
-            biased;
-            () = until_delivery_cancelled(admission.as_ref()) => return Ok(()),
-            branch = trace_relay_admission_step(
-                "branch of the rows",
-                self.branch_of_received_rows(
-                    &remote,
-                    parametrizer.as_ref(),
-                    decoded.key.as_ref(),
-                ),
-            ) => branch,
-        };
-        let work = branch
-            .zip(remote.branch)
-            .map(|(branch, rows)| branch.carry_on(rows.origin.into()));
-        let mut watches = Vec::with_capacity(remote.acks.iter().flatten().count());
-        let mut acks = Vec::with_capacity(remote.acks.len());
-        for registration in remote.acks {
-            let Some(registration) = registration else {
-                acks.push(AckSet::empty());
-                continue;
-            };
-            // The row is finished for a stop only once the node that forwarded it took its outcome,
-            // so its root stays counted here until the watch that sends the outcome ends.
-            let (record_acks, completion) =
-                AckSet::answered_root(services.domain_ack_tracker.clone(), work.as_ref());
-            watches.push(RemoteAckWatch::new(
-                completion,
-                registration,
-                remote.ack_timing,
-            ));
-            acks.push(record_acks);
-        }
-        let mut batch = RelayRecordBatch::from_runtime_batch(
-            schema,
-            decoded.key,
-            decoded.batch,
-            RecordMetadataColumns::from_remote(remote.metadata),
-            RowAcks::new(acks, work),
-        )
-        .map_err(|error| {
-            error
-                .change_context(RemoteRelayDecodeError::Batch)
-                .change_context(RuntimeError::decode_remote_relay(
-                    &remote.domain,
-                    &remote.relay,
-                ))
-        })?;
-        // The batch has passed the sending node's dispatch gate, whether its owner there routed it
-        // to the relay's consumers here or a producer there delivered it to the relay's owner here.
-        // Count it on this node before acknowledging admission ends the sender's count, so a
-        // cluster drain cannot see the batch missing from both nodes.
-        // The count ends only after the delivery answered its own shares, so a stop that finds it
-        // gone finds the roots those answers resolved.
-        let received = services.begin_received_admission(remote.unit);
-        if let Some(span) = span {
-            // A peer can observe admission through a status request before its ACK. Publish the
-            // hold before either path can tell the sender it may release its copy.
-            let held_messages = services.fanout.held_messages();
-            held_messages.claim(&mut batch);
-            batch.relay_hold =
-                RelayHeldMessages::admit_routed(held_messages, span, batch.held_bytes());
-        }
-        if let Some(admission) = &admission
-            && admission.transport.admit() == RelayAdmissionDecision::Cancelled
-        {
-            debug!(target: "nervix_relay_admission", "relay delivery cancelled before admission");
-            return Ok(());
-        }
-        // The records' watches start only now that this node has admitted them. Before that their
-        // sender answers for them, and may have carried them on to another owner, so a watch of a
-        // cancelled delivery would fail records that owner took in.
-        //
-        // A node that has not joined a cluster has no registrar to report an acknowledgement to.
-        if let Some(dispatcher) = dispatcher
-            && !watches.is_empty()
-        {
-            let charge = ack_watches
-                .assured("a grant charges the watches of every row its delivery registers");
-            self.spawn_remote_ack_watchers(
-                remote.domain.clone(),
-                services.domain_clock.clone(),
-                dispatcher,
-                watches,
-                charge,
-                remote.ack_timing,
-            );
-        }
-        // Take queue turns before answering the sending node with Ack so a later owner's batch
-        // cannot overtake this batch while a staying reader's queue is full or while this task
-        // yields between the reply and local dispatch.
-        let routed_turns = ingress
-            .is_none()
-            .then(|| services.begin_routed_turns(remote.unit));
-        if let Some(admission) = admission {
-            *admission.admitted = true;
-            debug!(target: "nervix_relay_admission", "relay delivery admitted");
-            trace_relay_admission_step(
-                "admission reply",
-                self.send_remote_relay_admission_outcome(
-                    admission.registration,
-                    RemoteAckOutcome::Ack,
-                ),
-            )
-            .await;
-            self.inner
-                .fault_injection
-                .pause_remote_relay_dispatch_if_armed(&remote.domain, ingress.is_none())
-                .await;
-        }
-        let dispatch = if ingress.is_some() {
-            let ingested = trace_relay_admission_step(
-                "relay owner ingress",
-                self.ingest_stream_boundary_message(
-                    &remote.domain,
-                    &remote.relay,
-                    &services,
-                    &batch,
-                    &executor,
-                    OwnerEntry::Accepted,
-                ),
-            )
-            .await;
-            match &ingested {
-                Ok(()) => batch.ack_success(),
-                Err(rejected) => {
-                    // A route change can move the relay's owner before this node's buffer took the
-                    // rows, and the new owner on another node can take the first of them before
-                    // the rest fails.
-                    for ack in rejected.release_taken(&batch.acks) {
-                        ack.no_ack("failed to dispatch remote relay message through local runtime");
-                    }
-                }
-            }
-            ingested
-        } else {
-            trace_relay_admission_step(
-                "routed relay dispatch",
-                services.dispatch_routed_message_with_turns(remote.unit, &mut batch, routed_turns),
-            )
-            .await
-        };
-        drop(received);
-        if dispatch.is_ok() {
-            return Ok(());
-        }
-        Err(Report::new(RuntimeError::DispatchRemoteRelay {
-            domain: remote.domain,
-            relay: remote.relay,
-        }))
-    }
-
-    async fn handle_remote_subscription_payload_with_admission(
-        &self,
-        mut remote: RelayPayload,
-        routing: &mut DomainRoutingCache,
-        admission: Option<RemoteRelayAdmissionContext<'_>>,
-    ) -> error_stack::Result<(), RuntimeError> {
-        let RemoteRelayTarget {
-            services,
-            schema,
-            parametrizer,
-        } = self.remote_stream_target(routing.load(), &remote.domain, &remote.relay)?;
-        if remote.acks.iter().any(Option::is_some) {
-            let error = Report::new(RemoteRelayDecodeError::SubscriptionAcks).change_context(
-                RuntimeError::decode_remote_relay(&remote.domain, &remote.relay),
-            );
-            return Err(error);
-        }
-        let executor = services.executor_for_relay(self.executor());
-        remote.batch_ipc = remote.batch_ipc.counted_for(&executor);
-        let decoded = match self
-            .decode_remote_rows(&executor, &schema, &mut remote)
-            .await
-        {
-            Ok(decoded) => decoded,
-            Err(report) => {
-                return Err(report.change_context(RuntimeError::decode_remote_relay(
-                    &remote.domain,
-                    &remote.relay,
-                )));
-            }
-        };
-        // Before this node admits the rows, because the sender tells it of their branch's end next.
-        let branch =
-            self.branch_of_session_rows(&remote, parametrizer.as_ref(), decoded.key.as_ref());
-        let rows = RowAcks::unanswered(remote.acks.len(), branch);
-        let batch = RelayRecordBatch::from_runtime_batch(
-            schema,
-            decoded.key,
-            decoded.batch,
-            RecordMetadataColumns::from_remote(remote.metadata),
-            rows,
-        )
-        .map_err(|error| {
-            error
-                .change_context(RemoteRelayDecodeError::Batch)
-                .change_context(RuntimeError::decode_remote_relay(
-                    &remote.domain,
-                    &remote.relay,
-                ))
-        })?;
-        if let Some(admission) = admission {
-            if admission.transport.admit() == RelayAdmissionDecision::Cancelled {
-                return Ok(());
-            }
-            let turn = services.begin_subscription_turn();
-            *admission.admitted = true;
-            self.send_remote_relay_admission_outcome(admission.registration, RemoteAckOutcome::Ack)
-                .await;
-            services
-                .fanout_local_subscriptions_with_turn(&batch, turn)
-                .await;
-            return Ok(());
-        }
-        services.fanout_local_subscriptions(&batch).await;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) async fn handle_remote_subscription_payload(
-        &self,
-        remote: RelayPayload,
-    ) -> Result<(), Report<RuntimeError>> {
-        let Some(mut routing) = self.domain_routing_cache(&remote.domain) else {
-            return Err(Report::new(RuntimeError::relay_not_instantiated(
-                &remote.domain,
-                &remote.relay,
-            )));
-        };
-        let GrantedRelayPayload { payload, .. } = self.granted_relay_payload(remote);
-        self.handle_remote_subscription_payload_with_admission(payload, &mut routing, None)
-            .await
     }
 
     /// Applies the outcome `resolver` returned for a registration of this node, for the loop that

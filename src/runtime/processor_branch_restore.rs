@@ -701,10 +701,10 @@ impl BuiltBranches {
             _ => {}
         }
         let offered = lifecycle.offered_lsm(template.may_have_given_keys_away());
-        parts.set_version(lifecycle.lsm());
+        parts.go_on_from(lifecycle.lsm());
         if !still_form(&lifecycle, template, parts) {
             // The unit's next snapshot stores what its lifecycle says now.
-            parts.set_version(parts.next_lifetime());
+            parts.advance_version();
         }
         runtime.release_restored_branch_lru_snapshot(lifecycle);
         if moved_away > 0 {

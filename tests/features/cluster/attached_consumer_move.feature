@@ -70,21 +70,22 @@ Feature: Attached acknowledgements across consumer moves
       "event_id":"before","branch_name":"a","sequence":1
       """
     And within "30s" Kafka consumer group "moved_sink_group_{{test_id}}" next offset for topic "moved_sink_in_{{test_id}}" partition 0 is "at least 1"
-    Given admitted remote relay dispatch for domain "{{domain}}" is paused
+    Given emitters of domain "{{domain}}" take nothing from their relays
     When Kafka message is published to topic "moved_sink_in_{{test_id}}"
       """
       {"event_id":"routed","branch_name":"a","sequence":2}
       """
-    Then the admitted remote relay dispatch pause for domain "{{domain}}" is reached
+    Then node "node-3" eventually reports held memory "relays" between 1 and 4095 bytes
     Given the entity gate for domain "{{domain}}" pauses after engagement
     When these Plexus commands begin executing in the background
       """
       RELOCATE EMITTER moved_emitter ONTO NODE node-2 IGNORE PREFERENCES;
       """
     Then the entity gate pause for domain "{{domain}}" is reached
-    # Admission owns this batch until dispatch finishes. Close the handoff gate before releasing
-    # it, so the former owner rejects it and the sender retries against the destination's route.
-    When the admitted remote relay dispatch pause for domain "{{domain}}" is released
+    # The relay on the emitter's present node holds the batch, and the emitter has not taken it when
+    # the handoff closes its gates. They let the batch pass to the emitter, which publishes it before
+    # it moves.
+    When emitters of domain "{{domain}}" take from their relays again
     And the entity gate pause for domain "{{domain}}" is released
     Then the background Plexus execution succeeds
     When these Plexus commands are executed on the leader node
@@ -110,9 +111,10 @@ Feature: Attached acknowledgements across consumer moves
       """
     And within "30s" Kafka consumer group "moved_sink_group_{{test_id}}" next offset for topic "moved_sink_in_{{test_id}}" partition 0 is "at least 3"
 
-  # The owner holds a buffered batch while a move changes the routes it fans out on. The batch waits
-  # for the move and then reaches every attached emitter where it runs then: it is never refused,
-  # so its source never hears a negative acknowledgement and sends nothing again.
+  # A batch stands at the entrance of the relay on its owner while a move changes where the relay's
+  # readers run. The batch waits for the move and then reaches every attached emitter where it runs
+  # then: it is never refused, so its source never hears a negative acknowledgement and sends nothing
+  # again.
   Scenario: A relay owner fans out to every attached emitter when one moves away from its sibling
     Given Kafka is running
     And the production sticky scheduler is configured

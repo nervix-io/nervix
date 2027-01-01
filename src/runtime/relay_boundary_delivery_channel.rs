@@ -60,14 +60,6 @@ impl<'a> RelayDeliveryChannel<'a> {
         self.producer_lifetime.is_some()
     }
 
-    pub(super) fn cancellation_refusal(self) -> RelayRefusal {
-        if self.producer_ended() {
-            RelayRefusal::ProducerLifetimeEnded
-        } else {
-            RelayRefusal::ChannelRetired
-        }
-    }
-
     pub(in crate::runtime) async fn while_producer_lives<T>(
         self,
         work: impl std::future::Future<Output = T>,

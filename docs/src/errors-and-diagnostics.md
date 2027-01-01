@@ -2264,16 +2264,18 @@ since registry validation reads the declaration they leave. An automatic inherit
 observed after the commit and is never refused; see
 [Inherited Partitions](./partitioned-branches.md#the-branch-maximum-of-an-observed-count).
 
-`ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while the
-parametrizer's previous partition count still has keys to move, is refused before anything is
+`ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while
+the parametrizer's previous partition count still has keys to move, is refused before anything is
 committed with `TransactionPlanningError::ParametrizerPartitionsStillMoving`, which names the
 operation, the domain, the parametrizer and both counts, such as `parametrizer 'by_tenant' in domain
-'payments' is still moving keys placed under its previous partition count 4 to its current count 8; change its partition count again once
-DESCRIBE PARAMETRIZER reports no previous partitions`. A claim that cannot move a key, because its holder's
-owner does not answer or refuses, keeps the key's records parked and tries again; it reports a
-`PartitionClaimError` naming the entity and unit at `warn`. `DESCRIBE PARAMETRIZER` reports `keys pending:
-unavailable` with the `TransitionHoldingsError` that names the unit whose owner did not answer. A domain build whose committed schedule lacks a unit its relay
-needs reports `ExecutionBuildError::RelayUnitNotScheduled`, naming the relay and the unit.
+'payments' is still moving keys placed under its previous partition count 4 to its current count 8;
+change its partition count again once DESCRIBE PARAMETRIZER reports no previous partitions`. A claim
+that cannot move a key, because its holder's owner does not answer or refuses, keeps the key's
+records waiting and tries again; it reports a `PartitionClaimError` naming the entity and unit at
+`warn`. `DESCRIBE PARAMETRIZER` reports `keys pending: unavailable` with the
+`TransitionHoldingsError` that names the unit whose owner did not answer. A domain build whose
+committed schedule lacks a unit its relay needs reports
+`ExecutionBuildError::RelayUnitNotScheduled`, naming the relay and the unit.
 
 The domain-wide placement editor retains typed name and positive-integer rank parse failures
 under `PlacementDraftError` and preserves the editable draft. The server decides hop applicability
@@ -3219,14 +3221,14 @@ Each failure reports its owner's typed context above the cause it kept:
   report.
 - `RelayRefusal` beneath a refused forward, a correlator's included: a relay that does not take a
   batch hands back the rows it did not take with the reason, and the node keeps it beneath its own
-  context; a generator whose flush a relay refused renders it after its reported flush failure. The reason is the relay's producer, channel or service lifetime that ended, its owner or
-  owner buffer that is unavailable, a routing change before the owner's fan-out or a routed
-  delivery, an attached delivery no consumer can take, a batch whose relay partition cannot be
-  resolved, a domain time the relay cannot read, a branch that holds no part of the relay, or a
-  delivery to another node whose acknowledgements could not be stored, whose body could not be
-  encoded or that was not admitted, with that failure beneath. A refusal that answers the rows'
-  acknowledgements answers them with the same reason. A forward handed to a branch task or branch
-  sender that has already ended reaches no relay, so it keeps no reason beneath.
+  context; a generator whose flush a relay refused renders it after its reported flush failure. The
+  reason is the relay's producer, channel or service lifetime that ended, a reader that ended before
+  it took the batch, an owner that is unavailable, an attached delivery no consumer can take, a
+  batch whose relay partition or branch cannot be resolved, a branch that holds no part of the
+  relay, or a delivery to another node whose acknowledgements could not be stored, whose body could
+  not be encoded or that was not admitted, with that failure beneath. A refusal that answers the
+  rows' acknowledgements answers them with the same reason. A forward handed to a branch task or
+  branch sender that has already ended reaches no relay, so it keeps no reason beneath.
 - `RelayProcessorError` for a relay processor's input and its own operation: collected input that
   cannot be inspected or concatenated, an unprepared `FROM WHERE` or `FILTER WHERE` program, an
   execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key program whose input
@@ -3455,8 +3457,7 @@ the gate. An engagement that reaches a node whose runtime stopped, or that was s
 its relays when the runtime stopped, reports `EntityGateOperationError::RuntimeStopped` naming the
 domain; a peer receives it as a failed operation, not as a rejection of its identity or scope.
 
-A listing that arrives but names a
-branch key that does not decode is a failure of its own, distinct
+A listing that arrives but names a branch key that does not decode is a failure of its own, distinct
 from a failed request. A relay payload that does not decode is `RuntimeError::DecodeRemoteRelay`,
 naming the domain and relay, with the `RemoteRelayDecodeError` that says what the payload got wrong
 beneath it: no admission registration, a body that is not one Arrow section of the relay's schema,

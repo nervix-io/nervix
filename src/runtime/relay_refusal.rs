@@ -18,7 +18,7 @@ use error_stack::Report;
 use meticulous::OptionExt as _;
 use thiserror::Error;
 
-use super::{RelayRecordBatch, remote_dispatch::RemoteDispatchError};
+use super::{RelayPartitionError, RelayRecordBatch, remote_dispatch::RemoteDispatchError};
 use crate::runtime_ack::AckSet;
 
 /// The outcome of handing a batch to a relay: every row taken, or the rows the relay did not take
@@ -32,28 +32,26 @@ pub(in crate::runtime) type RelayDispatchResult = Result<(), Box<RelayRejection>
 /// shares answers them with this description as the reason.
 #[derive(Debug, Error)]
 pub(in crate::runtime) enum RelayRefusal {
-    #[error("runtime consumer unavailable for attached delivery")]
-    AttachedConsumerUnavailable,
     #[error("no attached consumer of the relay runs on the node the batch was routed to")]
     NoAttachedConsumerOnNode,
+    #[error("the relay's reader ended before it took the batch")]
+    ReaderEnded,
     #[error("a consumer of the relay has no assigned node")]
     ConsumerUnplaced,
-    #[error("relay owner buffer is unavailable")]
-    OwnerBufferUnavailable,
-    #[error("relay partition routing changed before routed delivery")]
-    PartitionRoutingChangedBeforeRoutedDelivery,
     #[error("the batch's relay partition cannot be resolved")]
     Partition,
+    #[error("the batch's branch cannot be resolved on this node")]
+    Branch,
     #[error("relay producer lifetime ended")]
     ProducerLifetimeEnded,
     #[error("relay channel was retired")]
     ChannelRetired,
-    #[error("relay channel lifetime ended")]
-    ChannelLifetimeEnded,
     #[error("relay service lifetime ended")]
     ServiceLifetimeEnded,
     #[error("relay owner is unavailable")]
     OwnerUnavailable,
+    #[error("another node owns the relay by a newer graph than the batch's sender follows")]
+    OwnedElsewhere,
     #[error("remote dispatcher is unavailable for relay owner delivery")]
     OwnerDispatcherUnavailable,
     #[error("remote dispatcher unavailable for attached delivery")]
@@ -108,25 +106,20 @@ impl RelayRejection {
         Self::new(batch.clone(), Report::new(refusal))
     }
 
-    /// This refusal with rows that keep no branch alive, for a dispatch that goes on with the batch
-    /// after it was refused.
-    pub(in crate::runtime) fn uncounted(mut self: Box<Self>) -> Box<Self> {
-        self.rows.leave_to_sessions();
-        self
-    }
-
-    /// Refuses every row of `batch` for `refusal` when no consumer was left to take `prepared`, the
-    /// copy made for them, answering each share that copy holds as [`Self::refused`] does.
-    pub(in crate::runtime) fn returned(
+    /// Refuses every row of `batch`, whose part of the relay could not be found for `cause`. A key
+    /// that belongs to no partition is told to the rows' sources as such.
+    pub(in crate::runtime) fn unplaced(
         batch: &RelayRecordBatch,
-        prepared: &RelayRecordBatch,
-        refusal: RelayRefusal,
+        cause: Report<RelayRefusal>,
     ) -> Box<Self> {
-        let reason = refusal.to_string();
-        for ack in &prepared.acks {
+        let reason = match cause.downcast_ref::<RelayPartitionError>() {
+            Some(partition) => partition.to_string(),
+            None => cause.current_context().to_string(),
+        };
+        for ack in &batch.acks {
             ack.no_ack(reason.clone());
         }
-        Self::new(batch.clone(), Report::new(refusal))
+        Self::new(batch.clone(), cause)
     }
 
     /// Refuses `rows` for `refusal`, since their delivery to another node failed with `failure`,

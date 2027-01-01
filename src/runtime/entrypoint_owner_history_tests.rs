@@ -45,7 +45,6 @@ struct OwnedEntrypoint {
     runtime: Runtime,
     domain: DomainName,
     fan_in: RelayRuntimeFanIn,
-    owner_task: RelayOwnerTask,
     route: Arc<BranchExecutionRuntime>,
 }
 
@@ -55,7 +54,6 @@ impl OwnedEntrypoint {
             runtime,
             domain,
             fan_in,
-            owner_task,
             template,
         } = UnreadRelay::start();
         publish_state_identity(
@@ -79,7 +77,6 @@ impl OwnedEntrypoint {
             runtime,
             domain,
             fan_in,
-            owner_task,
             route,
         }
     }
@@ -179,7 +176,7 @@ impl OwnedEntrypoint {
         let delivered = timeout(Duration::from_secs(60), self.fan_in.recv())
             .await
             .expect("the row arrives within a minute")
-            .expect("the relay delivers while its owner runs");
+            .expect("the relay delivers while its route runs");
         delivered.ack_success();
         let outcome = timeout(Duration::from_secs(60), completion.wait())
             .await
@@ -203,15 +200,6 @@ impl OwnedEntrypoint {
         let held = self.runtime.branch_lifecycle(&placement)?.latest()?;
         Some(held.snapshot().lineage)
     }
-
-    async fn end(self) {
-        self.owner_task
-            .stop(TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner should stop");
-    }
 }
 
 /// A node learns that another node owns an entry point while the entry point still runs here. The
@@ -225,7 +213,6 @@ async fn an_entry_point_another_node_took_over_stores_its_last_branch_record_in_
     entrypoint.deliver(2).await;
     entrypoint.route.stop(RouteStop::Finish).await;
     assert_eq!(entrypoint.held_history(), Some(FIRST_HISTORY));
-    entrypoint.end().await;
 }
 
 /// The checkpoint an entry point hands over is formed in its own time as owner as well.
@@ -242,7 +229,6 @@ async fn an_entry_point_another_node_took_over_checkpoints_in_its_own_history() 
     assert_eq!(checkpoint.lineage, FIRST_HISTORY);
     assert_eq!(entrypoint.held_history(), Some(FIRST_HISTORY));
     entrypoint.route.stop(RouteStop::Finish).await;
-    entrypoint.end().await;
 }
 
 /// A node can learn of another owner before the entry point's task has run at all. What the task
@@ -254,7 +240,6 @@ async fn an_entry_point_replaced_before_its_task_ran_keeps_the_history_it_was_st
     entrypoint.deliver(1).await;
     entrypoint.route.stop(RouteStop::Finish).await;
     assert_eq!(entrypoint.held_history(), Some(FIRST_HISTORY));
-    entrypoint.end().await;
 }
 
 /// Every node runs a listener's entry point, and the schedule names the first of them as its owner.
@@ -268,5 +253,4 @@ async fn an_entry_point_of_every_node_goes_on_in_the_history_of_its_later_first_
     entrypoint.deliver(2).await;
     entrypoint.route.stop(RouteStop::Finish).await;
     assert_eq!(entrypoint.held_history(), Some(LATER_HISTORY));
-    entrypoint.end().await;
 }

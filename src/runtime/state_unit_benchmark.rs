@@ -5,10 +5,10 @@
 //! operations and what they produced, never Nervix runtime carriers.
 //!
 //! Layer: harness.
-//! - **Owns.** The relay that feeds one unit, and the rows a measurement hands it: a deduplicator's
-//!   supervisor and branch task, or a materialized relay's state task.
-//! - **Depends on.** The planned processor of the branch benchmark, the production unit tasks and
-//!   the node's state registry.
+//! - **Owns.** The rows a measurement hands one unit: a deduplicator's supervisor and branch task, or
+//!   a materialized relay's state task.
+//! - **Depends on.** The planned processor and the feeding relay of the branch benchmark, the
+//!   production unit tasks and the node's state registry.
 //! - **Must not know.** Statements, schedules, interconnect or control-plane placement.
 
 #![cfg_attr(
@@ -22,16 +22,15 @@
 use std::{num::NonZeroUsize, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{ModelKind, ModelName, RelayName, SchemaFingerprint, Unit};
+use nervix_models::{DomainName, ModelKind, ModelName, RelayName, SchemaFingerprint, Unit};
 use nervix_primitives::sync::{Arc, watch};
 
 use super::{
-    MaterializedRelayStateRead, ProcessorRuntimeContext, RelayBroadcast, RelayPartitioning,
-    RelayRecordBatch, RelayRuntimeFanIn, Runtime, RuntimeState, RuntimeStatePlacement,
-    ScheduledNodeTask, TaskStopWait,
+    MaterializedRelayStateRead, ProcessorRuntimeContext, RelayPartitioning, RelayRecordBatch,
+    Runtime, RuntimeState, RuntimeStatePlacement, ScheduledNodeTask, TaskStopWait,
     processor_branch_benchmark::{
-        DrainedOutput, FixtureExecution, FixtureProcessor, PlannedProcessor, event_batch,
-        event_schema, name, running_domain,
+        DrainedOutput, FixtureExecution, FixtureInput, FixtureProcessor, PlannedProcessor,
+        event_batch, event_schema, name, running_domain,
     },
     processor_branch_task::spawn_processor_node_runtime_with_handoffs,
     relay_state_task::{RelayStateTask, RelayStateTaskSpec},
@@ -72,8 +71,9 @@ enum MeasuredUnit {
 /// A running unit with state and the relay that feeds it.
 pub struct StateUnitBenchmark {
     runtime: Runtime,
+    domain: DomainName,
     unit: MeasuredUnit,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: FixtureInput,
     schema: Arc<CompiledSchema>,
     rows: NonZeroUsize,
     /// The rows handed to the unit so far. The next row takes this number as its identity and as
@@ -85,18 +85,16 @@ impl StateUnitBenchmark {
     /// Starts the unit of `case`, which takes batches of `rows` rows.
     pub async fn new(case: StateUnitBenchmarkCase, rows: NonZeroUsize) -> Self {
         let capacity = NonZeroUsize::new(INPUT_CAPACITY).verified("a fixed nonzero capacity");
-        let input = RelayBroadcast::with_capacity(capacity);
-        let receiver = RelayRuntimeFanIn::new(input.new_receiver());
-        let (runtime, schema, unit) = match case {
+        match case {
             StateUnitBenchmarkCase::Deduplicator => {
                 let PlannedProcessor {
                     runtime,
                     domain,
+                    node,
                     inputs,
                     schema,
                     template,
                     output,
-                    ..
                 } = PlannedProcessor::plan(
                     FixtureProcessor::Deduplicator { max_time: "10ms" },
                     FixtureExecution::default(),
@@ -107,11 +105,12 @@ impl StateUnitBenchmark {
                     .into_iter()
                     .next()
                     .verified("a fixture deduplicator reads one relay");
+                let input = FixtureInput::new(&runtime, &relay, capacity);
                 let task = spawn_processor_node_runtime_with_handoffs(
-                    ProcessorRuntimeContext::new(runtime.clone(), domain),
+                    ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
                     &shutdown,
                     template,
-                    vec![(relay, receiver)],
+                    vec![input.branch_readers(&node)],
                     Vec::new(),
                     NO_EXPIRY,
                 );
@@ -120,33 +119,44 @@ impl StateUnitBenchmark {
                     task,
                     output,
                 };
-                (runtime, schema, unit)
+                Self {
+                    runtime,
+                    domain,
+                    unit,
+                    input,
+                    schema,
+                    rows,
+                    handed: 0,
+                }
             }
             StateUnitBenchmarkCase::MaterializedRelay => {
                 let runtime = Runtime::default();
+                let domain = running_domain(&runtime);
+                let relay = name::<RelayName>("measured");
+                let input = FixtureInput::new(&runtime, &relay, capacity);
                 let schema = event_schema();
-                let unit = Self::materialized_relay(&runtime, &schema, receiver);
-                (runtime, schema, unit)
+                let unit = Self::materialized_relay(&runtime, &domain, relay, &schema, &input);
+                Self {
+                    runtime,
+                    domain,
+                    unit,
+                    input,
+                    schema,
+                    rows,
+                    handed: 0,
+                }
             }
-        };
-        Self {
-            runtime,
-            unit,
-            input,
-            schema,
-            rows,
-            handed: 0,
         }
     }
 
-    /// Starts the state task of an unparametrized materialized relay that reads `receiver`.
+    /// Starts the state task of the unparametrized materialized relay `relay`, which reads `input`.
     fn materialized_relay(
         runtime: &Runtime,
+        domain: &DomainName,
+        relay: RelayName,
         schema: &CompiledSchema,
-        receiver: RelayRuntimeFanIn,
+        input: &FixtureInput,
     ) -> MeasuredUnit {
-        let domain = running_domain(runtime);
-        let relay = name::<RelayName>("measured");
         let mut assignment = runtime.replicated_materialized_stream_state(
             RuntimeStatePlacement {
                 checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
@@ -170,14 +180,14 @@ impl StateUnitBenchmark {
             .verified("the unit is the only one that updates the relay's record");
         let records = state.read().clone();
         let task = runtime.spawn_relay_state_task(
-            &domain,
+            domain,
             RelayStateTaskSpec {
                 relay,
                 unit: Unit::SINGLE,
                 partitioning: RelayPartitioning::Whole,
                 state,
                 parametrizer: None,
-                receiver,
+                receiver: input.state_reader(),
                 transition: None,
                 parked_capacity: INPUT_CAPACITY,
             },
@@ -201,10 +211,7 @@ impl StateUnitBenchmark {
                 MeasuredUnit::MaterializedRelay { .. } => AckSet::empty(),
             };
             let batch = self.next_batch(last_row);
-            self.input
-                .broadcast(batch)
-                .await
-                .assured("the unit reads its relay until it is stopped");
+            self.input.publish(&self.runtime, &self.domain, batch).await;
         }
         match &self.unit {
             MeasuredUnit::Deduplicator { .. } => {
@@ -278,8 +285,7 @@ impl StateUnitBenchmark {
 
     /// Stops the unit and what it runs on.
     pub async fn stop(self) {
-        let Self { runtime, unit, .. } = self;
-        match unit {
+        match self.unit {
             MeasuredUnit::Deduplicator {
                 shutdown,
                 task,
@@ -289,7 +295,7 @@ impl StateUnitBenchmark {
                 task.task
                     .await
                     .assured("the unit's supervisor ends without a panic");
-                output.end(runtime).await;
+                output.end().await;
             }
             MeasuredUnit::MaterializedRelay { task, .. } => {
                 task.stop(TaskStopWait::Finish {

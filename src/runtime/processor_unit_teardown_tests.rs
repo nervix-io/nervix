@@ -34,15 +34,14 @@ fn withdraw_plan(runtime: &Runtime, domain: &DomainName) {
 /// Queues one record of `branch` in front of the unit, and returns what its source learns of it.
 async fn queue_record(
     fixture: &OpenWindowFixture,
-    input: &RelayBroadcast<RelayRecordBatch>,
+    input: &ProcessorFeed,
     branch: &Option<BranchKey>,
     latency: i64,
 ) -> AckCompletion {
     let (acks, completion) = AckSet::root();
     input
-        .broadcast(fixture.input_batch(branch, latency, acks))
-        .await
-        .expect("the record queues in front of the unit");
+        .publish(fixture.input_batch(branch, latency, acks))
+        .await;
     completion
 }
 
@@ -50,7 +49,7 @@ async fn queue_record(
 /// it has named yet, and returns what its source learns of it.
 async fn queue_record_ahead(
     fixture: &OpenWindowFixture,
-    input: &RelayBroadcast<RelayRecordBatch>,
+    input: &ProcessorFeed,
     partition: &TestBranchPartition,
     branch: &Option<BranchKey>,
     incarnation: u64,
@@ -60,10 +59,7 @@ async fn queue_record_ahead(
     let key = branch.as_ref().expect("the fixture's branches have keys");
     let count = partition.count_ahead(key, incarnation);
     batch.acks.count_in(count.carry_on(WorkOrigin::Accepted));
-    input
-        .broadcast(batch)
-        .await
-        .expect("the record queues in front of the unit");
+    input.publish(batch).await;
     completion
 }
 
@@ -88,8 +84,8 @@ async fn a_unit_told_to_stop_after_its_domains_plan_left_the_node_ends() {
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
     let partition = parametrize(&mut fixture, &runtime, &domain);
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    fixture.publish_schemas(&runtime, &domain);
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
     let acme = string_branch_key("tenant", "acme");
@@ -97,7 +93,8 @@ async fn a_unit_told_to_stop_after_its_domains_plan_left_the_node_ends() {
     place(&partition, &acme, 1).await;
 
     withdraw_plan(&runtime, &domain);
-    // The unit takes the first record before its stop and the others while it drains.
+    // Acme's branch asks about its first record and the unit about globex's, and nobody can learn
+    // whom to ask, so all three records still wait when the unit is told to stop.
     let named_before = queue_record(&fixture, &input, &acme, 10).await;
     let unnamed = queue_record(&fixture, &input, &globex, 20).await;
     let named_after = queue_record(&fixture, &input, &acme, 30).await;
@@ -114,10 +111,6 @@ async fn a_unit_told_to_stop_after_its_domains_plan_left_the_node_ends() {
         AckOutcome::Ack,
         "a refused record leaves the records behind it their turn"
     );
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// The owner of a unit's partition can take a question and never answer it, as one does that is
@@ -139,8 +132,8 @@ async fn a_unit_told_to_stop_while_its_partitions_owner_does_not_answer_ends() {
         owner.node.clone(),
         [(acme.clone().expect("the fixture's branches have keys"), 3)],
     );
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    fixture.publish_schemas(&runtime, &domain);
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
 
@@ -155,10 +148,6 @@ async fn a_unit_told_to_stop_while_its_partitions_owner_does_not_answer_ends() {
         "a record whose branch the node's table names runs without its owner's answer"
     );
     assert_refused(unnamed).await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// Records can reach a unit before any table on its node names their branch, and only the owner of
@@ -167,7 +156,7 @@ async fn a_unit_told_to_stop_while_its_partitions_owner_does_not_answer_ends() {
 /// record of one that is over goes back to its source.
 #[nervix_primitives::test]
 async fn a_unit_asks_about_a_branch_that_no_table_has_named_here() {
-    let fixture = OpenWindowFixture::promoted();
+    let mut fixture = OpenWindowFixture::promoted();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     let mut owner = SilentOwner::beside(&runtime).await;
@@ -179,8 +168,8 @@ async fn a_unit_asks_about_a_branch_that_no_table_has_named_here() {
         owner.node.clone(),
         [],
     );
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let _output = fixture.build_output(&runtime, &domain);
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
 
@@ -204,17 +193,13 @@ async fn a_unit_asks_about_a_branch_that_no_table_has_named_here() {
     );
     assert_refused(over).await;
     processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// A unit that is told to stop while it asks about such a branch does not wait for the answer. It
 /// refuses the record and ends.
 #[nervix_primitives::test]
 async fn a_unit_told_to_stop_refuses_a_record_of_a_branch_that_no_table_has_named_here() {
-    let fixture = OpenWindowFixture::promoted();
+    let mut fixture = OpenWindowFixture::promoted();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     let mut owner = SilentOwner::beside(&runtime).await;
@@ -226,8 +211,8 @@ async fn a_unit_told_to_stop_refuses_a_record_of_a_branch_that_no_table_has_name
         owner.node.clone(),
         [],
     );
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let _output = fixture.build_output(&runtime, &domain);
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
 
@@ -237,10 +222,6 @@ async fn a_unit_told_to_stop_refuses_a_record_of_a_branch_that_no_table_has_name
     processor.stop().await;
 
     assert_refused(unnamed).await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// A partition lists a branch that it gave to the one claiming the key until that one has it forget
@@ -249,7 +230,7 @@ async fn a_unit_told_to_stop_refuses_a_record_of_a_branch_that_no_table_has_name
 /// the key, the record goes back to its source, which sends it to wherever the key is now.
 #[nervix_primitives::test]
 async fn a_unit_asks_about_an_uncounted_record_of_a_branch_its_partition_gave_away() {
-    let fixture = OpenWindowFixture::promoted();
+    let mut fixture = OpenWindowFixture::promoted();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     let mut owner = SilentOwner::beside(&runtime).await;
@@ -264,8 +245,8 @@ async fn a_unit_asks_about_an_uncounted_record_of_a_branch_its_partition_gave_aw
         [(key.clone(), 3)],
     );
     partition.publish(2, [(key, 3, BranchDecisionKind::Release)]);
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let _output = fixture.build_output(&runtime, &domain);
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
 
@@ -274,10 +255,6 @@ async fn a_unit_asks_about_an_uncounted_record_of_a_branch_its_partition_gave_aw
     owner.answer_with(3, []);
     assert_refused(record).await;
     processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// A unit that nobody told to stop keeps the record of a branch whose owner it cannot learn: it
@@ -289,8 +266,8 @@ async fn a_unit_that_is_not_stopping_keeps_its_record_until_it_learns_the_owner(
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
     let partition = parametrize(&mut fixture, &runtime, &domain);
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    fixture.publish_schemas(&runtime, &domain);
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
     let acme = string_branch_key("tenant", "acme");
@@ -326,8 +303,4 @@ async fn a_unit_that_is_not_stopping_keeps_its_record_until_it_learns_the_owner(
         "the record runs once the unit learns its owner"
     );
     processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }

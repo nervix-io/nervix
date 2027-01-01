@@ -26,10 +26,7 @@ use std::{
 
 use nervix_execution::HeldBytes;
 
-use super::{
-    owner_delivery::{OwnerDeliveryRoute, OwnerDeliverySource},
-    *,
-};
+use super::*;
 
 /// Lock-free handle that resolves once a planned move's coordinated `OwnershipHandoff` gate hold
 /// has ended (meaning every participant installed the committed revision and activated moved units).
@@ -77,6 +74,7 @@ enum DeferredBatchTarget {
 /// One unadmitted batch held by the relay's services on this node until the swap publishes the
 /// replacement owner (and, for planned moves, the coordinated hold ends).
 struct DeferredOwnerBatch {
+    runtime: Runtime,
     domain: DomainName,
     relay: RelayName,
     target: DeferredBatchTarget,
@@ -382,7 +380,7 @@ impl DeferredOwnerDeliveries {
         });
     }
 
-    pub(super) fn is_active(&self) -> bool {
+    pub(in crate::runtime) fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
 
@@ -548,20 +546,6 @@ impl DeferredOwnerDeliveries {
         self.state.lock().has_planned_move_handoff(unit)
     }
 
-    pub(super) fn has_active_handoff(&self, unit: Unit) -> bool {
-        if !self.is_active() {
-            return false;
-        }
-        self.state.lock().handoff_units.contains_key(&unit)
-    }
-
-    pub(super) fn has_batch_for(&self, key: &Option<BranchKey>) -> bool {
-        if !self.is_active() {
-            return false;
-        }
-        self.state.lock().has_batch_for(key)
-    }
-
     /// Resolves once a forced-recovery swap arms lost-owner handoff for `unit` away from `owner`.
     pub(super) async fn until_handoff_for(&self, unit: Unit, owner: &ClusterNodeName) {
         let mut changes = self.changes.subscribe();
@@ -580,7 +564,11 @@ impl DeferredOwnerDeliveries {
     /// Waits until either no deferred batch for `key` remains queued OR `unit` has an active
     /// swap handoff (so a producer during a retry swap appends in FIFO order behind earlier
     /// deferred batches instead of stalling the swap).
-    pub(super) async fn wait_until_drained_or_handoff(&self, unit: Unit, key: &Option<BranchKey>) {
+    pub(in crate::runtime) async fn wait_until_drained_or_handoff(
+        &self,
+        unit: Unit,
+        key: &Option<BranchKey>,
+    ) {
         if !self.is_active() {
             return;
         }
@@ -631,6 +619,7 @@ impl DeferredOwnerDeliveries {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_defer(
         deferred: &Arc<Self>,
+        runtime: &Runtime,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
@@ -647,7 +636,7 @@ impl DeferredOwnerDeliveries {
             replaced_owner: owner.clone(),
         };
         Self::enqueue_deferred_locked(
-            deferred, &mut state, domain, relay, unit, target, batch, transit, held,
+            deferred, &mut state, runtime, domain, relay, unit, target, batch, transit, held,
         )
     }
 
@@ -656,6 +645,7 @@ impl DeferredOwnerDeliveries {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_defer_planned_move(
         deferred: &Arc<Self>,
+        runtime: &Runtime,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
@@ -679,7 +669,7 @@ impl DeferredOwnerDeliveries {
             hold_releases: planned.hold_releases.clone(),
         };
         Self::enqueue_deferred_locked(
-            deferred, &mut state, domain, relay, unit, target, batch, transit, held,
+            deferred, &mut state, runtime, domain, relay, unit, target, batch, transit, held,
         )
     }
 
@@ -687,6 +677,7 @@ impl DeferredOwnerDeliveries {
     fn enqueue_deferred_locked(
         deferred: &Arc<Self>,
         state: &mut nervix_primitives::sync::blocking::MutexGuard<'_, DeferredOwnerState>,
+        runtime: &Runtime,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
@@ -702,6 +693,7 @@ impl DeferredOwnerDeliveries {
         let admission = RelayDeferredAdmission::new(transit.clone());
         let queue = state.queues.entry(unit).or_default();
         queue.batches.push_back(DeferredOwnerBatch {
+            runtime: runtime.clone(),
             domain: domain.clone(),
             relay: relay.clone(),
             target,
@@ -848,6 +840,7 @@ enum FrontStep {
     },
     Deliver {
         services: Arc<RelayBoundaryServices>,
+        runtime: Runtime,
         domain: DomainName,
         relay: RelayName,
         replaced_owner: Option<ClusterNodeName>,
@@ -901,7 +894,7 @@ fn inspect_front(
             return FrontStep::WaitForStateChange;
         }
         if let Some(current_owner) = services.owner_of(current_unit)
-            && state.matches_lost_owner_handoff(current_unit, &current_owner.node)
+            && state.matches_lost_owner_handoff(current_unit, &current_owner)
         {
             return FrontStep::WaitForStateChange;
         }
@@ -926,6 +919,7 @@ fn inspect_front(
     };
     FrontStep::Deliver {
         services,
+        runtime: front.runtime.clone(),
         domain: front.domain.clone(),
         relay: front.relay.clone(),
         replaced_owner,
@@ -1033,6 +1027,7 @@ async fn deliver_front_batch(
     deferred: &DeferredOwnerDeliveries,
     queue_unit: Unit,
     services: &Arc<RelayBoundaryServices>,
+    runtime: &Runtime,
     domain: &DomainName,
     relay: &RelayName,
     replaced_owner: Option<&ClusterNodeName>,
@@ -1057,7 +1052,7 @@ async fn deliver_front_batch(
             .remote_ack_timing
             .keep_alive_while_pending(
                 keepalive,
-                services.enqueue_deferred_owner_batch(batch, unit),
+                services.enqueue_deferred_owner_batch(runtime, domain, relay, batch, unit),
             )
             .await;
         match outcome {
@@ -1072,10 +1067,7 @@ async fn deliver_front_batch(
         return FrontDeliveryStep::Continue;
     }
 
-    let Some(RelayUnitOwner {
-        node: owner_node, ..
-    }) = services.owner_of(unit)
-    else {
+    let Some(owner_node) = services.owner_of(unit) else {
         if services.is_dropped() {
             deferred.settle_queue(queue_unit, true, None);
             return FrontDeliveryStep::Stop;
@@ -1130,7 +1122,7 @@ async fn deliver_front_batch(
         .remote_ack_timing
         .keep_alive_while_pending(
             keepalive,
-            services.deliver_deferred_to_owner(domain, relay, unit, batch, &executor),
+            services.deliver_deferred_to_owner(runtime, domain, relay, unit, batch, &executor),
         )
         .await;
     match delivery {
@@ -1213,7 +1205,7 @@ async fn drain_deferred_queue(
     loop {
         nervix_primitives::task::consume_budget().await;
         changes.borrow_and_update();
-        let (services, domain, relay, replaced_owner, batch) =
+        let (services, runtime, domain, relay, replaced_owner, batch) =
             match inspect_front(&deferred, queue_unit, &current_services) {
                 FrontStep::Done => return,
                 FrontStep::Dropped => {
@@ -1292,13 +1284,14 @@ async fn drain_deferred_queue(
                 }
                 FrontStep::Deliver {
                     services,
+                    runtime,
                     domain,
                     relay,
                     replaced_owner,
                     batch,
                 } => {
                     current_services = services.clone();
-                    (services, domain, relay, replaced_owner, batch)
+                    (services, runtime, domain, relay, replaced_owner, batch)
                 }
             };
 
@@ -1307,6 +1300,7 @@ async fn drain_deferred_queue(
                 &deferred,
                 queue_unit,
                 &services,
+                &runtime,
                 &domain,
                 &relay,
                 replaced_owner.as_ref(),
@@ -1323,96 +1317,6 @@ async fn drain_deferred_queue(
 }
 
 impl RelayBoundaryServices {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "execution binding retains all declared unit audiences and gates once"
-        )
-    )]
-    pub(in crate::runtime) fn new(
-        fanout: RelayBoundaryFanout,
-        attached_runtime_consumer_count: usize,
-        detached_runtime_consumer_count: usize,
-        remote_runtime_consumers: Vec<RemoteRuntimeConsumer>,
-        remote_dispatcher: Option<StdArc<RemoteDispatcher>>,
-        partitioning: RelayPartitioning,
-        domain_ack_tracker: Arc<AckRootTracker>,
-    ) -> Self {
-        Self::with_deferred_handoff(
-            fanout,
-            attached_runtime_consumer_count,
-            detached_runtime_consumer_count,
-            remote_runtime_consumers,
-            remote_dispatcher,
-            partitioning,
-            domain_ack_tracker,
-            Arc::new(DeferredOwnerDeliveries::default()),
-            0,
-        )
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "relay setup and repartition construct per-unit audience handles"
-        )
-    )]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn with_deferred_handoff(
-        fanout: RelayBoundaryFanout,
-        attached_runtime_consumer_count: usize,
-        detached_runtime_consumer_count: usize,
-        remote_runtime_consumers: Vec<RemoteRuntimeConsumer>,
-        remote_dispatcher: Option<StdArc<RemoteDispatcher>>,
-        partitioning: RelayPartitioning,
-        domain_ack_tracker: Arc<AckRootTracker>,
-        deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
-        deferred_services_epoch: u64,
-    ) -> Self {
-        let unit_runtime_consumers = partitioning
-            .units()
-            .into_iter()
-            .filter(|unit| *unit != Unit::SINGLE)
-            .map(|unit| {
-                (
-                    unit,
-                    UnitRuntimeConsumers {
-                        audiences: fanout.consumers().unit_audiences(unit),
-                        attached: AtomicUsize::new(0),
-                        detached: AtomicUsize::new(0),
-                    },
-                )
-            })
-            .collect();
-        // The dispatcher carries the timing its node installs. Services built without one reach no
-        // other node, so their deliveries keep the default timing a node holds before it installs
-        // its committed parameters.
-        let remote_ack_timing = match &remote_dispatcher {
-            Some(dispatcher) => dispatcher.registry.ack_timing().clone(),
-            None => SharedRemoteAckTiming::default(),
-        };
-        Self {
-            fanout,
-            attached_runtime_consumer_count: AtomicUsize::new(attached_runtime_consumer_count),
-            detached_runtime_consumer_count: AtomicUsize::new(detached_runtime_consumer_count),
-            unit_runtime_consumers,
-            remote_runtime_consumers: ArcSwap::from_pointee(remote_runtime_consumers),
-            remote_dispatcher,
-            remote_ack_timing,
-            partitioning,
-            owners: ArcSwap::from_pointee(RelayOwnerRoutes::default()),
-            domain_ack_tracker,
-            domain_clock: None,
-            channels: RelayChannels::for_units(&partitioning.units()),
-            deferred_owner_deliveries,
-            deferred_services_epoch,
-            attached_consumers_dropped: AtomicBool::new(false),
-            dropped: AtomicBool::new(false),
-        }
-    }
-
     /// The remote-owned units of this relay whose owners change under `routes` (excluding units
     /// `leaving` this node).
     #[cfg_attr(
@@ -1429,22 +1333,21 @@ impl RelayBoundaryServices {
         local_node_id: &ClusterNodeName,
     ) -> Vec<(Unit, ClusterNodeName)> {
         let mut moved = Vec::new();
-        for unit in self.owners.load().changed_units(routes) {
+        for unit in self.partitioning.units() {
             if leaving.contains(&unit) {
                 continue;
             }
             if let Some(current_owner) = self.owner_of(unit)
-                && current_owner.node != *local_node_id
+                && current_owner != *local_node_id
+                && routes.owner_of(unit) != Some(&current_owner)
             {
-                moved.push((unit, current_owner.node));
+                moved.push((unit, current_owner));
             }
         }
         moved
     }
 
-    /// Reopens fresh routing generations for units whose preceding generations were fenced during
-    /// a forced-recovery swap that later failed and rolled back, while the swap's gates are still
-    /// held closed.
+    /// Reopens routes after a failed swap rollback when earlier preparation withdrew them.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1452,12 +1355,7 @@ impl RelayBoundaryServices {
             reason = "failed swap rollback restores live channels for previously fenced units"
         )
     )]
-    pub(in crate::runtime) fn reopen_fenced_routes(&self, units: &[Unit]) {
-        if units.is_empty() {
-            return;
-        }
-        self.channels.replace_owner_of(units);
-    }
+    pub(in crate::runtime) fn reopen_fenced_routes(&self, _units: &[Unit]) {}
 
     /// Arms lost-owner handoff for the remote-owned units `units` that a forced-recovery swap is
     /// moving away from their departed owners.
@@ -1507,6 +1405,7 @@ impl RelayBoundaryServices {
     /// lost-owner handoff away from `owner`.
     pub(super) fn try_defer_for_lost_owner(
         &self,
+        runtime: &Runtime,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
@@ -1522,6 +1421,7 @@ impl RelayBoundaryServices {
         let held = self.fanout.held_messages().wait_for_room(batch);
         DeferredOwnerDeliveries::try_defer(
             &self.deferred_owner_deliveries,
+            runtime,
             domain,
             relay,
             unit,
@@ -1535,8 +1435,9 @@ impl RelayBoundaryServices {
     /// Defers `batch` into [`DeferredOwnerDeliveries`] if `unit` currently has an active
     /// planned-move handoff (because an `OwnershipHandoff` gate closed this relay's producers gate
     /// before the swap began).
-    pub(super) fn try_defer_for_planned_move(
+    pub(in crate::runtime) fn try_defer_for_planned_move(
         &self,
+        runtime: &Runtime,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
@@ -1551,6 +1452,7 @@ impl RelayBoundaryServices {
         let held = self.fanout.held_messages().wait_for_room(batch);
         DeferredOwnerDeliveries::try_defer_planned_move(
             &self.deferred_owner_deliveries,
+            runtime,
             domain,
             relay,
             unit,
@@ -1558,28 +1460,6 @@ impl RelayBoundaryServices {
             self.transit_for_unit(unit),
             held,
         )
-    }
-
-    /// Delivers a deferred batch to a remote owner on the current route without adding a nested
-    /// keepalive loop (the drainer already keeps the entire queue alive) and without re-deferring
-    /// onto the back of the queue.
-    pub(super) async fn deliver_deferred_to_owner(
-        &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        unit: Unit,
-        batch: &RelayRecordBatch,
-        executor: &Executor,
-    ) -> OwnerDelivery {
-        let branch = self.channels.bind_relay(&batch.key, unit);
-        let route = OwnerDeliveryRoute {
-            domain,
-            relay,
-            unit,
-            branch: &branch,
-            source: OwnerDeliverySource::Deferred { executor },
-        };
-        self.deliver_rounds_to_owner(route, batch).await
     }
 }
 

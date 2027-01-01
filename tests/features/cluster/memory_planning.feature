@@ -6,7 +6,8 @@ Feature: Nervix plans memory for every graph node before it runs
   node whose figure does not fit on its server, and still succeeds. None of it reserves memory.
 
   # A route sends at 1 MiB and runs once for each of up to 2,000 tenants, so its rows can take 2,000
-  # MiB. The relay it writes keeps one of those batches. The server has 1 GiB of room.
+  # MiB. The relay it writes keeps one of those batches for each tenant, another 2,000 MiB. The
+  # server has 1 GiB of room.
   Scenario Outline: COMMIT warns when the most a graph node can hold does not fit on <cluster_size> nodes
     Given every node starts with execution-data-memory-bytes = 1GiB
     And the server of node "node-1" has 64GiB of RAM with 40GiB available
@@ -57,9 +58,9 @@ Feature: Nervix plans memory for every graph node before it runs
     And the last command output contains
       """
       warning: the memory planned for this change does not fit
-        server node-1: planned at least 2001MiB, room 1GiB limited by data, short by at least 977MiB
+        server node-1: planned at least 4000MiB, room 1GiB limited by data, short by at least 2976MiB
           deduplicator first_seen: at least 2000MiB, the most it can hold
-          relay first_notifications: 1MiB, the most it can hold
+          relay first_notifications: 2000MiB, the most it can hold
       """
 
     Examples:
@@ -457,10 +458,10 @@ Feature: Nervix plans memory for every graph node before it runs
       """
     Then the last command output contains
       """
-      relay incoming: planned at least 32MiB, the most it can hold
-          for each unit, 8 batches for its consumers: 8MiB
+      relay incoming: planned at least 800MiB, the most it can hold
+          for each branch of by_tenant, 8 batches for its consumers: 8MiB
           for each branch of by_tenant, newest row: no size limit
-          partitions 0-3: 25 branches of by_tenant each, planned at least 8MiB each, on node-
+          partitions 0-3: 25 branches of by_tenant each, planned at least 200MiB each, on node-
       """
     And the last command output contains
       """
@@ -577,7 +578,7 @@ Feature: Nervix plans memory for every graph node before it runs
     And the last command output contains
       """
       relay totals: planned at least 0B, the most it can hold
-          for each unit, 1 batch for its consumers: no size limit, because window processor summed can write batches of any size
+          for each branch of by_tenant, 1 batch for its consumers: no size limit, because window processor summed can write batches of any size
       """
     When client "operator" executes these Plexus commands
       """
@@ -1009,7 +1010,7 @@ Feature: Nervix plans memory for every graph node before it runs
     And the typed memory warnings are
       """
       pending: ingestor orders_in: 6291456000 by request
-      pending: relay orders: 1048576 or more by maximum
+      pending: relay orders: 3145728000 by maximum
       """
     And the last command output contains
       """

@@ -43,9 +43,6 @@ struct GrowingUnit {
     domain: DomainName,
     epoch: PartitionEpochNumber,
     template: Arc<BranchTemplate>,
-    domain_clock: DomainClock,
-    course: watch::Receiver<UnitCourse>,
-    tenure: watch::Receiver<UnitTenure>,
     stopping: watch::Sender<bool>,
     stop: watch::Receiver<bool>,
     owner: SilentOwner,
@@ -80,20 +77,12 @@ impl GrowingUnit {
             }),
             ..junction_branch_template("route_orders", "orders")
         });
-        let domain_clock = runtime
-            .bind_domain_clock(&domain)
-            .expect("the fixture installs a running unpaced clock");
         let (stopping, stop) = watch::channel(false);
-        let (_, course) = watch::channel(UnitCourse::RunsOn);
-        let (_, tenure) = watch::channel(UnitTenure::Stays);
         Self {
             runtime,
             domain,
             epoch: epoch.number,
             template,
-            domain_clock,
-            course,
-            tenure,
             stopping,
             stop,
             owner,
@@ -134,23 +123,16 @@ impl GrowingUnit {
         .expect("one test row forms a relay batch");
         let branch = table.count_ahead(key, incarnation);
         batch.acks.count_in(branch.carry_on(WorkOrigin::Accepted));
-        let saves = UnitSaves::default();
-        let dispatch = ProcessorNodeDispatchContext {
-            runtime_handle: &self.runtime,
-            domain: &self.domain,
-            template: &self.template,
-            domain_clock: &self.domain_clock,
-            course: &self.course,
-            saves: &saves,
-            stop: &self.stop,
-            tenure: &self.tenure,
+        let question = BranchQuestion {
+            runtime: self.runtime.clone(),
+            domain: self.domain.clone(),
+            parametrizer: named("by_tenant"),
+            stop: self.stop.clone(),
+            partition_transition: self.template.partition_transition.clone(),
         };
-        timeout(
-            WAIT,
-            dispatch.learn_branch(&named("by_tenant"), key, &batch),
-        )
-        .await
-        .expect("the unit learns about the batch without a word that the test withholds")
+        timeout(WAIT, question.learn_branch(key, batch.acks.branch()))
+            .await
+            .expect("the unit learns about the batch without a word that the test withholds")
     }
 }
 

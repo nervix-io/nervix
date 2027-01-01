@@ -57,9 +57,14 @@ pub mod domain_sync;
 pub mod entity_drop;
 mod relay_message_span;
 mod relay_parts_memory;
+mod relay_payload_route;
 mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 pub use relay_parts_memory::{RelayPartsHold, RelayPartsMemory};
+pub use relay_payload_route::{
+    RelayPayloadKind, RelayPayloadRoute, RoutedReader, RoutedRelayBatch, RoutedSessions,
+    SessionHandOver,
+};
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
@@ -386,6 +391,10 @@ pub enum RelayAdmissionStatus {
     Indeterminate,
     /// The receiver ended the body stream before taking the batch. This position cannot admit it.
     BodyInterrupted,
+    /// The receiver gave the batch back unadmitted, because the relay unit it was sent to has its
+    /// owner on another node by a newer graph than the one its sender follows. This position cannot
+    /// admit it.
+    OwnedElsewhere,
 }
 
 impl RelayAdmissionStatus {
@@ -397,6 +406,7 @@ impl RelayAdmissionStatus {
                 | Self::Cancelled
                 | Self::Retired
                 | Self::BodyInterrupted
+                | Self::OwnedElsewhere
         )
     }
 }
@@ -492,51 +502,6 @@ impl RelayGrantRefusal {
 pub enum RelayAdmissionDecision {
     Admitted,
     Cancelled,
-}
-
-#[derive(
-    Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
-)]
-pub enum RelayPayloadKind {
-    Routed,
-    SubscriptionFanout,
-    Ingress,
-}
-
-/// Where a relay payload goes, with the original message position for runtime fan-out.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub enum RelayPayloadRoute {
-    Routed(#[rkyv(with = rkyv::with::AsBox)] RelayMessagePosition),
-    SubscriptionFanout,
-    /// The rows enter the relay at the owner of their unit, which the sender's route names.
-    ///
-    /// Every node installs a route change on its own, so the receiver can still be on the route the
-    /// change replaced. `installed_by` is the committed runtime revision that installed the
-    /// sender's route, by which a receiver that does not own the unit tells which of the two is
-    /// behind. It is absent for a route no committed revision installed.
-    Ingress {
-        #[rkyv(with = rkyv::with::AsBox)]
-        installed_by: Option<u64>,
-    },
-}
-
-impl RelayPayloadRoute {
-    /// The per-destination delivery channel class. Positions within a batch share this channel.
-    pub const fn kind(self) -> RelayPayloadKind {
-        match self {
-            Self::Routed(_) => RelayPayloadKind::Routed,
-            Self::SubscriptionFanout => RelayPayloadKind::SubscriptionFanout,
-            Self::Ingress { .. } => RelayPayloadKind::Ingress,
-        }
-    }
-
-    /// Preserve the original positions when a batch travels in parts.
-    pub fn at_offset(self, rows: u64) -> Option<Self> {
-        match self {
-            Self::Routed(first) => Some(Self::Routed(first.offset(rows)?)),
-            Self::SubscriptionFanout | Self::Ingress { .. } => Some(self),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, IntoStaticStr)]
@@ -2061,6 +2026,8 @@ pub enum TransportError {
     RelayRejected(String),
     #[error("relay body transfer ended before runtime admission")]
     RelayBodyInterrupted,
+    #[error("relay delivery was given back, because another node owns its relay unit by now")]
+    RelayOwnedElsewhere,
     /// The dialed node answered this node's handshake with a refusal. The mismatch is seen from
     /// this node: its own value is the local one.
     #[error("node '{peer}' refused this node at join: {mismatch}")]
@@ -2180,6 +2147,7 @@ impl TransportError {
             | Self::RelayIndeterminate
             | Self::RelayRejected(_)
             | Self::RelayBodyInterrupted
+            | Self::RelayOwnedElsewhere
             | Self::PeerProcessChanged { .. }
             | Self::StaleRoute { .. } => true,
             Self::RelayAckTiming

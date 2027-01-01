@@ -27,9 +27,9 @@ use crate::runtime_drain_count::DrainCount;
 /// The batches one relay admitted on this node, and the batches it handed on.
 ///
 /// Both totals only rise, and the relay holds their difference: a batch counts from the moment its
-/// publisher or a routed delivery admits it until the relay has handed it to its consumers here and
-/// elsewhere, or refused it. Neither total can wrap: a relay admitting a billion batches a second
-/// takes more than five centuries to reach `u64::MAX`.
+/// sender puts it into the relay until the relay has handed it to its readers here and elsewhere.
+/// Neither total can wrap: a relay admitting a billion batches a second takes more than five
+/// centuries to reach `u64::MAX`.
 ///
 /// The admitted total is also the relay's admission sequence on this node. A drain reads it before
 /// and after everything else it reads, so a batch that entered the relay while the drain read
@@ -135,7 +135,7 @@ impl RelayTransit {
 
     /// Releases what the relay did with the batch before handing it on, such as admitting it to a
     /// consumer, to the drain that reads the handed-on total.
-    fn hand_on(&self) {
+    pub(super) fn hand_on(&self) {
         self.handed_on.hand_on(Ordering::Release);
         if let Some(parent) = &self.parent {
             parent.hand_on();
@@ -229,71 +229,22 @@ impl RelayTransit {
     }
 }
 
-/// A batch a publisher admitted to the relay's owner buffer. Unless the owner buffer accepted it,
-/// dropping the admission hands the refused batch on.
-pub(super) struct RelayOwnerAdmission {
-    transit: Arc<RelayTransit>,
-    accepted: bool,
-}
+/// One batch's stay in a relay's transit. It begins before whoever sent the batch learns that the
+/// relay admitted it, and ends once the relay has handed the batch to its readers here and every
+/// other node that reads it took it or will never take it.
+#[derive(Debug)]
+pub(super) struct RelayTransitStay(Arc<RelayTransit>);
 
-impl RelayOwnerAdmission {
-    pub(super) fn new(transit: Arc<RelayTransit>) -> Self {
+impl RelayTransitStay {
+    pub(super) fn begin(transit: Arc<RelayTransit>) -> Self {
         transit.admit();
-        Self {
-            transit,
-            accepted: false,
-        }
-    }
-
-    /// The owner buffer holds the batch, and the owner task hands it on once it has fanned it out.
-    pub(super) fn accept(mut self) {
-        self.accepted = true;
+        Self(transit)
     }
 }
 
-impl Drop for RelayOwnerAdmission {
+impl Drop for RelayTransitStay {
     fn drop(&mut self) {
-        if !self.accepted {
-            self.transit.hand_on();
-        }
-    }
-}
-
-/// A batch the relay's owner task took from its owner buffer, handed on once it is dropped.
-pub(super) struct RelayOwnerBatchCompletion {
-    transit: Arc<RelayTransit>,
-}
-
-impl RelayOwnerBatchCompletion {
-    pub(super) fn new(transit: Arc<RelayTransit>) -> Self {
-        Self { transit }
-    }
-}
-
-impl Drop for RelayOwnerBatchCompletion {
-    fn drop(&mut self) {
-        self.transit.hand_on();
-    }
-}
-
-/// A batch another node handed to this relay here: routed to the relay's consumers here, or
-/// delivered to the relay's owner here. The relay holds it from before this node reports its
-/// admission, which ends the sender's count of it, until it is dropped: once the batch reached
-/// those consumers or the owner's buffer, moved on to the relay's owner elsewhere, or was refused.
-pub(super) struct RelayReceivedAdmission<'a> {
-    transit: &'a RelayTransit,
-}
-
-impl<'a> RelayReceivedAdmission<'a> {
-    pub(super) fn new(transit: &'a RelayTransit) -> Self {
-        transit.admit();
-        Self { transit }
-    }
-}
-
-impl Drop for RelayReceivedAdmission<'_> {
-    fn drop(&mut self) {
-        self.transit.hand_on();
+        self.0.hand_on();
     }
 }
 
@@ -461,18 +412,18 @@ mod tests {
         let idle = transit.standing();
         assert!(!idle.has_batches_waiting());
 
-        RelayOwnerAdmission::new(transit.clone()).accept();
-        RelayOwnerAdmission::new(transit.clone()).accept();
+        let first = RelayTransitStay::begin(transit.clone());
+        let second = RelayTransitStay::begin(transit.clone());
         let full = transit.standing();
         assert!(full.has_batches_waiting());
         assert!(!full.let_a_batch_through_since(idle));
 
-        drop(RelayOwnerBatchCompletion::new(transit.clone()));
+        drop(first);
         let halfway = transit.standing();
         assert!(halfway.has_batches_waiting());
         assert!(halfway.let_a_batch_through_since(full));
 
-        drop(RelayOwnerBatchCompletion::new(transit.clone()));
+        drop(second);
         let empty = transit.standing();
         assert!(!empty.has_batches_waiting());
         assert!(empty.let_a_batch_through_since(halfway));
@@ -528,7 +479,7 @@ mod tests {
     fn a_part_the_owner_here_handed_on_shows_while_the_rest_of_its_batch_waits() {
         let relay = Arc::new(RelayTransit::default());
         let partition = Arc::new(RelayTransit::within(relay.clone()));
-        RelayOwnerAdmission::new(partition.clone()).accept();
+        let _stay = RelayTransitStay::begin(partition.clone());
         let transits = [&relay, &partition];
         let before = transits.map(|transit| transit.standing());
 

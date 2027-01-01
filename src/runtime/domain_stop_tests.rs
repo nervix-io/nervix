@@ -29,6 +29,7 @@ use nervix_primitives::sync::blocking;
 use nonzero_ext::nonzero;
 
 use super::*;
+use crate::runtime_drain_count::DrainCount;
 
 const DOMAIN: &str = "stopping";
 
@@ -852,9 +853,48 @@ impl Wake for LooksAsACountFalls {
     }
 }
 
+impl LooksAsACountFalls {
+    /// What such a question of `domain`'s stop finds as `count` falls for the one row that
+    /// `letting_go` makes its relay let go of.
+    async fn finds(
+        runtime: &Runtime,
+        domain: &DomainName,
+        count: &DrainCount,
+        letting_go: impl Future<Output = ()>,
+    ) -> Vec<StopWaitEntry> {
+        let looking = StdArc::new(Self {
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            views: blocking::Mutex::new(Vec::new()),
+        });
+        let waker = Waker::from(looking.clone());
+        let held = count.observe();
+        let mut let_go = std::pin::pin!(held.signal().notified());
+        let registered = let_go.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(
+            registered.is_pending(),
+            "the relay has let go of no row yet"
+        );
+
+        letting_go.await;
+        let mut views = std::mem::take(&mut *looking.views.lock());
+        assert_eq!(views.len(), 1, "one look follows the one row that left");
+        views.remove(0).entries
+    }
+}
+
+/// The one acknowledgement of a row that a stop finds on its way to the row's source.
+fn one_acknowledgement_on_its_way() -> [StopWaitEntry; 1] {
+    [StopWaitEntry {
+        entity: None,
+        kind: StopWaitKind::AcknowledgementOnTheWay,
+        items: 1,
+    }]
+}
+
 /// The delivery of a row that another node forwarded holds a share of the row's acknowledgement, and
 /// answers it before the relay lets go of the row. So a stop that finds the row gone from the relay
-/// finds the answer on its way. Here a drop removed the consumers the row was routed to, so nobody
+/// finds the answer on its way. Here a drop destroyed the reader the row was routed to, so nobody
 /// but the delivery answers for it.
 #[nervix_primitives::test]
 async fn a_delivery_answers_for_its_row_before_the_relay_lets_go_of_it() {
@@ -862,42 +902,61 @@ async fn a_delivery_answers_for_its_row_before_the_relay_lets_go_of_it() {
     let domain = domain(DOMAIN);
     let relay = named::<RelayName>("received");
     let services = receiving_relay(&runtime, &domain, &relay);
-    let consumer = services.add_local_runtime_consumer(AckMode::Attached);
-    services.remove_dropped_unit_runtime_consumer(AckMode::Attached, Unit::SINGLE);
-    drop(consumer);
-    let row = forwarded_row(&runtime, &domain, &relay).await;
+    let dropped = test_reader("dropped");
+    drop(services.fanout.register_reader(&dropped, AckMode::Attached));
+    services.fanout.withdraw_dropped_reader(&dropped);
+    let row = forwarded_row(&runtime, &domain, &relay, &dropped).await;
 
-    let looking = StdArc::new(LooksAsACountFalls {
-        runtime: runtime.clone(),
-        domain,
-        views: blocking::Mutex::new(Vec::new()),
-    });
-    let waker = Waker::from(looking.clone());
-    let held = services.fanout.transit().drain_count().observe();
-    let mut let_go = std::pin::pin!(held.signal().notified());
-    let registered = let_go.as_mut().poll(&mut Context::from_waker(&waker));
-    assert!(registered.is_pending(), "the relay holds no row yet");
-
-    runtime
-        .handle_remote_stream_payload_with_owner_ingress(row, false)
-        .await
-        .expect("a row routed to consumers a drop removed counts as done");
-    let views = looking.views.lock();
-    let [view] = views.as_slice() else {
-        panic!(
-            "the relay let go of one row, and {} looks followed",
-            views.len()
-        );
+    let taking_in = async {
+        runtime
+            .receive_from_test(row)
+            .await
+            .expect("a row routed to a reader a drop destroyed counts as done");
     };
+    let transit = services.fanout.transit().drain_count();
     assert_eq!(
-        view.entries,
-        [StopWaitEntry {
-            entity: None,
-            kind: StopWaitKind::AcknowledgementOnTheWay,
-            items: 1,
-        }],
+        LooksAsACountFalls::finds(&runtime, &domain, transit, taking_in).await,
+        one_acknowledgement_on_its_way(),
         "the relay let go of the row before the delivery answered for it"
     );
+}
+
+/// A row that its reader never takes is answered before the relay lets go of it, whether the reader
+/// ended or a drop destroyed it. So a stop that finds the row gone from the relay finds the answer
+/// on its way.
+#[nervix_primitives::test]
+async fn an_unread_row_is_answered_before_the_relay_lets_go_of_it() {
+    for dropped in [false, true] {
+        let runtime = Runtime::default();
+        let domain = domain(DOMAIN);
+        let relay = named::<RelayName>("received");
+        let services = receiving_relay(&runtime, &domain, &relay);
+        let node = test_reader("leaving");
+        let reader = services.fanout.register_reader(&node, AckMode::Attached);
+        let (acks, completion) = runtime
+            .ingestor_ack_root_trackers(&domain, &named("source"), Unit::SINGLE)
+            .confirmed_root();
+        let row = valued_batch(None, 1, acks);
+        runtime
+            .ingest_stream_boundary_message(&domain, &relay, &services, &row)
+            .await
+            .expect("the relay has a free place");
+        row.ack_success();
+
+        let leaving = async {
+            if dropped {
+                services.fanout.withdraw_dropped_reader(&node);
+            } else {
+                drop(reader);
+            }
+        };
+        assert_eq!(
+            LooksAsACountFalls::finds(&runtime, &domain, services.shared().unread(), leaving).await,
+            one_acknowledgement_on_its_way(),
+            "the relay let go of the unread row before anybody answered for it"
+        );
+        drop(completion);
+    }
 }
 
 /// An emitter whose batch has no undelivered record left still has to finish it. Until then it

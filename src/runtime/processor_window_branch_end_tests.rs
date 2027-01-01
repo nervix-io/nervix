@@ -117,7 +117,7 @@ async fn a_window_closes_by_time_once_its_draining_branch_lives_again() {
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
     let partition = parametrize(&mut fixture, &runtime, &domain);
-    let _output = fixture.start_output(&runtime, &domain);
+    let _output = fixture.build_output(&runtime, &domain);
     let key = string_branch_key("tenant", "acme");
     let acme = key.clone().expect("the fixture's branch has a key");
     let incarnation = partition.place(&acme, Timestamp::from_unix_nanos(10)).await;
@@ -179,7 +179,7 @@ async fn a_window_at_rest_keeps_its_branch_until_its_result_has_left() {
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
     let partition = parametrize(&mut fixture, &runtime, &domain);
-    let _output = fixture.start_output(&runtime, &domain);
+    let _output = fixture.build_output(&runtime, &domain);
     let key = string_branch_key("tenant", "acme");
     let acme = key.clone().expect("the fixture's branch has a key");
     let incarnation = partition.place(&acme, Timestamp::from_unix_nanos(10)).await;

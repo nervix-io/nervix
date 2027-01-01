@@ -40,7 +40,7 @@ use crate::{
     application::test_fixtures::TestCertificateAuthority,
     registry::PlannedClusterRevision,
     runtime::{
-        AckOutcome, AckSet, OwnerEntry, RelayRecordBatch, ReplicatedKafkaOffsetState,
+        AckOutcome, AckSet, RelayRecordBatch, ReplicatedKafkaOffsetState,
         ReplicatedMaterializedRelayState, Runtime, RuntimeEnvironment, RuntimeSettings,
         RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore, named, scheduled_model,
         scheduled_node::ScheduledNodeTask,
@@ -438,14 +438,7 @@ impl SyncedServer {
             .assured("a one-row batch builds");
         assert!(
             self.runtime
-                .ingest_stream_boundary_message(
-                    &self.domain,
-                    &relay,
-                    &services,
-                    &batch,
-                    self.runtime.executor(),
-                    OwnerEntry::Produced,
-                )
+                .ingest_stream_boundary_message(&self.domain, &relay, &services, &batch)
                 .await
                 .is_ok(),
             "the relay takes the record in"

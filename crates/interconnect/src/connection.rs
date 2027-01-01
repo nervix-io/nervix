@@ -487,9 +487,9 @@ impl OutboundTarget {
 }
 
 /// What every dial of one registered endpoint shares: its connection slots, the address announced
-/// for the peer, and the wakeups of the operations waiting for one of their streams. The same
-/// endpoint dialled another way keeps them all, so a waiter of the earlier target still hears a
-/// later release.
+/// for the peer, the wakeups of the operations waiting for one of their streams, and the line of
+/// the deliveries that ask the peer to take a relay batch. The same endpoint dialled another way
+/// keeps them all, so a waiter of the earlier target still hears a later release.
 struct OutboundPool {
     capabilities: crate::capability_publication::CapabilityPublication,
     announcement: PeerAnnouncement,
@@ -758,6 +758,7 @@ struct RelayAdmissionProtocol {
 enum RelayAdmissionRejection {
     Refused(String),
     BodyInterrupted,
+    OwnedElsewhere,
 }
 
 struct RelayAdmissionCapacity {
@@ -908,10 +909,11 @@ impl std::fmt::Debug for RelayAdmission {
 }
 
 impl RelayAdmission {
-    /// Resolves once this attempt can no longer be admitted: its sender cancelled it, its peer
-    /// ended or changed process, or the transport rejected it. An application that holds the
-    /// received batch back before it decides admission stops holding it then; [`Self::admit`]
-    /// reports the same verdict.
+    /// Resolves once nobody waits for this attempt's answer any more: its sender cancelled it, its
+    /// peer ended or changed process, or the transport rejected it. An application that holds the
+    /// received batch back before it decides admission stops holding it then, and
+    /// [`Self::admit`] reports the same verdict. One that admitted the batch before keeps it: the
+    /// sender learns of the admission, and the application stops putting off its answer.
     pub async fn cancelled(&self) {
         self.record.cancellation.cancelled().await;
     }
@@ -925,6 +927,15 @@ impl RelayAdmission {
                 unreachable!("admission selected or observed an irreversible verdict")
             }
         }
+    }
+
+    /// Give the batch back unadmitted, because its relay unit has its owner on another node by a
+    /// newer graph than the one its sender follows. The sender learns it as
+    /// [`RelayAdmissionStatus::OwnedElsewhere`], whatever reason the delivery's answer then names.
+    /// A verdict chosen before stays.
+    pub fn give_back(&self) {
+        self.record
+            .reject_with(RelayAdmissionRejection::OwnedElsewhere);
     }
 
     /// Take the charge of the acknowledgement watches of the rows this delivery registers, which
@@ -1022,6 +1033,9 @@ impl RelayAdmissionRecord {
                 Some(RelayAdmissionRejection::BodyInterrupted) => {
                     RelayAdmissionStatus::BodyInterrupted
                 }
+                Some(RelayAdmissionRejection::OwnedElsewhere) => {
+                    RelayAdmissionStatus::OwnedElsewhere
+                }
                 None => RelayAdmissionStatus::Cancelled,
             },
         }
@@ -1044,6 +1058,7 @@ impl RelayAdmissionRecord {
             RelayAdmissionStatus::Admitted => RelayGrantDisposition::Admitted,
             RelayAdmissionStatus::Rejected(reason) => RelayGrantDisposition::Rejected(reason),
             RelayAdmissionStatus::BodyInterrupted => RelayGrantDisposition::BodyInterrupted,
+            RelayAdmissionStatus::OwnedElsewhere => RelayGrantDisposition::OwnedElsewhere,
             RelayAdmissionStatus::Cancelled => RelayGrantDisposition::Cancelled,
             RelayAdmissionStatus::Retired
             | RelayAdmissionStatus::Unknown
@@ -1090,8 +1105,10 @@ impl RelayAdmissionRecord {
         let state = self.state.lock();
         if self.choice.cancel() {
             self.observe(RelayAdmissionOutcome::Cancelled);
-            self.cancellation.cancel();
         }
+        // An attempt the application admitted before keeps its verdict. Its sender still stopped
+        // waiting for the answer.
+        self.cancellation.cancel();
         self.status_under_guard(&state)
     }
 

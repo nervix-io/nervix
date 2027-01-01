@@ -5,9 +5,9 @@
 //! - **Owns.** Focused tests and Shuttle checks of a unit's two step lanes, of the input of a
 //!   branch a step is changing or that a later lifetime of its key replaces, of the branches the
 //!   partition removes, of how a removed branch is told to stop, and of a stop that finds the unit
-//!   asking about the branch of a batch.
-//! - **Depends on.** The production step owner, the processor dispatch path and the runtime's test
-//!   fixtures.
+//!   or its branch asking about a batch.
+//! - **Depends on.** The production step owner, the unit's decisions about waiting input, the relays
+//!   it reads and the runtime's test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
 #![cfg_attr(
@@ -20,10 +20,7 @@ use std::time::Duration;
 use futures_util::FutureExt as _;
 use nervix_branches::EpochLifetimes;
 use nervix_interconnect::{BranchDecisionKind, PartitionReleaseTime};
-use nervix_models::{
-    ModelKind, ModelName, NodeRef, ParseAsType, PartitionEpochNumber, RelayName,
-    ResolvedParametrizerPartitions, WasmStateResetScope,
-};
+use nervix_models::{PartitionEpochNumber, ResolvedParametrizerPartitions, WasmStateResetScope};
 use nervix_primitives::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -33,14 +30,19 @@ use super::*;
 use crate::{
     runtime::{
         partition_claims::{LocatedKey, UnitPartitionTransition},
+        processor_branch_task::stepped_unit::SteppedUnit,
         processor_partition_moves::{
-            ClaimProgress, HolderKeyRequest, HolderStep, HolderStepStart, ProcessorPartitionMoves,
-            ReleasedProcessorBranch, begin_holder_step, finish_forget,
+            ClaimProgress, HolderKeyRequest, HolderStep, HolderStepStart, KeyAdmission,
+            ProcessorPartitionMoves, ReleasedProcessorBranch, begin_holder_step, finish_forget,
         },
-        test_fixtures::{holder_start, inherited_tenant_key, schedule_parametrizer},
+        test_fixtures::{
+            held_branch::{HeldBranch, TestTenant, held_branch},
+            holder_start, inherited_tenant_key,
+            processor_feed::ProcessorFeed,
+            schedule_parametrizer,
+        },
     },
-    runtime_ack::AckSet,
-    runtime_schema::{RuntimeValue, test_runtime_row},
+    runtime_ack::{AckOutcome, AckSet},
 };
 
 /// How long a test waits for something that happens at once, so a regression that leaves it waiting
@@ -57,120 +59,76 @@ fn just_now() -> Timestamp {
     Timestamp::from_unix_nanos(3_600_000_000_000)
 }
 
-/// A branch task that takes input until it is told to stop, then ends once the test lets it or no
-/// longer holds it. A unit that drops the branch without stopping it ends it too.
-struct HeldBranch {
-    task: ProcessorBranchTask,
-    /// Each batch the branch took, in order.
-    took: mpsc::Receiver<RelayRecordBatch>,
-    /// Fires when the branch is told to stop, and says how.
-    told_to_stop: oneshot::Receiver<ProcessorBranchStopMode>,
-    /// Lets the branch end once it was told to stop.
-    may_end: oneshot::Sender<()>,
+/// A unit whose branches alpha and beta read for themselves.
+struct TwoTenants {
+    unit: SteppedUnit,
+    orders: ProcessorFeed,
+    alpha: TestTenant,
+    beta: TestTenant,
 }
 
-fn held_branch() -> HeldBranch {
-    let (input, mut input_rx) = mpsc::channel::<Box<ProcessorBranchInput>>(4);
-    let (commands, mut command_rx) = mpsc::channel(1);
-    let (took_tx, took) = mpsc::channel(4);
-    let (stopping, told_to_stop) = oneshot::channel();
-    let (may_end, end) = oneshot::channel();
-    let task = nervix_primitives::task::spawn(async move {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            // Commands come before input, as a branch task serves them.
-            nervix_primitives::select! {
-                biased;
-                command = command_rx.recv() => {
-                    let Some(command) = command else {
-                        return;
-                    };
-                    let ProcessorBranchCommand::Stop(mode) = command else {
-                        panic!("a test branch is only ever told to stop");
-                    };
-                    stopping
-                        .send(mode)
-                        .means_peer_left("test observer of a branch's stop");
-                    end.await.discarded(
-                        "a stopped test branch ends once the test lets it or no longer holds it",
-                    );
-                    return;
-                }
-                input = input_rx.recv() => {
-                    let Some(input) = input else {
-                        return;
-                    };
-                    let ProcessorBranchInput { batch, work, .. } = *input;
-                    drop(work);
-                    took_tx
-                        .send(batch)
-                        .await
-                        .means_peer_left("test observer of a branch's input");
-                }
-            }
+impl TwoTenants {
+    /// Starts the unit, and has each of its branches take one batch.
+    async fn start() -> Self {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        // The unit asks no parametrizer about the keyed batches, so the test decides alone when a
+        // branch ends.
+        let template = Arc::new(junction_branch_template("route_orders", "orders"));
+        let parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+        let orders = ProcessorFeed::of_tenants(&runtime, &domain, &named("orders"), 1);
+        let inputs = vec![orders.input(&template.owner)];
+        let context = ProcessorRuntimeContext::new(runtime, domain);
+        let mut unit = SteppedUnit::new(context, template, parts, inputs);
+        let mut alpha = TestTenant::enter(&mut unit, "alpha", 1, long_ago());
+        let mut beta = TestTenant::enter(&mut unit, "beta", 2, just_now());
+        for tenant in [&mut alpha, &mut beta] {
+            orders.publish(batch_for(&tenant.key)).await;
+            unit.look_after_input().await;
+            tenant.takes_its_batch().await;
         }
-    });
-    HeldBranch {
-        task: ProcessorBranchTask {
-            input,
-            commands,
-            delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
-            task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_copy: None,
-            wasm_generation: None,
-            claimed: None,
-            rest_tx: None,
-            claim_rest: None,
-            claimed_copy: None,
-        },
-        took,
-        told_to_stop,
-        may_end,
+        Self {
+            unit,
+            orders,
+            alpha,
+            beta,
+        }
+    }
+
+    /// Has the unit remove alpha's branch, as it does once the partition decided it.
+    fn begin_to_remove_alpha(&mut self) {
+        begin_owner_removals(
+            &self.unit.context,
+            &self.unit.template,
+            [self.alpha.key.clone()],
+            &mut self.unit.parts,
+            &mut self.unit.steps,
+        );
+    }
+
+    /// Waits until the removal's step ended, and applies its outcome to the unit.
+    async fn finish_removing_alpha(&mut self) {
+        let Some(StepDone::Stopped(stopped)) = self.unit.steps.next_done().await else {
+            panic!("a removal reports the branches it stopped");
+        };
+        assert_eq!(stopped.branches.len(), 1, "the removal stopped alpha alone");
+        finish_branch_stops(
+            &self.unit.context,
+            &self.unit.template,
+            &mut self.unit.parts,
+            stopped,
+        );
+        assert!(
+            !self.unit.parts.contains_key(&self.alpha.key),
+            "the removed branch leaves once it has stopped"
+        );
     }
 }
 
-/// A keyed junction fixture without a scheduled parametrizer. These isolated unit-step tests
-/// supply batches directly and exercise the local steps.
-fn tenant_junction() -> Arc<BranchTemplate> {
-    Arc::new(BranchTemplate {
-        parametrizer: None,
-        ..junction_branch_template("route_orders", "orders")
-    })
-}
-
-/// One batch of one row for the branch of `key`, and the quiesce work the unit recorded for it.
-fn batch_for(
-    runtime: &Runtime,
-    domain: &DomainName,
-    key: &Option<BranchKey>,
-) -> ProcessorBranchInput {
-    let (acks, _completion) = AckSet::root();
-    acknowledged_batch_for(runtime, domain, key, acks)
-}
-
-/// [`batch_for`] with `acks`, through which its source learns what became of it.
-fn acknowledged_batch_for(
-    runtime: &Runtime,
-    domain: &DomainName,
-    key: &Option<BranchKey>,
-    acks: AckSet,
-) -> ProcessorBranchInput {
-    let batch = RelayRecordBatch::single(
-        test_schema(&[("value", ParseAsType::I64)]),
-        key.clone(),
-        test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
-        acks,
-    )
-    .assured("one test row forms a relay batch");
-    let counters = runtime.node_quiesce_counters(
-        domain,
-        NodeRef::new(ModelKind::Junction, named::<ModelName>("route_orders")),
-    );
-    ProcessorBranchInput {
-        relay: named::<RelayName>("orders"),
-        batch,
-        work: NodeQuiesceWorkGuard::begin(counters),
-    }
+/// One batch of one row for the branch of `key`, whose source hears nothing of it.
+fn batch_for(key: &Option<BranchKey>) -> RelayRecordBatch {
+    valued_batch(key.clone(), 1, AckSet::empty())
 }
 
 /// A step that never ends while the test runs; dropping its lane's owner ends it.
@@ -251,273 +209,74 @@ async fn a_reset_step_pauses_no_input_of_its_unit() {
     );
 }
 
-/// A removal by the partition stops the branch as a step. While the branch stops, input for it waits for
-/// the step and never reaches the stopping branch, and input for a branch the partition kept keeps
-/// reaching that branch. Once the step ends, its outcome removes the branch.
+/// A removal by the partition stops the branch as a step. While the branch stops, what comes for it
+/// stays in the relay, and a branch the partition kept goes on taking its own. Once the step ends, its
+/// outcome removes the branch, and the key's next lifetime runs the batch that waited.
 #[nervix_primitives::test]
-async fn a_removed_branch_holds_its_input_while_it_stops_and_its_sibling_takes_input() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let domain_clock = runtime
-        .bind_domain_clock(&domain)
-        .assured("the fixture installs a running unpaced clock");
-    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
-    let template = tenant_junction();
-    let alpha = string_branch_key("tenant", "alpha");
-    let beta = string_branch_key("tenant", "beta");
-    let HeldBranch {
-        task: alpha_task,
-        took: mut alpha_took,
-        told_to_stop: alpha_told_to_stop,
-        may_end: alpha_may_end,
-    } = held_branch();
-    let HeldBranch {
-        task: beta_task,
-        took: mut beta_took,
-        ..
-    } = held_branch();
-    let mut instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
-    instances.restored(
-        alpha.clone(),
-        long_ago(),
-        1,
-        ProcessorBranchSlot::Live(Box::new(alpha_task)),
-    );
-    instances.restored(
-        beta.clone(),
-        just_now(),
-        2,
-        ProcessorBranchSlot::Live(Box::new(beta_task)),
-    );
-    let mut steps = UnitSteps::new();
+async fn a_removed_branch_leaves_its_input_to_the_next_lifetime_and_its_sibling_takes_input() {
+    let mut tenants = TwoTenants::start().await;
 
-    begin_owner_removals(
-        &context,
-        &template,
-        [alpha.clone()],
-        &mut instances,
-        &mut steps,
-    );
+    tenants.begin_to_remove_alpha();
     assert!(
-        steps.branch_step_runs(),
+        tenants.unit.steps.branch_step_runs(),
         "the removal stops alpha as a step"
     );
     assert!(
-        steps.pauses_input(),
-        "the unit takes no new input until a removed branch has stopped"
+        tenants.unit.steps.pauses_input(),
+        "the unit looks after no input until a removed branch has stopped"
     );
-    timeout(WAIT, alpha_told_to_stop)
+    timeout(WAIT, &mut tenants.alpha.told_to_stop)
         .await
         .assured("the step tells alpha to stop at once")
         .assured("alpha reports being told to stop");
 
-    let (_domain, stop) = watch::channel(false);
-    let dispatch = ProcessorNodeDispatchContext {
-        runtime_handle: &runtime,
-        domain: &domain,
-        template: &template,
-        domain_clock: &domain_clock,
-        course: &course_that_runs_on(),
-        saves: &UnitSaves::default(),
-        stop: &stop,
-        tenure: &staying_unit(),
-    };
-    let input = batch_for(&runtime, &domain, &beta);
-    let dispatched = dispatch_processor_node_input_beside_builds(
-        &dispatch,
-        &mut instances,
-        input.relay,
-        input.batch,
-        input.work,
-    )
-    .await;
-    assert!(
-        matches!(dispatched, DispatchedInput::Done),
-        "beta's batch reaches beta while alpha stops"
-    );
-    let took = timeout(WAIT, beta_took.recv())
+    tenants.orders.publish(batch_for(&tenants.beta.key)).await;
+    timeout(WAIT, tenants.beta.takes_its_batch())
         .await
-        .assured("beta takes its batch at once")
-        .assured("beta keeps running");
-    assert_eq!(took.key, beta, "beta takes its own batch");
+        .assured("beta takes its batch while alpha stops");
 
-    let input = batch_for(&runtime, &domain, &alpha);
-    let DispatchedInput::Held(HeldInput::Changing(held)) =
-        dispatch_processor_node_input_beside_builds(
-            &dispatch,
-            &mut instances,
-            input.relay,
-            input.batch,
-            input.work,
-        )
-        .await
-    else {
-        panic!("alpha's batch waits for the step stopping alpha");
-    };
+    let (acks, answer) = AckSet::root();
+    tenants
+        .orders
+        .publish(valued_batch(tenants.alpha.key.clone(), 1, acks))
+        .await;
+    tenants.unit.look_after_input().await;
     assert_eq!(
-        held.batch.key, alpha,
-        "the batch handed back is alpha's own"
+        tenants.orders.unread(),
+        1,
+        "alpha's batch stays in the relay while alpha stops"
     );
 
-    alpha_may_end.send(()).assured("alpha waits to end");
-    let Some(StepDone::Stopped(stopped)) = timeout(WAIT, steps.next_done())
+    tenants
+        .alpha
+        .take_its_end()
+        .send(())
+        .assured("alpha waits to end");
+    timeout(WAIT, tenants.finish_removing_alpha())
         .await
-        .assured("the step ends once alpha has ended")
-    else {
-        panic!("a removal reports the branches it stopped");
-    };
-    finish_branch_stops(&context, &template, &mut instances, stopped);
+        .assured("the step ends once alpha has ended");
     assert!(
-        !instances.contains_key(&alpha),
-        "the removed branch leaves once it has stopped"
-    );
-    assert!(
-        instances.get(&beta).assured("beta stays").live().is_some(),
+        tenants
+            .unit
+            .parts
+            .get(&tenants.beta.key)
+            .assured("beta stays")
+            .live()
+            .is_some(),
         "the branch the partition kept keeps running"
     );
     assert!(
-        alpha_took.recv().await.is_none(),
-        "alpha ended without taking the batch held for it"
+        tenants.alpha.took.recv().await.is_none(),
+        "alpha ended without taking the batch that came as it stopped"
     );
-}
+    assert_eq!(tenants.orders.unread(), 1);
 
-/// The owner of a key's partition began a later lifetime of the key while the unit still runs the
-/// key's branch of an earlier one. That branch can have a result left to send, so the unit stops it
-/// as a step beside whatever else it answers. The batch of the later lifetime waits for the step,
-/// and then begins the branch of its own lifetime.
-#[nervix_primitives::test]
-async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_one_stops() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    schedule_parametrizer(&runtime, &domain);
-    let domain_clock = runtime
-        .bind_domain_clock(&domain)
-        .assured("the fixture installs a running unpaced clock");
-    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
-    let acme = string_branch_key("tenant", "acme");
-    let _partition = runtime.install_test_branch_partition(
-        &domain,
-        &named("by_tenant"),
-        Unit::SINGLE,
-        named("node-1"),
-        acme.clone().map(|key| (key, 2)),
-    );
-    let template = Arc::new(BranchTemplate {
-        parametrizer: Some(named("by_tenant")),
-        ..junction_branch_template("route_orders", "orders")
-    });
-    let HeldBranch {
-        task,
-        mut took,
-        told_to_stop,
-        may_end,
-    } = held_branch();
-    let mut instances = ProcessorParts::new(&runtime, &domain, &template);
-    instances.restored(
-        acme.clone(),
-        just_now(),
-        1,
-        ProcessorBranchSlot::Live(Box::new(task)),
-    );
-    let mut steps = UnitSteps::new();
-    // No owner runs here that could answer the unit, so its node's own table tells it the lifetime
-    // of a batch, as it tells a unit that is stopping.
-    let (_domain, stop) = watch::channel(true);
-    let course = course_that_runs_on();
-    let dispatch = ProcessorNodeDispatchContext {
-        runtime_handle: &runtime,
-        domain: &domain,
-        template: &template,
-        domain_clock: &domain_clock,
-        course: &course,
-        saves: &UnitSaves::default(),
-        stop: &stop,
-        tenure: &staying_unit(),
-    };
-
-    let input = batch_for(&runtime, &domain, &acme);
-    let DispatchedInput::Held(held) = dispatch_processor_node_input_beside_builds(
-        &dispatch,
-        &mut instances,
-        input.relay,
-        input.batch,
-        input.work,
-    )
-    .await
-    else {
-        panic!("the batch waits for the branch of the earlier lifetime to stop");
-    };
-    assert!(
-        matches!(held, HeldInput::Replacing(_)),
-        "no step is changing the branch yet"
-    );
-    let input = held.park(&context, &template, &mut instances, &mut steps);
-    assert!(
-        steps.branch_step_runs(),
-        "the unit stops the branch beside its other work"
-    );
-    timeout(WAIT, told_to_stop)
+    tenants.unit.look_again().await;
+    let outcome = timeout(WAIT, answer.wait())
         .await
-        .assured("the step tells the branch to stop at once")
-        .assured("the branch reports being told to stop");
-
-    let DispatchedInput::Held(held) = dispatch_processor_node_input_beside_builds(
-        &dispatch,
-        &mut instances,
-        input.relay,
-        input.batch,
-        input.work,
-    )
-    .await
-    else {
-        panic!("the batch waits as long as the branch is stopping");
-    };
-    assert!(
-        matches!(held, HeldInput::Changing(_)),
-        "the step is changing the branch"
-    );
-    let input = held.park(&context, &template, &mut instances, &mut steps);
-
-    may_end.send(()).assured("the branch waits to end");
-    let Some(StepDone::Stopped(stopped)) = timeout(WAIT, steps.next_done())
-        .await
-        .assured("the step ends once the branch has ended")
-    else {
-        panic!("the removal of a branch reports that it stopped");
-    };
-    finish_branch_stops(&context, &template, &mut instances, stopped);
-    assert!(
-        took.recv().await.is_none(),
-        "the earlier lifetime ended without taking the batch"
-    );
-
-    let dispatched = dispatch_processor_node_input_beside_builds(
-        &dispatch,
-        &mut instances,
-        input.relay,
-        input.batch,
-        input.work,
-    )
-    .await;
-    assert!(
-        matches!(dispatched, DispatchedInput::Done),
-        "nothing holds the batch once the branch has ended"
-    );
-    assert_eq!(
-        instances.incarnation_of(&acme),
-        Some(2),
-        "the batch began the branch of its own lifetime"
-    );
-    assert!(
-        instances
-            .get(&acme)
-            .assured("the unit holds the branch the batch began")
-            .live()
-            .is_some(),
-        "the branch of the later lifetime runs"
-    );
+        .assured("the key's next lifetime runs the batch");
+    assert_eq!(outcome, AckOutcome::Ack);
+    assert_eq!(tenants.orders.unread(), 0);
 }
 
 /// A restore continued two windows from copies that were published while their branches ran, and the
@@ -545,13 +304,13 @@ async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
         named("node-1"),
         acme.clone().map(|key| (key, 1)),
     );
-    let mut listed = held_branch();
-    let mut unlisted = held_branch();
-    let mut instances = ProcessorParts::new(&runtime, &domain, &template);
+    let mut listed = held_branch(&context, &template.owner, 1);
+    let mut unlisted = held_branch(&context, &template.owner, 1);
     listed.task.continued_copy = Some(ContinuedCopy::window());
     unlisted.task.continued_copy = Some(ContinuedCopy::window());
+    let mut parts = ProcessorParts::new(&runtime, &domain, &template);
     for (key, task) in [(&acme, listed.task), (&globex, unlisted.task)] {
-        instances.restored(
+        parts.restored(
             key.clone(),
             just_now(),
             1,
@@ -561,18 +320,12 @@ async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
     let confirmation = ListConfirmation::without_restored_branches();
     let lists = UnitBranchLists::new(&runtime, &domain, &by_tenant, None, &confirmation);
     assert!(
-        lists.confirm(&instances),
+        lists.confirm(&parts),
         "one branch still waits for a list that names it"
     );
 
     let mut steps = UnitSteps::new();
-    let lost = begin_owner_removals(
-        &context,
-        &template,
-        [acme, globex],
-        &mut instances,
-        &mut steps,
-    );
+    let lost = begin_owner_removals(&context, &template, [acme, globex], &mut parts, &mut steps);
     assert_eq!(lost, 1, "the rows of the copy that no list names are lost");
     let mut told = Vec::new();
     for (told_to_stop, may_end) in [
@@ -667,14 +420,8 @@ impl Holder {
         ProcessorParts::over_test_partition(runtime, domain, &self.template.owner)
     }
 
-    /// The moves a holder begins once it restored its branches. The tests that call this look at no
-    /// key it publishes, so it registers none.
-    fn moves(&self) -> ProcessorPartitionMoves {
-        self.moves_of(&mut self.parts())
-    }
-
-    /// The moves the holder begins once it restored `restored`.
-    fn moves_of(&self, restored: &mut ProcessorParts) -> ProcessorPartitionMoves {
+    /// The moves the holder begins once it has restored the branches in `parts`.
+    fn moves_of(&self, parts: &mut ProcessorParts) -> ProcessorPartitionMoves {
         // No test reads what the unit's claims report.
         let (commands, _reports) = mpsc::channel(1);
         ProcessorPartitionMoves::begin(
@@ -682,7 +429,7 @@ impl Holder {
             &self.context.domain,
             &self.template,
             self.transition.clone(),
-            restored,
+            parts,
             commands,
             4,
         )
@@ -744,9 +491,10 @@ impl Holder {
         }
     }
 
+    /// Hands the holder `request`. Its moves are `None` while it restores its branches.
     fn take(
         &self,
-        instances: &mut ProcessorParts,
+        parts: &mut ProcessorParts,
         steps: &mut UnitSteps,
         moves: Option<&mut ProcessorPartitionMoves>,
         request: HolderKeyRequest,
@@ -754,7 +502,7 @@ impl Holder {
         begin_holder_step(
             &self.context,
             &self.template,
-            instances,
+            parts,
             steps,
             moves,
             &self.clock,
@@ -765,13 +513,13 @@ impl Holder {
     /// Takes `request`, which the holder must answer at once, and returns its answer.
     fn answer_at_once<T>(
         &self,
-        instances: &mut ProcessorParts,
+        parts: &mut ProcessorParts,
         steps: &mut UnitSteps,
         moves: Option<&mut ProcessorPartitionMoves>,
         request: HolderKeyRequest,
         mut answer: oneshot::Receiver<HolderAnswer<T>>,
     ) -> HolderAnswer<T> {
-        let started = self.take(instances, steps, moves, request);
+        let started = self.take(parts, steps, moves, request);
         assert!(
             matches!(started, HolderStepStart::Answered),
             "the step needs no branch stopped"
@@ -784,14 +532,14 @@ impl Holder {
     /// Takes a release of `key`, which must wait for a running step, as `why` says.
     fn assert_release_waits(
         &self,
-        instances: &mut ProcessorParts,
+        parts: &mut ProcessorParts,
         steps: &mut UnitSteps,
         moves: &mut ProcessorPartitionMoves,
         key: &Option<BranchKey>,
         why: &str,
     ) {
         let (request, mut answer) = self.release(key);
-        let started = self.take(instances, steps, Some(moves), request);
+        let started = self.take(parts, steps, Some(moves), request);
         assert!(matches!(started, HolderStepStart::Waits(_)), "{why}");
         assert!(
             answer.try_recv().is_err(),
@@ -802,13 +550,13 @@ impl Holder {
     /// Takes a release of `key` at rest, which never waits: the holder is not ready for it.
     fn assert_refused_at_rest(
         &self,
-        instances: &mut ProcessorParts,
+        parts: &mut ProcessorParts,
         steps: &mut UnitSteps,
         moves: &mut ProcessorPartitionMoves,
         key: &Option<BranchKey>,
     ) {
         let (request, answer) = self.release_at(key, PartitionReleaseTime::AtRest);
-        let refused = self.answer_at_once(instances, steps, Some(moves), request, answer);
+        let refused = self.answer_at_once(parts, steps, Some(moves), request, answer);
         assert!(
             refused.is_err(),
             "a release at rest does not wait for a running step"
@@ -830,11 +578,9 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
     let released = string_branch_key("tenant", "released");
     let changing = string_branch_key("tenant", "changing");
     let running = string_branch_key("tenant", "running");
-    let running_branch = held_branch();
-    // The moves begin before the unit restores its branches, as a unit that restored none.
-    let mut moves = holder.moves();
-    let mut instances = holder.parts();
-    instances.restored(
+    let running_branch = held_branch(&holder.context, &holder.template.owner, 3);
+    let mut parts = holder.parts();
+    parts.restored(
         released.clone(),
         long_ago(),
         1,
@@ -847,71 +593,50 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
             start: holder_start(6),
         }),
     );
-    instances.restored(
+    parts.restored(
         changing.clone(),
         long_ago(),
         2,
         ProcessorBranchSlot::Changing { claimed_copy: None },
     );
-    instances.restored(
+    parts.restored(
         running.clone(),
         just_now(),
         3,
         ProcessorBranchSlot::Live(Box::new(running_branch.task)),
     );
     let mut steps = UnitSteps::new();
+    let mut moves = holder.moves_of(&mut parts);
 
     let (request, answer) = holder.release(&running);
-    let restoring = holder.answer_at_once(&mut instances, &mut steps, None, request, answer);
+    let restoring = holder.answer_at_once(&mut parts, &mut steps, None, request, answer);
     assert!(
         restoring.is_err(),
         "a unit still restoring its branches is not ready for a claim"
     );
     let (mut request, answer) = holder.release(&running);
     request.epoch = request.epoch.next();
-    let other_epoch = holder.answer_at_once(
-        &mut instances,
-        &mut steps,
-        Some(&mut moves),
-        request,
-        answer,
-    );
+    let other_epoch =
+        holder.answer_at_once(&mut parts, &mut steps, Some(&mut moves), request, answer);
     assert!(
         other_epoch.is_err(),
         "a unit in another epoch is not ready for a claim"
     );
     let (request, answer) = holder.release(&absent);
-    let not_held = holder.answer_at_once(
-        &mut instances,
-        &mut steps,
-        Some(&mut moves),
-        request,
-        answer,
-    );
+    let not_held = holder.answer_at_once(&mut parts, &mut steps, Some(&mut moves), request, answer);
     assert!(
         matches!(not_held, Ok(PartitionClaimOutcome::NotHeld)),
         "a key the unit does not hold is not held"
     );
     let (request, answer) = holder.forget(&absent);
-    let not_held = holder.answer_at_once(
-        &mut instances,
-        &mut steps,
-        Some(&mut moves),
-        request,
-        answer,
-    );
+    let not_held = holder.answer_at_once(&mut parts, &mut steps, Some(&mut moves), request, answer);
     assert!(
         not_held.is_ok(),
         "a key the unit does not hold is forgotten already"
     );
     let (request, answer) = holder.release(&released);
-    let released_again = holder.answer_at_once(
-        &mut instances,
-        &mut steps,
-        Some(&mut moves),
-        request,
-        answer,
-    );
+    let released_again =
+        holder.answer_at_once(&mut parts, &mut steps, Some(&mut moves), request, answer);
     let Ok(PartitionClaimOutcome::Released { start, .. }) = released_again else {
         panic!("a released key answers with its released state again");
     };
@@ -921,30 +646,25 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         "the released state names the start that released it"
     );
     let (request, answer) = holder.forget(&released);
-    let forgotten = holder.answer_at_once(
-        &mut instances,
-        &mut steps,
-        Some(&mut moves),
-        request,
-        answer,
-    );
+    let forgotten =
+        holder.answer_at_once(&mut parts, &mut steps, Some(&mut moves), request, answer);
     assert!(forgotten.is_ok(), "a released key is forgotten on the spot");
     assert!(
-        !instances.contains_key(&released),
+        !parts.contains_key(&released),
         "a forgotten key leaves the unit"
     );
 
     holder.assert_release_waits(
-        &mut instances,
+        &mut parts,
         &mut steps,
         &mut moves,
         &changing,
         "a key another step is changing waits for that step",
     );
-    holder.assert_refused_at_rest(&mut instances, &mut steps, &mut moves, &changing);
+    holder.assert_refused_at_rest(&mut parts, &mut steps, &mut moves, &changing);
     steps.start_branch_step(StepReach::Branches, endless_step());
     holder.assert_release_waits(
-        &mut instances,
+        &mut parts,
         &mut steps,
         &mut moves,
         &running,
@@ -954,27 +674,16 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
     moves.follow_reset(Some(WasmStateResetScope::AllBranches));
     for replaced in [&running, &changing] {
         let (request, answer) = holder.release(replaced);
-        let refused = holder.answer_at_once(
-            &mut instances,
-            &mut steps,
-            Some(&mut moves),
-            request,
-            answer,
-        );
+        let refused =
+            holder.answer_at_once(&mut parts, &mut steps, Some(&mut moves), request, answer);
         assert!(
             refused.is_err(),
             "a unit is not ready to release a key whose guest state a reset replaces"
         );
-        holder.assert_refused_at_rest(&mut instances, &mut steps, &mut moves, replaced);
+        holder.assert_refused_at_rest(&mut parts, &mut steps, &mut moves, replaced);
     }
     let (request, answer) = holder.release(&absent);
-    let not_held = holder.answer_at_once(
-        &mut instances,
-        &mut steps,
-        Some(&mut moves),
-        request,
-        answer,
-    );
+    let not_held = holder.answer_at_once(&mut parts, &mut steps, Some(&mut moves), request, answer);
     assert!(
         matches!(not_held, Ok(PartitionClaimOutcome::NotHeld)),
         "a key the unit does not hold is not held during a reset either"
@@ -983,13 +692,13 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
     let mut steps = UnitSteps::new();
     steps.start_unit_step(StepReach::WholeUnit, endless_step());
     holder.assert_release_waits(
-        &mut instances,
+        &mut parts,
         &mut steps,
         &mut moves,
         &absent,
         "every key waits while a checkpoint visits every branch",
     );
-    holder.assert_refused_at_rest(&mut instances, &mut steps, &mut moves, &absent);
+    holder.assert_refused_at_rest(&mut parts, &mut steps, &mut moves, &absent);
 }
 
 /// A claimant's forget of a key whose branch runs here again stops that branch as a step. The key
@@ -1003,26 +712,25 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
         told_to_stop,
         may_end,
         ..
-    } = held_branch();
-    // The moves begin before the unit restores its branches, as a unit that restored none.
-    let mut moves = holder.moves();
-    let mut instances = holder.parts();
-    instances.restored(
+    } = held_branch(&holder.context, &holder.template.owner, 1);
+    let mut parts = holder.parts();
+    parts.restored(
         running.clone(),
         just_now(),
         1,
         ProcessorBranchSlot::Live(Box::new(task)),
     );
     let mut steps = UnitSteps::new();
+    let mut moves = holder.moves_of(&mut parts);
 
     let (request, mut answer) = holder.forget(&running);
-    let started = holder.take(&mut instances, &mut steps, Some(&mut moves), request);
+    let started = holder.take(&mut parts, &mut steps, Some(&mut moves), request);
     assert!(
         matches!(started, HolderStepStart::Started),
         "a running key's forget stops its branch as a step"
     );
     assert!(
-        instances
+        parts
             .get(&running)
             .assured("the key stays until its branch has stopped")
             .is_changing(),
@@ -1047,12 +755,12 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
     finish_forget(
         &holder.context,
         &holder.template,
-        &mut instances,
+        &mut parts,
         Some(&mut moves),
         forgotten,
     );
     assert!(
-        !instances.contains_key(&running),
+        !parts.contains_key(&running),
         "the forgotten key leaves the unit"
     );
     assert!(
@@ -1095,7 +803,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             (key("draining"), 2),
         ],
     );
-    let mut instances = holder.parts();
+    let mut parts = holder.parts();
     for (name, incarnation, origin) in [
         ("renewed", begun_anew, epoch),
         ("resumed", 1, before),
@@ -1103,19 +811,20 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
         ("unlocated", 1, before),
         ("draining", 2, epoch),
     ] {
-        instances.restored(
+        let running = held_branch(&holder.context, &holder.template.owner, incarnation);
+        parts.restored(
             Some(inherited_tenant_key(name, 1, origin)),
             just_now(),
             incarnation,
-            ProcessorBranchSlot::Live(Box::new(held_branch().task)),
+            ProcessorBranchSlot::Live(Box::new(running.task)),
         );
     }
-    let mut moves = holder.moves_of(&mut instances);
+    let mut moves = holder.moves_of(&mut parts);
     for name in ["renewed", "resumed", "replaced", "draining"] {
         let located = moves.progress(
             &holder.context,
             &holder.template,
-            &mut instances,
+            &mut parts,
             &ListConfirmation::without_restored_branches(),
             ClaimProgress::Located {
                 key: key(name),
@@ -1124,7 +833,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             },
         );
         assert!(
-            located.install.is_none(),
+            located.install.is_none() && located.refused.is_none(),
             "the branch of a key found in this unit runs already"
         );
     }
@@ -1169,7 +878,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
     let partition = install_partition();
     assert_kept(
         &mut moves,
-        &mut instances,
+        &mut parts,
         "renewed",
         "a branch stays while the node does not know the table",
     );
@@ -1193,13 +902,13 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
     );
     assert_kept(
         &mut moves,
-        &mut instances,
+        &mut parts,
         "renewed",
         "the partition names the branch that runs here, which began since the claim",
     );
     assert_kept(
         &mut moves,
-        &mut instances,
+        &mut parts,
         "draining",
         "the partition has the branch that runs here until everything in motion is through",
     );
@@ -1215,12 +924,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
         ),
     ] {
         let (request, _answer) = holder.forget(&Some(key(name)));
-        let started = holder.take(
-            &mut instances,
-            &mut UnitSteps::new(),
-            Some(&mut moves),
-            request,
-        );
+        let started = holder.take(&mut parts, &mut UnitSteps::new(), Some(&mut moves), request);
         assert!(
             matches!(started, HolderStepStart::Started),
             "the forget ends the branch: {why}"
@@ -1250,19 +954,21 @@ async fn a_forget_leaves_the_branch_its_own_partition_keeps_before_a_record_of_i
             named("node-1"),
         );
     partition.replace(1, [(kept.clone(), 1)]);
-    let mut instances = holder.parts();
-    instances.restored(
+    let mut parts = holder.parts();
+    parts.restored(
         Some(restored),
         just_now(),
         1,
-        ProcessorBranchSlot::Live(Box::new(held_branch().task)),
+        ProcessorBranchSlot::Live(Box::new(
+            held_branch(&holder.context, &holder.template.owner, 1).task,
+        )),
     );
-    let mut moves = holder.moves_of(&mut instances);
+    let mut moves = holder.moves_of(&mut parts);
 
     let kept = Some(kept);
     let (request, answer) = holder.forget(&kept);
     let forgotten = holder.answer_at_once(
-        &mut instances,
+        &mut parts,
         &mut UnitSteps::new(),
         Some(&mut moves),
         request,
@@ -1272,7 +978,7 @@ async fn a_forget_leaves_the_branch_its_own_partition_keeps_before_a_record_of_i
         forgotten.is_ok(),
         "a unit in the claimant's epoch takes the forget"
     );
-    let slot = instances.get(&kept).assured("the key stays in the unit");
+    let slot = parts.get(&kept).assured("the key stays in the unit");
     assert!(
         slot.live().is_some(),
         "the unit's own partition names the branch that runs here"
@@ -1311,11 +1017,11 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
         ],
     );
     partition.publish(2, [(key("given_away"), 1, BranchDecisionKind::Release)]);
-    let mut instances = holder.parts();
+    let mut parts = holder.parts();
     let mut kept_branch = None;
     for name in ["kept", "given_away", "renewed", "unplaced"] {
-        let branch = held_branch();
-        instances.restored(
+        let branch = held_branch(&holder.context, &holder.template.owner, 1);
+        parts.restored(
             Some(inherited_tenant_key(name, 1, before)),
             just_now(),
             1,
@@ -1326,19 +1032,14 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
         }
     }
 
-    let mut moves = holder.moves_of(&mut instances);
+    let mut moves = holder.moves_of(&mut parts);
     let kept = Some(key("kept"));
     for time in [
         PartitionReleaseTime::WorkFinished,
         PartitionReleaseTime::AtRest,
     ] {
         let (request, mut answer) = holder.release_at(&kept, time);
-        let started = holder.take(
-            &mut instances,
-            &mut UnitSteps::new(),
-            Some(&mut moves),
-            request,
-        );
+        let started = holder.take(&mut parts, &mut UnitSteps::new(), Some(&mut moves), request);
         assert!(
             matches!(started, HolderStepStart::Answered),
             "the branch goes on here, so nothing stops it"
@@ -1351,7 +1052,7 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
             "the claimant's key is another branch, found {answer:?}"
         );
     }
-    let slot = instances.get(&kept).assured("the key stays in the unit");
+    let slot = parts.get(&kept).assured("the key stays in the unit");
     assert!(slot.live().is_some(), "the branch goes on running");
     assert!(
         kept_branch
@@ -1370,12 +1071,7 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
         ("unplaced", "no record has shown yet where the key belongs"),
     ] {
         let (request, _answer) = holder.release(&Some(key(name)));
-        let started = holder.take(
-            &mut instances,
-            &mut UnitSteps::new(),
-            Some(&mut moves),
-            request,
-        );
+        let started = holder.take(&mut parts, &mut UnitSteps::new(), Some(&mut moves), request);
         assert!(
             matches!(started, HolderStepStart::Started),
             "the claimant gets the branch: {why}"
@@ -1404,29 +1100,31 @@ async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
         named("node-1"),
     );
     partition.replace(1, [(kept.clone(), 1)]);
-    let mut instances = holder.parts();
-    instances.restored(
+    let mut parts = holder.parts();
+    parts.restored(
         Some(restored),
         just_now(),
         1,
-        ProcessorBranchSlot::Live(Box::new(held_branch().task)),
+        ProcessorBranchSlot::Live(Box::new(
+            held_branch(&holder.context, &holder.template.owner, 1).task,
+        )),
     );
-    let mut moves = holder.moves_of(&mut instances);
+    let mut moves = holder.moves_of(&mut parts);
     let branch = Some(kept.clone());
-    let runs = |moves: &mut ProcessorPartitionMoves, instances: &ProcessorParts| {
-        let input = batch_for(runtime, domain, &branch);
-        moves
-            .admit(runtime, domain, &holder.template, instances, input)
-            .is_some()
+    let runs = |moves: &mut ProcessorPartitionMoves, parts: &ProcessorParts| {
+        matches!(
+            moves.admit(runtime, domain, &holder.template, parts, &branch),
+            KeyAdmission::Here
+        )
     };
 
     assert!(
-        !runs(&mut moves, &instances),
+        !runs(&mut moves, &parts),
         "the first input waits until the unit knows where its key lies"
     );
     let (request, answer) = holder.release(&branch);
     let released = holder.answer_at_once(
-        &mut instances,
+        &mut parts,
         &mut UnitSteps::new(),
         Some(&mut moves),
         request,
@@ -1437,14 +1135,14 @@ async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
         "the claimant's key is another branch, found {released:?}"
     );
     assert!(
-        !runs(&mut moves, &instances),
+        !runs(&mut moves, &parts),
         "a further input waits behind the first one"
     );
 
     let located = moves.progress(
         &holder.context,
         &holder.template,
-        &mut instances,
+        &mut parts,
         &ListConfirmation::without_restored_branches(),
         ClaimProgress::Located {
             key: kept,
@@ -1452,9 +1150,9 @@ async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
             offer: None,
         },
     );
-    assert_eq!(located.released.len(), 2);
+    assert!(located.install.is_none() && located.refused.is_none());
     assert!(
-        runs(&mut moves, &instances),
+        runs(&mut moves, &parts),
         "input runs at once in a branch that has settled here"
     );
     assert!(!moves.is_full(), "nothing waits in the unit any more");
@@ -1463,138 +1161,57 @@ async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use super::*;
-    use crate::runtime_ack::AckOutcome;
 
-    /// The loop hands a branch the partition removed to a step and goes on dispatching input
-    /// while the step stops that branch. Whenever the branch ends relative to that input, it takes
-    /// nothing once the step began, its sibling takes its own batch, the batch for the stopping
-    /// branch is handed back to wait for the step, and the step's outcome removes the branch once
-    /// it has ended.
+    /// The unit hands a branch the partition removed to a step while input comes for that branch and
+    /// for its sibling. Whenever the branch is told to stop and ends relative to that input, its
+    /// sibling takes its own batch, and the branch either takes its batch before it is told to stop
+    /// or leaves it in the relay, where it waits for the key's next lifetime. The step's outcome
+    /// removes the branch once it has ended.
     #[test]
-    fn shuttle_a_branch_handed_to_a_step_takes_no_input_while_its_sibling_does() {
+    fn shuttle_a_branch_handed_to_a_step_takes_or_leaves_its_input_while_its_sibling_reads() {
         nervix_model_harness::shuttle::check_interleavings(|| {
             shuttle::future::block_on(async {
-                let runtime = Runtime::default();
-                let domain = domain("default");
-                install_unpaced_test_domain(&runtime, &domain);
-                let domain_clock = runtime
-                    .bind_domain_clock(&domain)
-                    .assured("the fixture installs a running unpaced clock");
-                let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
-                let template = tenant_junction();
-                let alpha = string_branch_key("tenant", "alpha");
-                let beta = string_branch_key("tenant", "beta");
-                let HeldBranch {
-                    task: alpha_task,
-                    took: mut alpha_took,
-                    told_to_stop: _alpha_told_to_stop,
-                    may_end: alpha_may_end,
-                } = held_branch();
-                let HeldBranch {
-                    task: beta_task,
-                    took: mut beta_took,
-                    told_to_stop: _beta_told_to_stop,
-                    may_end: _beta_may_end,
-                } = held_branch();
-                let mut instances =
-                    ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
-                instances.restored(
-                    alpha.clone(),
-                    long_ago(),
-                    1,
-                    ProcessorBranchSlot::Live(Box::new(alpha_task)),
-                );
-                instances.restored(
-                    beta.clone(),
-                    just_now(),
-                    2,
-                    ProcessorBranchSlot::Live(Box::new(beta_task)),
-                );
-                let mut steps = UnitSteps::new();
-                begin_owner_removals(
-                    &context,
-                    &template,
-                    [alpha.clone()],
-                    &mut instances,
-                    &mut steps,
-                );
-                // Alpha may end at any point relative to the loop's dispatches.
+                let mut tenants = TwoTenants::start().await;
+                tenants.begin_to_remove_alpha();
+                let may_end = tenants.alpha.take_its_end();
+                // Alpha may end at any point relative to what the relay takes.
                 let ending = nervix_primitives::task::spawn(async move {
-                    alpha_may_end
+                    may_end
                         .send(())
                         .means_peer_left("a stopped test branch that already ended");
                 });
 
-                let (_domain, stop) = watch::channel(false);
-                let dispatch = ProcessorNodeDispatchContext {
-                    runtime_handle: &runtime,
-                    domain: &domain,
-                    template: &template,
-                    domain_clock: &domain_clock,
-                    course: &course_that_runs_on(),
-                    saves: &UnitSaves::default(),
-                    stop: &stop,
-                    tenure: &staying_unit(),
-                };
-                let input = batch_for(&runtime, &domain, &beta);
-                let dispatched = dispatch_processor_node_input_beside_builds(
-                    &dispatch,
-                    &mut instances,
-                    input.relay,
-                    input.batch,
-                    input.work,
-                )
-                .await;
-                assert!(
-                    matches!(dispatched, DispatchedInput::Done),
-                    "beta's batch reaches beta while alpha stops"
-                );
-                let input = batch_for(&runtime, &domain, &alpha);
-                let DispatchedInput::Held(HeldInput::Changing(held)) =
-                    dispatch_processor_node_input_beside_builds(
-                        &dispatch,
-                        &mut instances,
-                        input.relay,
-                        input.batch,
-                        input.work,
-                    )
-                    .await
-                else {
-                    panic!("alpha's batch waits for the step stopping alpha");
-                };
-                let took = beta_took
-                    .recv()
-                    .await
-                    .assured("beta keeps running and takes its batch");
-                assert_eq!(took.key, beta, "beta takes its own batch");
+                tenants.orders.publish(batch_for(&tenants.beta.key)).await;
+                tenants.orders.publish(batch_for(&tenants.alpha.key)).await;
+                tenants.beta.takes_its_batch().await;
 
                 ending
                     .await
                     .assured("a panicking check task fails its Shuttle execution");
-                let Some(StepDone::Stopped(stopped)) = steps.next_done().await else {
-                    panic!("a removal reports the branches it stopped");
+                tenants.finish_removing_alpha().await;
+                let left = match tenants.alpha.took.recv().await {
+                    Some(took) => {
+                        assert_eq!(took.key, tenants.alpha.key, "alpha takes its own batch");
+                        0
+                    }
+                    None => 1,
                 };
-                assert_eq!(stopped.branches.len(), 1, "the removal stopped alpha alone");
-                finish_branch_stops(&context, &template, &mut instances, stopped);
-                assert!(
-                    !instances.contains_key(&alpha),
-                    "alpha leaves once it has stopped"
+                assert_eq!(
+                    tenants.orders.unread(),
+                    left,
+                    "alpha's batch was taken once or waits in the relay"
                 );
-                assert!(
-                    alpha_took.recv().await.is_none(),
-                    "alpha ended without taking the batch held for it"
-                );
-                assert_eq!(held.batch.key, alpha, "the held batch is alpha's own");
             });
         });
     }
 
     /// A teardown takes the domain's plan from the node and then tells the unit to stop, while the
-    /// unit asks who owns the branch of a batch. Every question fails in this model, which has no
-    /// owner to ask, and the pause before the next one ends at once, so a unit that missed the stop
-    /// would ask without end, which the check's step limit reports. Wherever the stop finds the
-    /// question, the unit runs a batch whose branch its node's table names and refuses one whose
-    /// branch it does not name.
+    /// owner of a batch's branch is asked: by the branch's own task when the unit runs the branch, and
+    /// by the unit when it does not. Every question fails in this model, which has no owner to ask,
+    /// and the pause before the next one ends at once, so whoever missed the stop would ask without
+    /// end, which the check's step limit reports. Wherever the stop finds the question, a branch its
+    /// node's table names takes its batch, and the unit refuses a batch whose branch the table does
+    /// not name.
     #[test]
     fn shuttle_a_stop_ends_a_units_question_about_a_branch_wherever_it_waits() {
         use nervix_model_harness::shuttle::{check_pct, check_random};
@@ -1618,9 +1235,6 @@ mod shuttle_checks {
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
         schedule_parametrizer(&runtime, &domain);
-        let domain_clock = runtime
-            .bind_domain_clock(&domain)
-            .assured("the fixture installs a running unpaced clock");
         let acme = string_branch_key("tenant", "acme");
         let _partition = runtime.install_test_branch_partition(
             &domain,
@@ -1633,59 +1247,39 @@ mod shuttle_checks {
             parametrizer: Some(named("by_tenant")),
             ..junction_branch_template("route_orders", "orders")
         });
+        let parts = ProcessorParts::new(&runtime, &domain, &template);
+        let orders = ProcessorFeed::of_tenants(&runtime, &domain, &named("orders"), 1);
+        let inputs = vec![orders.input(&template.owner)];
+        let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+        let mut unit = SteppedUnit::new(context, template, parts, inputs);
         let HeldBranch {
             task,
             mut took,
             told_to_stop: _told_to_stop,
             may_end: _may_end,
-        } = held_branch();
-        // The unit follows the partition installed above, whose table names acme's lifetime.
-        let mut instances = ProcessorParts::new(&runtime, &domain, &template);
-        instances.restored(
+        } = held_branch(&unit.context, &unit.template.owner, 1);
+        unit.parts.restored(
             acme.clone(),
             just_now(),
             1,
             ProcessorBranchSlot::Live(Box::new(task)),
         );
+        let key = string_branch_key("tenant", tenant);
+        let (acks, completion) = AckSet::root();
+        orders.publish(valued_batch(key.clone(), 1, acks)).await;
 
-        let (stopping, stop) = watch::channel(false);
         let teardown = nervix_primitives::task::spawn({
-            let runtime = runtime.clone();
-            let domain = domain.clone();
+            // A teardown keeps its signal until the units it waits for have ended.
+            let stopping = unit.stop.clone();
             async move {
                 crate::runtime::test_fixtures::let_the_raced_work_go_on().await;
                 drop(runtime.inner.executions.remove(&domain));
                 stopping.send_replace(true);
-                // A teardown keeps its signal until the units it waits for have ended.
-                stopping
             }
         });
-        let key = string_branch_key("tenant", tenant);
-        let (acks, completion) = AckSet::root();
-        let input = acknowledged_batch_for(&runtime, &domain, &key, acks);
-        let dispatched = dispatch_processor_node_input_beside_builds(
-            &ProcessorNodeDispatchContext {
-                runtime_handle: &runtime,
-                domain: &domain,
-                template: &template,
-                domain_clock: &domain_clock,
-                course: &course_that_runs_on(),
-                saves: &UnitSaves::default(),
-                stop: &stop,
-                tenure: &staying_unit(),
-            },
-            &mut instances,
-            input.relay,
-            input.batch,
-            input.work,
-        )
-        .await;
+        unit.look_after_input().await;
 
-        assert!(
-            matches!(dispatched, DispatchedInput::Done),
-            "the unit is done with the batch once it was told to stop"
-        );
-        let _stopping = teardown
+        teardown
             .await
             .assured("a panicking check task fails its Shuttle execution");
         if key == acme {
