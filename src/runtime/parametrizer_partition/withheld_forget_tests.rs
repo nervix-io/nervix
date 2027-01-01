@@ -7,15 +7,16 @@
 //!   forgotten, that neither partition of the key ends a branch then for want of room, and that a
 //!   key which cannot move yet keeps no other one from leaving; that a former partition which starts
 //!   again from an older copy forgets a key once more, that it is asked for that only once its owner
-//!   was heard from, that an answer of its last owner does not settle what its next one has, that a
-//!   key which ended meanwhile does not begin again, and that it ends no key only because it was
-//!   asked for it; that a key which began after its node failed to change the
-//!   count is not taken for such an ended one; that a former partition out of reach holds back only
-//!   its own keys; that the wait ends with the return of such a node; that it holds back nothing
-//!   else, neither a record nor a takeover, nor a key it has no state of, nor an older record that
-//!   still arrives in the former partition; that a node without state of the key holds nothing back;
-//!   that the schedule which replaces such a node names whom the partition waits for from then on;
-//!   and that a key counts only in the partition it lives in.
+//!   was heard from, that an answer of its last owner does not settle what its next one has, that it
+//!   is asked as well while another partition has yet to answer, that a key which ended meanwhile
+//!   does not begin again, and that it ends no key only because it was asked for it; that a key which
+//!   began after its node failed to change the count is not taken for such an ended one; that a
+//!   former partition out of reach holds back only its own keys; that the wait ends with the return
+//!   of such a node; that it holds back nothing else, neither a record nor a takeover, nor a key it
+//!   has no state of, nor an older record that still arrives in the former partition; that a node
+//!   without state of the key holds nothing back; that the schedule which replaces such a node names
+//!   whom the partition waits for from then on; and that a key counts only in the partition it lives
+//!   in.
 //! - **Depends on.** The production schedule application and partition owner services of one node,
 //!   and the transports of two more.
 //! - **Must not know.** How a node tells from its tables that a key's state may go.
@@ -39,7 +40,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     sync::{
-        Mutex, Notify,
+        Mutex, MutexGuard, Notify,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::timeout,
@@ -223,12 +224,31 @@ impl KeyFormerlyElsewhere {
     /// The owner of the former partition tells this node its complete table at `version`, which has
     /// the key's branch in the lifetime `named` or no branch at all.
     async fn hear_of_former_partition(&self, version: u64, named: Option<u64>) {
+        self.hear_of_partition(Self::HOLDER, version, named).await;
+    }
+
+    /// The same as [`Self::hear_of_former_partition`] for partition `unit`, which runs on another
+    /// node too.
+    async fn hear_of_partition(&self, unit: Unit, version: u64, named: Option<u64>) {
         let branches = named.map(|lifetime| (self.key.clone(), lifetime));
         TestBranchPartition {
-            service: self.cluster.node.service(Self::HOLDER),
+            service: self.cluster.node.service(unit),
         }
         .receive_complete_table(version, branches)
         .await;
+    }
+
+    /// The former partition names the key again, and the new one asks it to forget the key. The
+    /// answer is on its way for as long as the caller keeps what this returns.
+    async fn ask_without_an_answer_yet(&self) -> MutexGuard<'_, ()> {
+        let on_its_way = self.former.answer_on_its_way.lock().await;
+        self.former.has_key.store(true, Ordering::SeqCst);
+        self.hear_of_former_partition(2, Some(1)).await;
+        self.look_once().await;
+        timeout(HANG_GUARD, self.former.forgot.notified())
+            .await
+            .assured("the partition that names the key is asked to forget it");
+        on_its_way
     }
 
     /// The new partition looks once for keys that others have for it. This does not wait for the
@@ -592,14 +612,7 @@ async fn a_former_partition_that_moves_is_asked_again_once_its_next_owner_was_he
 async fn a_former_partitions_next_owner_is_asked_too_when_its_last_one_answers_late() {
     let moved = KeyFormerlyElsewhere::start().await;
     moved.look_for_keys().await;
-    let last = &moved.former;
-    let on_its_way = last.answer_on_its_way.lock().await;
-    last.has_key.store(true, Ordering::SeqCst);
-    moved.hear_of_former_partition(2, Some(1)).await;
-    moved.look_once().await;
-    timeout(HANG_GUARD, last.forgot.notified())
-        .await
-        .assured("the partition that names the key is asked to forget it");
+    let on_its_way = moved.ask_without_an_answer_yet().await;
 
     let next = &moved.cluster.third;
     let former = FormerPartitionElsewhere::run_by(next, &moved.key);
@@ -622,6 +635,61 @@ async fn a_former_partitions_next_owner_is_asked_too_when_its_last_one_answers_l
         "the next owner was asked to forget the key it came back with"
     );
     assert_eq!(former.asked.load(Ordering::SeqCst), 1, "it has no key left");
+}
+
+/// Two partitions can have a copy of one key. One is the last that had it. The other one had it
+/// before an earlier change, and starts again from a copy of that time. The new partition can find
+/// that older copy while the last one's answer is still on its way. It has both forgotten, the older
+/// one first. Nobody else would ask for it.
+#[nervix_primitives::test]
+async fn a_partition_with_an_older_copy_is_asked_too_while_another_has_yet_to_answer() {
+    const EARLIER: Unit = Unit::partition(3);
+
+    let moved = KeyFormerlyElsewhere::start().await;
+    let node = &moved.cluster.node;
+    moved.look_for_keys().await;
+    let on_its_way = moved.ask_without_an_answer_yet().await;
+
+    let earlier = FormerPartitionElsewhere::run_by(&moved.cluster.third, &moved.key);
+    earlier.has_key.store(true, Ordering::SeqCst);
+    let last_on_second = with_partition_on(
+        scheduled(&changed_epoch(direct(4), direct(8))),
+        KeyFormerlyElsewhere::HOLDER,
+        moved.cluster.second.name.clone(),
+    );
+    node.apply(&with_partition_on(
+        last_on_second,
+        EARLIER,
+        moved.cluster.third.name.clone(),
+    ))
+    .await;
+    node.activate().await;
+    moved.hear_of_partition(EARLIER, 1, Some(1)).await;
+    moved.look_once().await;
+    let owed = node
+        .owner(KeyFormerlyElsewhere::CLAIMANT, |owner| {
+            let owed = owner.table.owed_forget(&moved.key)?;
+            Some(owed.holders.clone())
+        })
+        .await;
+    assert_eq!(
+        owed,
+        Some(vec![EARLIER, KeyFormerlyElsewhere::HOLDER]),
+        "both have yet to forget the key, and the older copy goes first"
+    );
+
+    drop(on_its_way);
+    moved.look_for_keys().await;
+    assert!(
+        !earlier.has_key.load(Ordering::SeqCst),
+        "the partition was asked to forget the older copy"
+    );
+    let settled = node
+        .owner(KeyFormerlyElsewhere::CLAIMANT, |owner| {
+            owner.table.owed_forget(&moved.key).is_none()
+        })
+        .await;
+    assert!(settled, "no partition has a copy left");
 }
 
 /// The key can have ended in its new partition by then. It must not begin again there with its old
