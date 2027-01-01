@@ -346,8 +346,10 @@ then starts:
 | No branch lifecycle either, as after losing an owner without a replica | `INITIALIZE` for every branch | `state_recovery=reset`, with `resets` naming `branch_lifecycle:missing_checkpoint` and `inferencer:expired_branch_metadata` |
 
 A promoted replica holds at least the generation it last fetched. A former owner that returns is
-fenced by the committed schedule and runs none of the recovered branches. See [When The Former Owner
-Is Gone](./shutdown.md#when-the-former-owner-is-gone).
+fenced by both the committed schedule and its run-bound scheduler admission decision (which never
+authorizes a `Switched` former source) and runs none of the recovered branches. See [When The
+Former Owner Is Gone](./shutdown.md#when-the-former-owner-is-gone) and
+[Recovered Ownership Is Fenced](./shutdown.md#recovered-ownership-is-fenced).
 
 The list of the parametrizer partition's branches comes back apart from the snapshots, and can be
 older than they are. A branch it does not name ends with its tensors, also on a node that was never

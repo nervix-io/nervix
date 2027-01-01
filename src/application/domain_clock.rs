@@ -44,6 +44,95 @@ mod attachments;
 pub(in crate::application) use attachments::{
     DomainClockAttachmentInstaller, DomainClockAttachments,
 };
+
+/// Runs the node-local domain clock reconciliation loop, installing committed authority fences and
+/// publishing clock ticks only while this run holds a verified run-bound scheduler admission
+/// decision.
+pub(super) async fn run_domain_clock_reconciliation(
+    clock_service: super::session_service::SessionServiceImpl,
+    clock_shutdown: CancellationToken,
+    mut clock_attachment_installation: DomainClockAttachmentInstaller,
+) {
+    let mut domain_state_rx = clock_service.inner.runtime.subscribe_domain_state();
+    let mut admitted_rx = clock_service.inner.runtime_admission.subscribe_admitted();
+    let mut committed_domains_rx = clock_service.inner.consensus.subscribe_domains();
+    let mut committed_schedule_rx = clock_service.inner.consensus.subscribe_schedule();
+    let mut tasks: HashMap<DomainName, DomainClockTask> = HashMap::new();
+    let mut retirements = DomainClockRetirements::default();
+    let mut attachment_senders = DomainClockAttachmentSenders::default();
+
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        drop(admitted_rx.borrow_and_update());
+        if !clock_service
+            .inner
+            .runtime_admission
+            .verify_still_admitted(&clock_service.inner.consensus)
+        {
+            clock_attachment_installation.clear();
+            for (_, task) in tasks.drain() {
+                task.task.stop().await;
+            }
+            let old_senders = std::mem::take(&mut attachment_senders);
+            old_senders.stop_all().await;
+            nervix_primitives::select! {
+                _ = clock_shutdown.cancelled() => break,
+                changed = admitted_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = retirements.join_next(), if !retirements.is_empty() => {}
+            }
+            continue;
+        }
+        let state = clock_service.inner.consensus.current_runtime_state().await;
+        clock_service.install_committed_domain_clocks(&state);
+        reconcile_domain_clock_tasks(
+            &clock_service,
+            &clock_shutdown,
+            &state,
+            &mut tasks,
+            &mut retirements,
+            &mut clock_attachment_installation,
+        )
+        .await;
+        attachment_senders
+            .reconcile(&clock_service, &clock_shutdown, &state)
+            .await;
+        nervix_primitives::select! {
+            _ = clock_shutdown.cancelled() => break,
+            changed = admitted_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            changed = domain_state_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            changed = committed_domains_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            changed = committed_schedule_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            _ = retirements.join_next(), if !retirements.is_empty() => {}
+        }
+    }
+
+    clock_attachment_installation.clear();
+    attachment_senders.stop_all().await;
+    for (_, task) in tasks {
+        task.task.stop().await;
+    }
+    retirements.stop_all().await;
+}
 use attachments::{
     DomainClockAttachmentObservation, DomainClockAttachmentObserver, DomainClockAttachmentTarget,
 };
@@ -1121,13 +1210,20 @@ impl SessionServiceImpl {
             .owner_for(domain_id)
     }
 
-    /// Installs the authority fences of the committed `state` ahead of graph installation, then
-    /// records its runtime revision once every domain clock on this node matches it. Receiver
-    /// attachment reconciliation reads that installed phase independently of graph readiness.
+    /// Installs the authority fences of the committed `state` once this run holds a valid
+    /// scheduler admission decision, then records its runtime revision once every domain clock on
+    /// this node matches it. Receiver attachment reconciliation reads that installed phase
+    /// independently of graph readiness.
     pub(in crate::application) fn install_committed_domain_clocks(
         &self,
         state: &ConsensusRuntimeState,
     ) {
+        let Some(decision) = self.inner.runtime_admission.active_decision() else {
+            return;
+        };
+        if state.revision < decision.basis.runtime_revision {
+            return;
+        }
         let installation = self.inner.runtime.install_committed_clock_authorities(
             state.revision,
             &state.domains,

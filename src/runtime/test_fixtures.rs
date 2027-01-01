@@ -2925,3 +2925,56 @@ impl super::RelayBoundaryServices {
         self.fanout.subscriptions().attach_undeclared()
     }
 }
+
+#[cfg(feature = "shuttle")]
+const WASM_COUNTER_WAT: &str =
+    include_str!("../../scripts/chaos/fixtures/wasm/processors/branch-counter.wat");
+
+/// Compiles `wat` once outside explored Shuttle schedules so every schedule instantiates the same
+/// precompiled module deterministically.
+#[cfg(feature = "shuttle")]
+fn precompile_wasm_guest_for_shuttle(wat: String) -> super::WasmCompiledBranchProcessor {
+    let slot = StdArc::new(OnceLock::new());
+    let capture = StdArc::clone(&slot);
+    shuttle::check_random(
+        move || {
+            let wat = wat.clone();
+            let compiled = shuttle::future::block_on(async {
+                counting_guest::compiled_wasm_guest(&nervix_execution::Executor::default(), wat)
+                    .await
+            });
+            let _ = capture.set(compiled);
+        },
+        1,
+    );
+    slot.get()
+        .cloned()
+        .expect("one-shot precompile populates the compiled guest")
+}
+
+#[cfg(feature = "shuttle")]
+pub(super) fn shuttle_counting_wasm_guest() -> super::WasmCompiledBranchProcessor {
+    static GUEST: OnceLock<super::WasmCompiledBranchProcessor> = OnceLock::new();
+    GUEST
+        .get_or_init(|| precompile_wasm_guest_for_shuttle(WASM_COUNTER_WAT.to_owned()))
+        .clone()
+}
+
+#[cfg(feature = "shuttle")]
+pub(super) fn shuttle_trapping_delete_wasm_guest() -> super::WasmCompiledBranchProcessor {
+    static GUEST: OnceLock<super::WasmCompiledBranchProcessor> = OnceLock::new();
+    GUEST
+        .get_or_init(|| {
+            let target = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) (param \
+                          $len i32) (result i32)\n    i64.const 0 global.set $count\n    \
+                          i32.const 3584 global.set $read_ptr\n    i32.const 56)";
+            let replacement = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) \
+                               (param $len i32) (result i32)\n    unreachable)";
+            assert!(
+                WASM_COUNTER_WAT.contains(target),
+                "branch-counter.wat delete export changed"
+            );
+            precompile_wasm_guest_for_shuttle(WASM_COUNTER_WAT.replacen(target, replacement, 1))
+        })
+        .clone()
+}

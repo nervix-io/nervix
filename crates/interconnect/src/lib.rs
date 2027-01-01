@@ -1006,6 +1006,11 @@ pub struct EntityGateRequest {
     pub purpose: EntityGatePurpose,
     pub deadline_millis: u64,
     pub reason: String,
+    /// When present, the participant must have admitted and prepared at least this runtime
+    /// revision before closing relays for the statement. This prevents a returning server that has
+    /// not yet applied a preceding change from closing relays in front of an ingestor that change
+    /// already dropped.
+    pub required_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

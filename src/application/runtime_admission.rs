@@ -25,10 +25,14 @@ use std::time::Duration;
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
-use nervix_consensus::{ConsensusRuntimeState, Observer, RuntimeAdmissionReadError};
+use nervix_consensus::{
+    ConsensusConflict, ConsensusError, ConsensusRuntimeState, Observer, Proposer,
+    RunAdmissionRefusal, RuntimeAdmissionReadError,
+};
 use nervix_interconnect::Transport;
 use nervix_models::{
-    ClusterNodeName, ClusterParameterRecord, DomainName, NodeGraphs, RefusedGraphs,
+    AdmissionGeneration, ClusterNodeName, ClusterParameterRecord, DomainName, NodeGraphs,
+    ProposeRunAdmissionRequest, RefusedGraphs, RunAdmissionDecision, RunAdmissionId,
 };
 use nervix_primitives::sync::{
     Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock, watch,
@@ -69,13 +73,24 @@ struct RefusedView {
     reason: String,
 }
 
+/// One verified, run-bound scheduler admission currently held by this process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::application) struct ActiveAdmission {
+    pub(in crate::application) committed_log_index: u64,
+    pub(in crate::application) decision: RunAdmissionDecision,
+}
+
 /// The process-start barrier and runtime-installation sequencer shared by every installation path.
 pub(in crate::application) struct RuntimeAdmission {
     retry_interval: Duration,
     identity: nervix_models::ClusterNodeIdentity,
-    committed_log_index: OnceLock<u64>,
-    /// Turns `true` once, after `committed_log_index` is set, so a waiter that subscribed before
-    /// it read [`Self::is_admitted`] learns of the admission.
+    /// The verified run-bound scheduler decision currently authorizing this process, absent until
+    /// admitted or after an earlier grant is revoked (for example when this run is recorded lost).
+    active_admission: watch::Sender<Option<ActiveAdmission>>,
+    /// The admission generation to request on the next admission attempt within this process run.
+    next_generation: Mutex<AdmissionGeneration>,
+    /// Turns `true` while `active_admission` holds a verified decision and `false` when revoked,
+    /// so waiters that subscribed before reading [`Self::is_admitted`] wake on every transition.
     admitted: watch::Sender<bool>,
     attempt: Mutex<()>,
     /// The turn of every local installation and activation. A section keeps it in the task it runs
@@ -123,7 +138,8 @@ impl RuntimeAdmission {
         Self {
             retry_interval,
             identity,
-            committed_log_index: OnceLock::new(),
+            active_admission: watch::channel(None).0,
+            next_generation: Mutex::new(AdmissionGeneration::FIRST),
             admitted: watch::channel(false).0,
             attempt: Mutex::new(()),
             installation: StdArc::new(Mutex::new(())),
@@ -337,10 +353,36 @@ impl RuntimeAdmission {
     }
 
     /// A session may classify an absent or stopped endpoint as final only after this node has
-    /// caught up through a quorum-confirmed log boundary. Before that, its local domain snapshot
-    /// may still describe the state from before a committed START.
+    /// caught up through a quorum-confirmed log boundary and received a matching run-bound
+    /// scheduler admission decision. Before that, its local domain snapshot may still describe
+    /// the state from before a committed START or move.
     pub(in crate::application) fn is_admitted(&self) -> bool {
-        self.committed_log_index.get().is_some()
+        self.active_admission.borrow().is_some()
+    }
+
+    /// The currently active run-bound scheduler admission decision, absent until admitted or
+    /// while re-establishing admission after a revoked grant.
+    pub(in crate::application) fn active_decision(&self) -> Option<RunAdmissionDecision> {
+        self.active_admission
+            .borrow()
+            .as_ref()
+            .map(|active| active.decision.clone())
+    }
+
+    /// Verifies that the locally held admission grant still matches the committed consensus state
+    /// for this node's run. Returns `false` if this node is not admitted or if consensus revoked
+    /// or replaced its grant (for example because the run was recorded lost).
+    pub(in crate::application) fn verify_still_admitted(&self, consensus: &Observer) -> bool {
+        let Some(active) = self.active_admission.borrow().clone() else {
+            return false;
+        };
+        consensus
+            .run_admission_decision(self.identity.node_id())
+            .is_some_and(|committed| {
+                committed.admission == active.decision.admission
+                    && committed.basis.decision_log_index
+                        == active.decision.basis.decision_log_index
+            })
     }
 
     /// Subscribes to this node's admission. Subscribe before reading [`Self::is_admitted`], so an
@@ -511,18 +553,24 @@ impl RuntimeAdmission {
         self.end_installations(InstallationTurn { turn });
     }
 
-    /// Return state after the own-run record commits and the leader proves a strict read.
+    /// Return state after the own-run record commits, the leader proves a fresh strict quorum
+    /// read, and the leader scheduler commits a matching run-bound admission decision after this
+    /// run's admission request. If a previously held grant was revoked in consensus (for example
+    /// because this run was recorded lost during a partition), this advances the admission
+    /// generation within the same process, resets runtime progress for the new admission, and
+    /// obtains a fresh scheduler decision before returning state.
     pub(in crate::application) async fn runtime_state(
         &self,
-        consensus: &Observer,
+        consensus: &Proposer,
         cluster: &ClusterHandle,
         interconnect: &Transport,
+        progress: &super::completion::ApplicationProgressState,
         shutdown: &CancellationToken,
     ) -> Option<ConsensusRuntimeState> {
         if shutdown.is_cancelled() {
             return None;
         }
-        if self.is_admitted() {
+        if self.verify_still_admitted(consensus) {
             return Some(consensus.current_runtime_state().await);
         }
 
@@ -536,68 +584,191 @@ impl RuntimeAdmission {
         if shutdown.is_cancelled() {
             return None;
         }
-        if self.committed_log_index.get().is_some() {
+        if self.verify_still_admitted(consensus) {
             return Some(consensus.current_runtime_state().await);
         }
-
-        let recorded = shutdown
-            .run_until_cancelled(consensus.wait_for_node_record(&self.identity))
-            .await?;
-        if !recorded {
-            return None;
+        // If this process previously held an admission grant that consensus has since revoked
+        // (e.g. recorded lost and returning within the same process), revoke the local grant and
+        // advance the admission generation so progress and schedules are scoped to the fresh
+        // admission.
+        let revoked_previous = self.active_admission.borrow().clone();
+        if let Some(previous) = revoked_previous {
+            self.active_admission.send_replace(None);
+            self.admitted.send_replace(false);
+            let mut generation = self.next_generation.lock().await;
+            if let Ok(next) = previous.decision.admission.generation.next()
+                && next > *generation
+            {
+                *generation = next;
+            }
+            let next_generation = *generation;
+            drop(generation);
+            progress.begin_admission_generation(next_generation);
+            self.applied_schedule.lock().await.revision = None;
+            info!(
+                previous_generation = previous.decision.admission.generation.get(),
+                next_generation = next_generation.get(),
+                "previous run admission grant was revoked; requiring a fresh scheduler decision"
+            );
         }
+
         let mut topology = consensus.subscribe_topology();
         let mut availability = cluster.subscribe_state_changes().await;
         let mut reported_wait = false;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let connections = interconnect.connection_changes();
-            tokio::pin!(connections);
-            let admission = nervix_primitives::select! {
-                biased;
-                _ = shutdown.cancelled() => return None,
-                admission = consensus.admitted_runtime_state() => admission,
-            };
-            match admission {
-                Ok(admission) => {
-                    let committed_log_index = admission.committed_log_index();
-                    self.committed_log_index.set(committed_log_index).assured(
-                        "the serialized admission attempt rechecked the unset proof after locking",
-                    );
-                    self.admitted.send_replace(true);
-                    info!(
-                        committed_log_index,
-                        "runtime execution admitted after linearizable consensus catch-up"
-                    );
-                    return Some(admission.into_runtime_state());
-                }
-                Err(error) => {
-                    if !reported_wait {
-                        warn!(
-                            error = %format_args!("{error:#}"),
-                            "runtime execution is waiting for linearizable consensus catch-up"
-                        );
-                        reported_wait = true;
-                    }
-                    let waits_for_peer = match error.current_context() {
-                        RuntimeAdmissionReadError::LeaderUnreachable => true,
-                        RuntimeAdmissionReadError::NoLeader
-                        | RuntimeAdmissionReadError::LeadershipChanged => false,
-                        RuntimeAdmissionReadError::RaftStopped => return None,
-                    };
-                    nervix_primitives::select! {
-                        biased;
-                        _ = shutdown.cancelled() => return None,
-                        changed = topology.changed() => {
-                            if !changed {
-                                return None;
-                            }
-                        }
-                        () = availability.wait_for_change_or_next_unavailability(), if waits_for_peer => {}
-                        () = &mut connections, if waits_for_peer => {}
-                    }
-                }
+            let recorded = shutdown
+                .run_until_cancelled(consensus.wait_for_node_record(&self.identity))
+                .await?;
+            if !recorded {
+                return None;
             }
+
+            // 1. Fresh strict quorum read applied locally.
+            let committed_log_index = loop {
+                nervix_primitives::task::consume_budget().await;
+                let connections = interconnect.connection_changes();
+                tokio::pin!(connections);
+                let admission = nervix_primitives::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return None,
+                    admission = consensus.admitted_runtime_state() => admission,
+                };
+                match admission {
+                    Ok(admission) => break admission.committed_log_index(),
+                    Err(error) => {
+                        if !reported_wait {
+                            warn!(
+                                error = %format_args!("{error:#}"),
+                                "runtime execution is waiting for linearizable consensus catch-up"
+                            );
+                            reported_wait = true;
+                        }
+                        let waits_for_peer = match error.current_context() {
+                            RuntimeAdmissionReadError::LeaderUnreachable => true,
+                            RuntimeAdmissionReadError::NoLeader
+                            | RuntimeAdmissionReadError::LeadershipChanged => false,
+                            RuntimeAdmissionReadError::RaftStopped => return None,
+                        };
+                        nervix_primitives::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return None,
+                            changed = topology.changed() => {
+                                if !changed {
+                                    return None;
+                                }
+                            }
+                            () = availability.wait_for_change_or_next_unavailability(), if waits_for_peer => {}
+                            () = &mut connections, if waits_for_peer => {}
+                        }
+                    }
+                }
+            };
+
+            // 2. Submit a run-bound admission request after the strict read.
+            let generation = *self.next_generation.lock().await;
+            let admission_id = RunAdmissionId::new(self.identity.clone(), generation);
+            let request = ProposeRunAdmissionRequest {
+                admission: admission_id.clone(),
+                strict_read_log_index: committed_log_index,
+            };
+            let request_log_index = loop {
+                nervix_primitives::task::consume_budget().await;
+                let connections = interconnect.connection_changes();
+                tokio::pin!(connections);
+                let submitted = nervix_primitives::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return None,
+                    submitted = consensus.request_run_admission(request.clone()) => submitted,
+                };
+                match submitted {
+                    Ok(log_index) => break log_index,
+                    Err(error) => {
+                        if matches!(
+                            error.current_context(),
+                            ConsensusError::Conflict(ConsensusConflict::RunAdmission {
+                                refusal: RunAdmissionRefusal::StaleGeneration,
+                            })
+                        ) {
+                            if let Some(existing) =
+                                consensus.run_admission_decision(self.identity.node_id())
+                                && existing.admission == admission_id
+                            {
+                                break existing.basis.request_log_index;
+                            }
+                            let mut next_gen = self.next_generation.lock().await;
+                            if let Ok(bumped) = next_gen.next() {
+                                *next_gen = bumped;
+                                progress.begin_admission_generation(bumped);
+                            }
+                            break u64::MAX;
+                        }
+                        debug!(
+                            error = %format_args!("{error:#}"),
+                            "waiting to commit run-admission request"
+                        );
+                        let waits_for_peer = matches!(
+                            error.current_context(),
+                            ConsensusError::RunAdmissionRequestPending
+                        );
+                        nervix_primitives::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return None,
+                            changed = topology.changed() => {
+                                if !changed {
+                                    return None;
+                                }
+                            }
+                            () = availability.wait_for_change_or_next_unavailability(), if waits_for_peer => {}
+                            () = &mut connections, if waits_for_peer => {}
+                        }
+                    }
+                }
+            };
+            if request_log_index == u64::MAX {
+                continue;
+            }
+
+            // 3. Wait event-driven for the leader scheduler's matching committed decision.
+            let waited = shutdown
+                .run_until_cancelled(
+                    consensus.wait_for_run_admission_decision(&admission_id, request_log_index),
+                )
+                .await?;
+            let Some(decision) = waited else {
+                debug!(
+                    admission = %admission_id,
+                    request_log_index,
+                    "pending run-admission request cleared before decision; retrying admission"
+                );
+                continue;
+            };
+            if decision
+                .authorizes_request(&admission_id, request_log_index)
+                .is_err()
+            {
+                continue;
+            }
+            if consensus
+                .run_admission_decision(self.identity.node_id())
+                .as_ref()
+                != Some(&decision)
+            {
+                continue;
+            }
+            self.active_admission.send_replace(Some(ActiveAdmission {
+                committed_log_index,
+                decision: decision.clone(),
+            }));
+            self.admitted.send_replace(true);
+            info!(
+                committed_log_index,
+                request_log_index = decision.basis.request_log_index,
+                scheduler_decision_log_index = decision.basis.decision_log_index,
+                admission_generation = decision.admission.generation.get(),
+                "runtime execution admitted after linearizable consensus catch-up"
+            );
+            return Some(consensus.current_runtime_state().await);
         }
     }
 }

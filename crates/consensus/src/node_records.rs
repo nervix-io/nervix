@@ -109,8 +109,9 @@ pub(super) fn announce(
             record: record.clone(),
         },
     );
-    // The verdict was about the run whose record this one replaces.
+    // The verdict and any prior run-admission state belonged to the run whose record this replaces.
     node_losses::end(state, identity.node_id());
+    run_admissions::end(state, identity.node_id());
     AppliedConsensusCommand::applied(StateMachineChanges {
         placement_changed: true,
         ..StateMachineChanges::default()

@@ -79,10 +79,11 @@ use crate::{
         state_row_update::{CompiledStateRowUpdate, StateRowColumns},
         state_table_filter::{CompiledStateTableFilter, StateTableScopes},
         test_fixtures::{
-            apply_test_domain_status, counting_guest::compiled_wasm_guest, domain,
-            install_test_domain_execution, install_unpaced_test_domain, junction_branch_template,
-            named, nonzero_capacity, processor_feed::ProcessorFeed, publish_state_identity,
-            scheduled_model, string_branch_key, test_relay_boundary_services, test_schema,
+            apply_test_domain_status, domain, install_test_domain_execution,
+            install_unpaced_test_domain, junction_branch_template, named, nonzero_capacity,
+            processor_feed::ProcessorFeed, publish_state_identity, scheduled_model,
+            shuttle_counting_wasm_guest, shuttle_trapping_delete_wasm_guest, string_branch_key,
+            test_relay_boundary_services, test_schema,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
@@ -1661,55 +1662,12 @@ fn shuttle_a_record_that_moves_beside_a_statement_is_changed_or_left_to_its_new_
 
 // One unit of a WASM processor.
 
-const WASM_COUNTER_WAT: &str =
-    include_str!("../../../scripts/chaos/fixtures/wasm/processors/branch-counter.wat");
-
-/// Compiles `wat` once outside the explored schedules so every schedule instantiates the same
-/// precompiled module deterministically.
-fn precompile_wasm_guest(wat: String) -> WasmCompiledBranchProcessor {
-    let slot =
-        nervix_primitives::sync::StdArc::new(nervix_primitives::unmodeled::sync::OnceLock::new());
-    let capture = nervix_primitives::sync::StdArc::clone(&slot);
-    shuttle::check_random(
-        move || {
-            let wat = wat.clone();
-            let compiled = shuttle::future::block_on(async {
-                compiled_wasm_guest(&Executor::default(), wat).await
-            });
-            let _ = capture.set(compiled);
-        },
-        1,
-    );
-    slot.get()
-        .cloned()
-        .assured("one-shot precompile populates the compiled guest")
-}
-
 fn counting_wasm_guest() -> WasmCompiledBranchProcessor {
-    static GUEST: nervix_primitives::unmodeled::sync::OnceLock<WasmCompiledBranchProcessor> =
-        nervix_primitives::unmodeled::sync::OnceLock::new();
-    GUEST
-        .get_or_init(|| precompile_wasm_guest(WASM_COUNTER_WAT.to_owned()))
-        .clone()
+    shuttle_counting_wasm_guest()
 }
 
 fn trapping_delete_wasm_guest() -> WasmCompiledBranchProcessor {
-    static GUEST: nervix_primitives::unmodeled::sync::OnceLock<WasmCompiledBranchProcessor> =
-        nervix_primitives::unmodeled::sync::OnceLock::new();
-    GUEST
-        .get_or_init(|| {
-            let target = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) (param \
-                          $len i32) (result i32)\n    i64.const 0 global.set $count\n    \
-                          i32.const 3584 global.set $read_ptr\n    i32.const 56)";
-            let replacement = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) \
-                               (param $len i32) (result i32)\n    unreachable)";
-            assert!(
-                WASM_COUNTER_WAT.contains(target),
-                "branch-counter.wat delete export changed"
-            );
-            precompile_wasm_guest(WASM_COUNTER_WAT.replacen(target, replacement, 1))
-        })
-        .clone()
+    shuttle_trapping_delete_wasm_guest()
 }
 
 fn explore_wasm(check: impl Fn() + Send + Sync + Clone + 'static) {

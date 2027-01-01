@@ -914,6 +914,9 @@ checks = [
   "node_records::shuttle_tests::shuttle_cancelling_an_admission_wait_leaves_no_placement_receiver",
   "node_losses::tests::shuttle_a_committed_loss_verdict_wakes_one_pass_without_a_second_proposal",
   "partition_topology::shuttle_tests::shuttle_the_last_admitted_step_wakes_the_topology_publication",
+  "run_admissions::shuttle_tests::shuttle_a_committed_decision_racing_its_read_wakes_admission",
+  "run_admissions::shuttle_tests::shuttle_superseding_a_pending_request_ends_the_earlier_admission_wait",
+  "run_admissions::shuttle_tests::shuttle_a_switch_revoking_a_former_sources_decision_wakes_and_fences_activation",
 ]
 name = "nervix-consensus"
 

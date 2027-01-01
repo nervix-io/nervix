@@ -84,6 +84,9 @@ enum Installation {
     /// committed: its cluster parameters are not committed yet, or this node's construction has
     /// not caught up with them.
     AwaitingRevisionAfter(u64),
+    /// This node's run-bound admission grant was revoked before this installation finished
+    /// publishing; retry from the admission gate.
+    AdmissionRevoked,
     /// This node installed the committed state and recorded it prepared. The revision is boxed:
     /// it is hundreds of bytes, and the other outcomes carry next to nothing.
     Prepared(Box<PreparedRevision>),
@@ -141,6 +144,7 @@ impl SessionServiceImpl {
                 };
                 let (state, parameters) = match installed? {
                     Installation::ShuttingDown => return Ok(()),
+                    Installation::AdmissionRevoked => continue,
                     Installation::AwaitingRevisionAfter(revision) => {
                         nervix_primitives::select! {
                             _ = shutdown.cancelled() => return Ok(()),
@@ -333,6 +337,7 @@ impl SessionServiceImpl {
                 consensus,
                 &inner.cluster,
                 &inner.interconnect,
+                &inner.application_progress,
                 &inner.drain_support_shutdown,
             )
             .await
@@ -375,6 +380,14 @@ impl SessionServiceImpl {
             revision = state.revision,
             "installing admitted cluster runtime state"
         );
+        if !inner.runtime_admission.verify_still_admitted(consensus) {
+            debug!(
+                %local_node_id,
+                revision = state.revision,
+                "run admission grant was revoked before registry view publication; retrying"
+            );
+            return Ok(Installation::AdmissionRevoked);
+        }
         // The registry view is the whole admitted revision, built before any of it runs: every
         // graph decision this node makes from now on reads this revision or a newer one.
         if let Err(refused) = inner
@@ -396,6 +409,14 @@ impl SessionServiceImpl {
                     revision: state.revision,
                 },
             ));
+        }
+        if !inner.runtime_admission.verify_still_admitted(consensus) {
+            debug!(
+                %local_node_id,
+                revision = state.revision,
+                "run admission grant was revoked before runtime route installation; retrying"
+            );
+            return Ok(Installation::AdmissionRevoked);
         }
         let runtime_application = inner
             .runtime_admission
@@ -437,6 +458,14 @@ impl SessionServiceImpl {
         runtime
             .pause_runtime_preparation_if_armed(local_node_id)
             .await;
+        if !inner.runtime_admission.verify_still_admitted(consensus) {
+            debug!(
+                %local_node_id,
+                revision = state.revision,
+                "run admission grant was revoked before recording runtime prepared; retrying"
+            );
+            return Ok(Installation::AdmissionRevoked);
+        }
         inner
             .cluster
             .publish_cluster_parameters(parameters, true)
@@ -492,6 +521,19 @@ impl SessionServiceImpl {
                     self.apply_prepared_state_again(&state).await?;
                 }
             }
+        }
+        // Recheck that this run's admission grant is still valid before activating ingestors or
+        // reporting readiness.
+        if !inner
+            .runtime_admission
+            .verify_still_admitted(&inner.consensus)
+        {
+            debug!(
+                %local_node_id,
+                revision = state.revision,
+                "run admission grant was revoked before source activation; re-establishing admission"
+            );
+            return Ok(Activation::Superseded);
         }
         // A test build can hold this node after the revision that runs a domain ended the domain's
         // pause here and before the domain's ingestors start, as slower peers would.

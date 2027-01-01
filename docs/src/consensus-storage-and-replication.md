@@ -730,9 +730,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_3b35458882d9ef49_logs`,
-`raft_3b35458882d9ef49_meta`, `raft_3b35458882d9ef49_state` and
-`raft_3b35458882d9ef49_snapshots`, named by the stored-shape marker `3b35458882d9ef49` ([Keyspace
+owns exactly four current keyspaces: `raft_c4e91f3a8072bd56_logs`,
+`raft_c4e91f3a8072bd56_meta`, `raft_c4e91f3a8072bd56_state` and
+`raft_c4e91f3a8072bd56_snapshots`, named by the stored-shape marker `c4e91f3a8072bd56` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -777,7 +777,14 @@ incarnation-bound capacity claim, including transport, DNS, database (each datab
 host, membership, CPU permit, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities and the RAM of its server, its detected properties, with the permanent identifier of each GPU and hardware partition and the memory each works in, and its tags. The boxed node record
 announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
 `g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
-and the leader term that recorded it. Record-family tags `s` and `U` hold [each domain's Models and
+and the leader term that recorded it. Record-family tags `A` and `D` hold each node's pending
+run-bound admission request (`CommittedRunAdmissionRequest`) and active scheduler admission
+decision (`RunAdmissionDecision`), bound to the exact node identity, incarnation,
+`AdmissionGeneration`, request/scheduler-basis/decision log indices, `runtime_revision`, and the
+state machine's monotonic `placement_generation` (which advances on every membership, schedule,
+recorded-move, domain, or placement change). Recording a run lost or replacing a node record with a
+newer incarnation clears both entries so a returning run always requires a fresh post-return
+scheduler decision across log replay and snapshot installation. Record-family tags `s` and `U` hold [each domain's Models and
 the record of each of its units](#domain-schedule-records). Record-family tag `M` holds, under each domain's name, the
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming

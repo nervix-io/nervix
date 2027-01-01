@@ -125,6 +125,8 @@ pub enum MoveKind {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     Serialize,
     Deserialize,
@@ -133,7 +135,7 @@ pub enum MoveKind {
     RkyvDeserialize,
     AsRefStr,
 )]
-#[rkyv(derive(PartialEq, Eq, Hash))]
+#[rkyv(derive(PartialEq, Eq, PartialOrd, Ord, Hash))]
 #[strum(serialize_all = "snake_case")]
 pub enum MovePhase {
     /// The move is recorded and the unit still belongs to its source.

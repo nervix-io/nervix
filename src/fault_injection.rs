@@ -126,6 +126,7 @@ mod relay_partition_fanout;
 mod relay_reads;
 mod relay_slicing;
 mod room_fill;
+mod run_admission_decision;
 pub use relay_slicing::RelayCapabilityRefusal;
 pub(crate) mod relocation_commit;
 mod remote_acknowledgement_hold;
@@ -560,6 +561,7 @@ struct FaultInjectionState {
     ownership_handoff_release: watch::Sender<Option<ownership_handoff_release::ObservedRelease>>,
     /// Nodes that hold back the announcement of their record.
     held_node_record_announcements: node_record_announcement::HeldRecordAnnouncements,
+    held_run_admission_decisions: run_admission_decision::HeldRunAdmissionDecisions,
     /// Nodes that lose the next copy of a domain's state a planned move prepared on them.
     lost_handoff_copies: lost_handoff_copy::LostHandoffCopies,
     /// The refusals armed for the ends of each domain's recorded moves.
@@ -833,6 +835,7 @@ impl Default for FaultInjection {
                 recorded_move_applications: Default::default(),
                 ownership_handoff_release: watch::channel(None).0,
                 held_node_record_announcements: Default::default(),
+                held_run_admission_decisions: Default::default(),
                 lost_handoff_copies: Default::default(),
                 refused_move_ends: Default::default(),
                 lowered_membership: Default::default(),

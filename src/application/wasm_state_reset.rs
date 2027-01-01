@@ -1226,41 +1226,65 @@ impl SessionServiceImpl {
                 branch_key,
                 published,
             } => {
-                let preparation = WasmStateResetPreparation::from_remote(
-                    &request.processor,
-                    request.request,
-                    request.scope,
-                    branch_key,
-                    published,
-                );
-                match preparation {
-                    Ok(preparation) => self
-                        .inner
-                        .runtime
-                        .prepare_wasm_state_reset(
-                            &request.coordination,
-                            &request.domain,
-                            &request.processor,
-                            preparation,
-                        )
-                        .await
-                        .map_err(|error| format!("{error:#}")),
-                    Err(error) => Err(format!("{error:#}")),
+                if !self
+                    .inner
+                    .runtime_admission
+                    .verify_still_admitted(&self.inner.consensus)
+                {
+                    Err(
+                        "node does not hold a valid run-bound scheduler admission decision for \
+                         WASM state reset preparation"
+                            .to_owned(),
+                    )
+                } else {
+                    let preparation = WasmStateResetPreparation::from_remote(
+                        &request.processor,
+                        request.request,
+                        request.scope,
+                        branch_key,
+                        published,
+                    );
+                    match preparation {
+                        Ok(preparation) => self
+                            .inner
+                            .runtime
+                            .prepare_wasm_state_reset(
+                                &request.coordination,
+                                &request.domain,
+                                &request.processor,
+                                preparation,
+                            )
+                            .await
+                            .map_err(|error| format!("{error:#}")),
+                        Err(error) => Err(format!("{error:#}")),
+                    }
                 }
             }
             RemoteWasmStateResetRuntimeAction::ActivateCommittedSchedule => {
-                let verification = self.inner.runtime.verify_wasm_state_reset_gate(
-                    &request.coordination,
-                    &request.domain,
-                    &request.processor,
-                    request.scope,
-                );
-                match verification {
-                    Ok(()) => self
-                        .apply_committed_wasm_state_reset_schedule_locally()
-                        .await
-                        .map_err(|error| format!("{error:#}")),
-                    Err(error) => Err(format!("{error:#}")),
+                if !self
+                    .inner
+                    .runtime_admission
+                    .verify_still_admitted(&self.inner.consensus)
+                {
+                    Err(
+                        "node does not hold a valid run-bound scheduler admission decision for \
+                         WASM state reset activation"
+                            .to_owned(),
+                    )
+                } else {
+                    let verification = self.inner.runtime.verify_wasm_state_reset_gate(
+                        &request.coordination,
+                        &request.domain,
+                        &request.processor,
+                        request.scope,
+                    );
+                    match verification {
+                        Ok(()) => self
+                            .apply_committed_wasm_state_reset_schedule_locally()
+                            .await
+                            .map_err(|error| format!("{error:#}")),
+                        Err(error) => Err(format!("{error:#}")),
+                    }
                 }
             }
             RemoteWasmStateResetRuntimeAction::Abort => self
@@ -1290,6 +1314,13 @@ impl SessionServiceImpl {
     async fn apply_committed_wasm_state_reset_schedule_locally(
         &self,
     ) -> error_stack::Result<(), crate::runtime::RuntimeError> {
+        if !self
+            .inner
+            .runtime_admission
+            .verify_still_admitted(&self.inner.consensus)
+        {
+            return Ok(());
+        }
         let state = self.inner.consensus.current_runtime_state().await;
         self.inner
             .runtime_admission

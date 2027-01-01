@@ -1445,6 +1445,12 @@ if [[ "${scenario}" == pause-resume || "${scenario}" == replaced-owner \
         export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     fi
 fi
+if [[ "${scenario}" == former-owner-restart ]]; then
+    # Hold the leader's next scheduling pass long enough after an early same-name restart that
+    # the returning node catches up with Raft first and can be observed waiting before the
+    # post-return scheduling decision.
+    export CHAOS_SCHEDULING_INTERVAL="${CHAOS_SCHEDULING_INTERVAL:-15s}"
+fi
 if [[ "${scenario}" == lost-relay-owner ]]; then
     # Give the one-by-one burst after SIGKILL time to fill the upstream relay before failover commits.
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=20s

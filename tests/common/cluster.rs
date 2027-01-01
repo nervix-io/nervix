@@ -5630,6 +5630,21 @@ impl Cluster {
         handle.status_endpoint().cluster_status(phase).await
     }
 
+    /// Probes whether `node_id`'s observability `/readyz` endpoint currently answers HTTP 200
+    /// (initialized, leader known, run admitted by the scheduler, and committed graphs loaded).
+    pub(crate) async fn node_is_ready(&self, node_id: &str) -> bool {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .unwrap_or_else(|| panic!("unknown node '{node_id}'"));
+        let url = format!("http://{}/readyz", handle.spec.observability_addr());
+        let client = reqwest::Client::new();
+        match timeout(Duration::from_secs(5), client.get(&url).send()).await {
+            Ok(Ok(response)) => response.status().is_success(),
+            Ok(Err(_)) | Err(_) => false,
+        }
+    }
+
     async fn cluster_status(
         &self,
         node_id: &str,
