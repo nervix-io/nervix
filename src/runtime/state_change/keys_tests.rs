@@ -93,6 +93,7 @@ impl PlayedSupervisor {
             commands,
             delivery_lifetime: CancellationToken::new(),
             task: blocking::Mutex::new(None),
+            work: None,
             continued_copy: None,
             claimed: None,
             wasm_generation: None,

@@ -266,6 +266,7 @@ impl PreparedProcessorBranch {
             .runtime_handle
             .unit_quiesce_counters(&context.domain, branch.owner.clone());
         let awaited_listing = branch.awaited_listing(&processor);
+        let work = branch.work.clone();
         // A branch can come back with a result that is due already. It counts as work in motion
         // before the unit says that its branches are back.
         if let Ok(snapshot) = branch.domain_clock.snapshot() {
@@ -316,6 +317,7 @@ impl PreparedProcessorBranch {
             commands: command_tx,
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            work,
             continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
             wasm_generation,
             claim_rest: claim_rest_control,

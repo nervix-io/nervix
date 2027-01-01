@@ -32,6 +32,7 @@ use super::{
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop,
+    lost_branches::LostBranches,
     materialized_wait::MaterializedStateWait,
     partition_holdings::ClaimStepTurn,
     partition_key_handover::DemandedKey,
@@ -239,6 +240,9 @@ pub(super) struct ProcessorBranchTask {
     /// enforced stop ends one, ends every branch with it rather than leaving them running without
     /// an owner.
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<AbortOnDropHandle<()>>>,
+    /// The branch's count on this node, which knows what the partition's tables say of the branch.
+    /// `None` where no installed partition decides about it.
+    pub(super) work: Option<BranchWork>,
     /// The copy a restore continued the branch from, when the partition's list of branches decides
     /// whether the branch keeps the rows of that copy.
     pub(super) continued_copy: Option<ContinuedCopy>,
@@ -350,7 +354,7 @@ impl ProcessorBranchTask {
     }
     /// Whether a restore continued the branch from a copy, and no list of branches is known to have
     /// named the branch since.
-    pub(super) fn is_an_unlisted_copy(&self) -> bool {
+    fn is_an_unlisted_copy(&self) -> bool {
         self.continued_copy
             .as_ref()
             .is_some_and(ContinuedCopy::is_unlisted)
@@ -974,25 +978,28 @@ impl HeldInput {
     /// The branch stops as a step, beside whatever else the unit answers, because it can have a
     /// result left to send and wait for its relay to take it. If a step that changes single branches
     /// runs already, the stop follows it: the batch is dispatched again then, and asks once more.
+    ///
+    /// `lost` takes the branch up if the partition lost it.
     pub(super) fn park(
         self,
         context: &ProcessorRuntimeContext,
         template: &Arc<BranchTemplate>,
         parts: &mut ProcessorParts,
         steps: &mut UnitSteps,
+        lost: &mut LostBranches,
     ) -> ProcessorBranchInput {
         let input = match self {
             Self::Changing(input) => return input,
             Self::Replacing(input) => input,
         };
         if !steps.branch_step_runs() {
-            let lost_copies =
-                begin_owner_removals(context, template, [input.batch.key.clone()], parts, steps);
-            nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a batch of a key's next lifetime ends the branch of the earlier one once",
-                report_lost_copies(context, template, lost_copies)
-            );
+            lost.add(begin_owner_removals(
+                context,
+                template,
+                [input.batch.key.clone()],
+                parts,
+                steps,
+            ));
         }
         input
     }

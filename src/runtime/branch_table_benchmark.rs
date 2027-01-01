@@ -276,6 +276,7 @@ impl BranchTableBenchmark {
             .following(
                 &OwnersTable {
                     owner: Self::node(),
+                    start: owner.start,
                     table,
                 },
                 &counts,

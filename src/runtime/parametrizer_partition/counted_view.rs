@@ -29,10 +29,13 @@ use std::collections::BTreeMap;
 
 use nervix_branches::NodeWork;
 
-use super::{expiry::NamedBranch, linked_branches::LinkedViewBranches, parts::BranchParts, *};
+use super::{
+    expiry::NamedBranch, linked_branches::LinkedViewBranches, parts::BranchParts,
+    table::TableSuccession, *,
+};
 use crate::runtime::{
     DomainClockLifecycle,
-    branch_work::{BranchStanding, BranchWork, ViewGeneration},
+    branch_work::{BranchEnd, BranchStanding, BranchWork, ViewGeneration},
 };
 
 /// One key in this node's view of a partition. A lifetime of the key is in one of the two fields,
@@ -233,16 +236,17 @@ impl ViewCounts<'_> {
 
     /// The counts of `entry` that go on without a name in the partition's next table, which is at
     /// revision `version` and holds the lifetime `held` for the key. The table lets the key's other
-    /// branches go, and `decisions` tells their counts.
+    /// branches go, and `decisions` tells their counts, with how each branch ended.
     ///
-    /// The table lets a branch go that the one before it held. One that no table of this partition
-    /// has named here is let go only if this table would name it, because rows and parts can come
-    /// from a branch that is newer than the table.
+    /// The table lets a branch go that the one before it held, and `succession` says what that
+    /// means. One that no table of this partition has named here is let go only if this table would
+    /// name it, because rows and parts can come from a branch that is newer than the table.
     pub(super) fn unnamed_by_table(
         &self,
         entry: Option<&BranchViewEntry>,
         held: Option<u64>,
         version: u64,
+        succession: TableSuccession,
         decisions: &mut Vec<CountDecision>,
     ) -> BTreeMap<u64, BranchWork> {
         let mut awaited = BTreeMap::new();
@@ -252,14 +256,22 @@ impl ViewCounts<'_> {
         if let Some(DecidedBranch { decision, work }) = &entry.decided
             && held != Some(decision.incarnation)
         {
-            decisions.push(CountDecision::Removed(work.clone()));
+            decisions.push(CountDecision::Removed(
+                work.clone(),
+                succession.end_of(decision.incarnation),
+            ));
         }
         for (incarnation, work) in &entry.awaited {
             if held == Some(*incarnation) || work.is_removed() {
                 continue;
             }
-            if work.follows(self.view) || self.unnamed.are_over(version, *incarnation) {
-                decisions.push(CountDecision::Removed(work.clone()));
+            if work.follows(self.view) {
+                decisions.push(CountDecision::Removed(
+                    work.clone(),
+                    succession.end_of(*incarnation),
+                ));
+            } else if self.unnamed.are_over(version, *incarnation) {
+                decisions.push(CountDecision::Removed(work.clone(), BranchEnd::Unknown));
             } else {
                 awaited.insert(*incarnation, work.clone());
             }
@@ -273,8 +285,9 @@ impl ViewCounts<'_> {
 pub(super) enum CountDecision {
     /// The partition's table holds the branch.
     Held(BranchWork, BranchTableStanding),
-    /// The partition's table does not hold the branch.
-    Removed(BranchWork),
+    /// The partition's table does not hold the branch, which ended like this as far as the table
+    /// tells.
+    Removed(BranchWork, BranchEnd),
 }
 
 /// A view's next value, with what it tells the counts before a reader can load it.
@@ -358,6 +371,7 @@ impl BranchTableView {
             heard: self.heard,
             next_sweep: 0,
             departures: self.departures.clone(),
+            start: self.start,
         };
         for (key, entry) in self.branches.iter() {
             let entry = entry.without_unused_counts();
@@ -439,7 +453,7 @@ impl ParametrizerPartitionService {
         for decision in decisions {
             match decision {
                 CountDecision::Held(work, standing) => self.tell_held(&work, standing),
-                CountDecision::Removed(work) => work.let_go(self.view_generation()),
+                CountDecision::Removed(work, end) => work.let_go(self.view_generation(), end),
             }
         }
         self.view.store(StdArc::new(view));

@@ -168,6 +168,51 @@ include `partition`. Failover and drain transfer unit-qualified state; a sibling
 supervisor and checkpoint tasks. `RELOCATE` without a selector moves every unit of the selected
 node together; it does not select an individual branch.
 
+### Branches lost with their list
+
+One node keeps the list of a parametrizer partition's branches. When that node is lost, another one
+goes on from its copy of the list. A new branch is in the copies within about one
+[`--runtime-state-publication-interval`](node-settings.md), a second by default, so the copy can
+lack the branches that began last. The partition can't know them any more. They end on every node,
+also on one that was never down, and whatever the processors kept for them is lost. The next record
+of such a key starts a new branch, which remembers nothing.
+
+For example, a window gives a result after every third reading of a key. Its node holds one reading
+of `acme` and one of `beta`, and keeps running. The node with the list is lost, and the copy that
+takes over names only `acme`. After two more readings of each key `acme` has its result. `beta` has
+none, because the window's first reading of it is gone.
+
+A processor that kept something of such branches says so when it ends them, once for each time the
+list came back older. Each of its partitions reports its own branches, on the node it runs on, with
+one `info` event: `branches ended because their parametrizer's list of branches came back from an
+older copy that does not name them`. The event has the `domain`, the `kind` and the name
+(`processor`) of the graph node, its `unit`, the number of `branches` and what is `lost` with them.
+No branch key appears. The counter
+[`nervix_graph_node_lost_branches_total`](metrics-and-observability.md#lost-branches) counts the
+branches.
+
+| Graph node | What is lost with a branch |
+| --- | --- |
+| Window processor | The rows in its open windows |
+| Deduplicator | The keys it remembered, so a row it had seen can pass once more |
+| Reorderer | The rows it held, unless their source sends them again |
+| Correlator | The records it kept waiting, unless their source sends them again |
+| Inferencer with `STATE` | The state its model carried from message to message |
+| WASM processor | The state its guest kept |
+
+A junction and an inferencer without `STATE` keep nothing of a branch and report nothing. A relay
+with materialized state deletes the record of such a branch without a report.
+
+A branch that ended by its `TTL`, or to make room under `MAX BRANCHES`, is not lost, and no
+processor reports it, also when its node learns of the end only from the next owner's list. Two rare
+cases are inexact:
+
+- A branch began after the copy was made, and the partition ended it before its node was lost. The
+  copy knows neither, so a processor that still had something of the branch reports it as lost.
+- The list moves on to a third node before some node has heard anything from the second one. That
+  node compares what it holds with the third node's list alone, so it can miss branches that were
+  lost in the first move. They end without a report.
+
 ## Filters and construction
 
 Transforming routes use the [working-message model](working-message.md). The scopes below describe
@@ -381,9 +426,10 @@ repeat has to be dropped for the whole of `MAX TIME`, give the parametrizer a `T
 A branch ends when its parametrizer partition removes it, because its `TTL` passed or the branch
 limit needed its place. It ends as well when the cluster loses its record of the branch: the node
 that ran the parametrizer partition is lost, and no replica holds that partition's list with the
-branch in it. A branch that moves to another node or partition, or stops and starts with its domain,
-is the same branch and keeps its deduplicator's keys. Unparametrized work has no branch to end, so
-its one deduplicator keeps each key for `MAX TIME`.
+branch in it. The deduplicator then [reports the branches it lost](#branches-lost-with-their-list).
+A branch that moves to another node or partition, or stops and starts with its domain, is the same
+branch and keeps its deduplicator's keys. Unparametrized work has no branch to end, so its one
+deduplicator keeps each key for `MAX TIME`.
 
 A key uses the fields of its schema in declaration order. `INHERIT` copies fields of the same name
 from the input record before any `SET` assignments run. `INHERIT ALL` requires a matching key field
@@ -793,12 +839,11 @@ partition's node confirm the list first, because it may have been out of reach w
 A branch the confirmed list does not name has ended, and no row of its copy leaves, so the rows of an
 evicted branch never return.
 
-Each restore that continues any branch with rows is reported once at `info`:
-`reorderer branches continued with the rows of their last copies; a row a branch took in after its copy is lost unless its source sends it again`,
-with the `domain`, the `reorderer` and the number of `branches`. Branches that ended because the
-list does not name them are reported the same way:
-`reorderer branches ended because their parametrizer's list of branches does not name them; every row their copies held is lost`.
-No branch key appears.
+Each restore that continues any branch with rows is reported once at `info`: `reorderer branches
+continued with the rows of their last copies; a row a branch took in after its copy is lost unless
+its source sends it again`, with the `domain`, the `reorderer` and the number of `branches`. No
+branch key appears. Branches that ended because the list came back older than they are count there
+too, and the reorderer then [reports them as lost](#branches-lost-with-their-list).
 
 Planned operations carry no held row. A graceful `STOP`, a node's shutdown, `RELOCATE`,
 `DRAIN NODE`, a change of the partition count and an alteration that replaces the reorderer cut the
@@ -967,12 +1012,9 @@ counts these reports.
 
 Some of those branches can be missing from the list of branches their parametrizer's partition
 recovered. The processor ends them once the partition's node confirmed the list, and until then every
-branch goes on with its rows. It reports the branches it ends at `info`: `window
-branches ended because their parametrizer's list of branches does not name them; every row their
-copies held is lost`, with the `domain`, the `window` and the number of `branches` that ended. The
-counter [`nervix_window_lost_branches_total`](metrics-and-observability.md#window-state-recoveries)
-counts them. A branch its partition had just removed when the node was lost can be among them,
-because the list no longer names it either.
+branch goes on with its rows. It then [reports the ones that were
+lost](#branches-lost-with-their-list) with the older list. A branch that the partition itself had
+ended before the node was lost is not among them.
 
 ### Inspect Retained Window State
 
@@ -1259,8 +1301,10 @@ planned ownership handoff, by `RELOCATE`, a node drain or a placement change, ca
 each branch published at the handoff's freeze, so the new owner continues every branch from every
 input the former owner admitted. An owner loss continues from the newest surviving snapshot, or
 reports the branches it reset; see [When The Former Owner Is
-Gone](shutdown.md#when-the-former-owner-is-gone). A [backup](backup-and-restore.md) also carries
-each active branch's published record with its shapes, pinned model identity and branch incarnation.
+Gone](shutdown.md#when-the-former-owner-is-gone). A branch that is [lost with its
+list](#branches-lost-with-their-list) loses its record too. A [backup](backup-and-restore.md) also
+carries each active branch's published record with its shapes, pinned model identity and branch
+incarnation.
 Quiesced capture forces publication; `WITHOUT PAUSE` captures the latest published generation
 without a common quiesced boundary. Restore validates that identity and installs exact float bits on
 the scheduled owner and replicas. Both `RESUME` and a later normal `START` preserve the record;
@@ -1540,7 +1584,8 @@ upstream. The replicas and the disk receive the newest state afterwards, as a wi
 deduplicator's, so no input waits for a copy and none is refused because one cannot be made. After a
 crash or an owner loss a branch continues from its newest copy, and inputs acknowledged since are
 not sent again; see [Recovery, Replay And
-Duplicates](wasm-processor-guests.md#recovery-replay-and-duplicates). A guest that cannot save
+Duplicates](wasm-processor-guests.md#recovery-replay-and-duplicates). A branch that is [lost with
+its list](#branches-lost-with-their-list) starts over with a fresh guest. A guest that cannot save
 negatively acknowledges what its callback decided, and the branch's next guest starts from the save
 before it. `DESCRIBE WASM PROCESSOR` summarizes the committed binding and, per execution unit, the
 default state generation, the latest coordinated reset with its readiness, the recorded
@@ -1746,12 +1791,12 @@ the records in its copy are dropped. For example, `beta` was evicted just before
 lost, and a replica still holds a copy with an order of `beta`. That order gets no timeout action,
 and the next record of `beta` starts a new branch that holds nothing.
 
-A restore that continues any branch with waiting records reports it once at `info`:
-`correlator branches continued with the waiting records of their last copies; a record a branch took in after its copy is lost unless its source sends it again`,
-with the `domain`, the `correlator` and the number of `branches`. Branches that ended because the
-list does not name them are reported the same way:
-`correlator branches ended because their parametrizer's list of branches does not name them; every waiting record their copies held is lost`.
-No branch key appears.
+A restore that continues any branch with waiting records reports it once at `info`: `correlator
+branches continued with the waiting records of their last copies; a record a branch took in after
+its copy is lost unless its source sends it again`, with the `domain`, the `correlator` and the
+number of `branches`. No branch key appears. Branches that ended because the list came back older
+than they are count there too, and the correlator then [reports them as
+lost](#branches-lost-with-their-list).
 
 A copy describes the moment it was taken, and a lost server cannot say what it did afterwards:
 

@@ -215,6 +215,7 @@ fn view_of(table: &BranchTable, owner: ClusterNodeName) -> BranchTableView {
         .following(
             &OwnersTable {
                 owner,
+                start: test_fixtures::test_table_start(),
                 table: table.clone(),
             },
             &counts,

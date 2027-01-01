@@ -89,6 +89,19 @@ impl TestBranchPartition {
             .take_read_table(owners_test_table(owner, version, branches), question);
     }
 
+    /// The same for the table of an owner that took the partition over, and began with `start`.
+    pub(in crate::runtime) fn replace_recovered(
+        &self,
+        start: BranchTableStart,
+        version: u64,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        let question = self.service.confirmation.begin_question();
+        let owner = self.service.scheduled_owner.clone();
+        let table = owners_test_table(owner, version, branches).of_owner_begun_with(start);
+        self.service.take_read_table(table, question);
+    }
+
     /// Replaces this node's view with the owner's complete table holding `branches` at `version`,
     /// sharing branch work counts already held by `former` (as during a partition transition).
     pub(in crate::runtime) fn replace_with_former(
@@ -159,6 +172,34 @@ pub(in crate::runtime) fn tenant_order() -> BranchKeyOrder {
     }])
 }
 
+/// What the owner of a test partition began with, unless the test names another start: an empty
+/// registry, before any branch of the test took input. No branch is lost with such an owner, which
+/// began every one of them itself.
+pub(in crate::runtime) fn test_table_start() -> BranchTableStart {
+    BranchTableStart {
+        lineage: nervix_models::CheckpointLineage::new(1),
+        revision: 0,
+        at: Some(Timestamp::from_unix_nanos(0)),
+    }
+}
+
+/// What an owner began with that took a test partition over when the domain's time was `at`. The
+/// copy of the registry it went on from was made at `revision`.
+pub(in crate::runtime) fn recovered_table_start(revision: u64, at: Timestamp) -> BranchTableStart {
+    BranchTableStart {
+        lineage: nervix_models::CheckpointLineage::new(2),
+        revision,
+        at: Some(at),
+    }
+}
+
+impl OwnersTable {
+    /// The same table of an owner that began with `start`.
+    pub(super) fn of_owner_begun_with(self, start: BranchTableStart) -> Self {
+        Self { start, ..self }
+    }
+}
+
 /// `owner`'s complete table of `branches`, at `version`.
 pub(super) fn owners_test_table(
     owner: ClusterNodeName,
@@ -167,6 +208,7 @@ pub(super) fn owners_test_table(
 ) -> OwnersTable {
     OwnersTable {
         owner,
+        start: test_table_start(),
         table: test_table(version, branches),
     }
 }
@@ -217,7 +259,11 @@ impl BranchTableView {
     ) -> Self {
         let table =
             BranchTable::from_wire(order, 1, entries).expect("the test table holds valid keys");
-        Self::following_test_table(&OwnersTable { owner, table })
+        Self::following_test_table(&OwnersTable {
+            owner,
+            start: test_table_start(),
+            table,
+        })
     }
 
     fn following_test_table(followed: &OwnersTable) -> Self {

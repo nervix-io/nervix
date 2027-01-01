@@ -471,9 +471,10 @@ pub(in crate::runtime) async fn run_processor_unit(
     // Whether the unit brought windows back from running copies, or a reorderer's or a correlator's
     // branches back with what theirs held, and has yet to compare those branches with its
     // partition's list. A node recovers that list apart from the copies, so the list can lack a
-    // branch whose copy came back: the unit ends that branch, and reports the rows its copy held as
-    // lost.
+    // branch whose copy came back, and the unit ends that branch.
     let mut copies_await_list = false;
+    // The branches the unit ended because the partition lost them, until it reports them.
+    let mut lost_branches = LostBranches::default();
     // Whether the lists this node knows may decide about the branches the unit restored. Until
     // their owners confirmed them the unit ends no branch by them.
     let mut confirmation = ListConfirmation::without_restored_branches();
@@ -785,12 +786,18 @@ pub(in crate::runtime) async fn run_processor_unit(
                     }
                     Some(key)
                 });
-                let lost_copies = begin_owner_removals(
+                lost_branches.add(begin_owner_removals(
                     &restore_context,
                     &template,
                     stale,
                     &mut parts,
                     &mut steps,
+                ));
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a unit reports the branches its partition lost once, after it compared its \
+                     own with the partition's list",
+                    lost_branches.report(&restore_context, &template)
                 );
                 // A branch that holds back the rows it continued with learns here that the list
                 // names it, and passes them on.
@@ -801,12 +808,6 @@ pub(in crate::runtime) async fn run_processor_unit(
                     lists.confirm(&parts)
                 );
                 if copies_await_list {
-                    nervix_primitives::expect_lint!(
-                        nervix::lifecycle_call,
-                        "a unit compares the copies its restore brought back with its partition's \
-                         list once",
-                        report_lost_copies(&restore_context, &template, lost_copies)
-                    );
                     copies_await_list = !every_branch_compared || branches_wait;
                 }
                 if let Some(moves) = moves.as_mut() {
@@ -1433,7 +1434,14 @@ pub(in crate::runtime) async fn run_processor_unit(
                     DispatchedInput::Done => {}
                     DispatchedInput::Building(pending) => pending_build = Some(pending),
                     DispatchedInput::Held(held) => {
-                        let input = held.park(&restore_context, &template, &mut parts, &mut steps);
+                        let input = held.park(
+                            &restore_context,
+                            &template,
+                            &mut parts,
+                            &mut steps,
+                            &mut lost_branches,
+                        );
+                        owner_removal_due |= lost_branches.await_report();
                         waiting = Some(ParkedEvent {
                             at: progress,
                             event: WaitingEvent::Input(input),
@@ -1955,7 +1963,14 @@ pub(in crate::runtime) async fn run_processor_unit(
             )
             .await;
             if let Some(held) = held {
-                let input = held.park(&restore_context, &template, &mut parts, &mut steps);
+                let input = held.park(
+                    &restore_context,
+                    &template,
+                    &mut parts,
+                    &mut steps,
+                    &mut lost_branches,
+                );
+                owner_removal_due |= lost_branches.await_report();
                 released.push_front(input);
                 waiting = Some(ParkedEvent {
                     at: progress,
@@ -1966,6 +1981,12 @@ pub(in crate::runtime) async fn run_processor_unit(
         }
     }
 
+    // A batch can have ended a lost branch after the unit compared its branches for the last time.
+    nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "a unit that ends reports the branches its partition lost, if it has yet to",
+        lost_branches.report(&restore_context, &template)
+    );
     // The unit ends, so a sync still waiting here looks it up again where it runs next.
     drop(asked_syncs);
     let mut handoff_response = None;

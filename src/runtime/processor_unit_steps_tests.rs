@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** Focused tests and Shuttle checks of a unit's two step lanes, of the input of a
 //!   branch a step is changing or that a later lifetime of its key replaces, of the branches the
-//!   partition removes, of how a removed branch is told to stop, and of a stop that finds the unit
-//!   asking about the branch of a batch.
+//!   partition removes or lost, of how a removed branch is told to stop, and of a stop that finds
+//!   the unit asking about the branch of a batch.
 //! - **Depends on.** The production step owner, the processor dispatch path and the runtime's test
 //!   fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -32,6 +32,8 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
+        lost_branches::LostBranches,
+        parametrizer_partition::recovered_table_start,
         partition_claims::{LocatedKey, UnitPartitionTransition},
         processor_partition_moves::{
             ClaimProgress, HolderKeyRequest, HolderStep, HolderStepStart, ProcessorPartitionMoves,
@@ -55,6 +57,11 @@ fn long_ago() -> Timestamp {
 /// The time the newest test branch last took input.
 fn just_now() -> Timestamp {
     Timestamp::from_unix_nanos(3_600_000_000_000)
+}
+
+/// The time a partition's owner took over, after every test branch last took input.
+fn afterwards() -> Timestamp {
+    Timestamp::from_unix_nanos(3_601_000_000_000)
 }
 
 /// A branch task that takes input until it is told to stop, then ends once the test lets it or no
@@ -116,6 +123,7 @@ fn held_branch() -> HeldBranch {
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            work: None,
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
@@ -453,7 +461,8 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         matches!(held, HeldInput::Replacing(_)),
         "no step is changing the branch yet"
     );
-    let input = held.park(&context, &template, &mut instances, &mut steps);
+    let mut lost = LostBranches::default();
+    let input = held.park(&context, &template, &mut instances, &mut steps, &mut lost);
     assert!(
         steps.branch_step_runs(),
         "the unit stops the branch beside its other work"
@@ -478,7 +487,11 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         matches!(held, HeldInput::Changing(_)),
         "the step is changing the branch"
     );
-    let input = held.park(&context, &template, &mut instances, &mut steps);
+    let input = held.park(&context, &template, &mut instances, &mut steps, &mut lost);
+    assert!(
+        !lost.await_report(),
+        "the partition itself began the later lifetime, so the unit lost no branch"
+    );
 
     may_end.send(()).assured("the branch waits to end");
     let Some(StepDone::Stopped(stopped)) = timeout(WAIT, steps.next_done())
@@ -520,10 +533,68 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
     );
 }
 
-/// A restore continued two windows from copies that were published while their branches ran, and the
-/// partition's list names one of the branches. When the partition removes both, that one may send a
-/// result it left. The other had ended before its copy was read, so it is told to send nothing, and
-/// it counts as lost.
+/// A batch can end the branch of an earlier lifetime of its key before the unit compares its
+/// branches with its partition's list. The unit still learns from it that the partition lost that
+/// branch, when its owner went on from a copy of the list that is older than the branch. An owner
+/// whose copy knew the branch replaced it by its own decision.
+#[nervix_primitives::test]
+async fn a_batch_that_ends_a_lost_branch_leaves_its_report_to_the_unit() {
+    const EARLIER: u64 = 2;
+    const LATER: u64 = 3;
+    let domain = domain("default");
+    let by_tenant: ParametrizerName = named("by_tenant");
+    let acme = string_branch_key("tenant", "acme");
+    let template = Arc::new(BranchTemplate {
+        parametrizer: Some(by_tenant.clone()),
+        ..junction_branch_template("route_orders", "orders")
+    });
+    for (copied_at, is_lost) in [(EARLIER - 1, true), (EARLIER, false)] {
+        nervix_primitives::task::consume_budget().await;
+        let runtime = Runtime::default();
+        install_unpaced_test_domain(&runtime, &domain);
+        schedule_parametrizer(&runtime, &domain);
+        let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+        let partition = runtime.install_test_branch_partition_without_table(
+            &domain,
+            &by_tenant,
+            Unit::SINGLE,
+            named("node-1"),
+        );
+        partition.replace_recovered(
+            recovered_table_start(copied_at, afterwards()),
+            LATER,
+            acme.clone().map(|key| (key, LATER)),
+        );
+        let earlier = held_branch();
+        let mut instances = ProcessorParts::new(&runtime, &domain, &template);
+        instances.restored(
+            acme.clone(),
+            just_now(),
+            EARLIER,
+            ProcessorBranchSlot::Live(Box::new(earlier.task)),
+        );
+        let mut steps = UnitSteps::new();
+        let mut lost = LostBranches::default();
+
+        let held = HeldInput::Replacing(batch_for(&runtime, &domain, &acme));
+        let _waiting = held.park(&context, &template, &mut instances, &mut steps, &mut lost);
+
+        timeout(WAIT, earlier.told_to_stop)
+            .await
+            .assured("the step tells the branch to stop at once")
+            .assured("the branch reports being told to stop");
+        assert_eq!(
+            lost.await_report(),
+            is_lost,
+            "for an owner that went on from the list as it was at revision {copied_at}"
+        );
+    }
+}
+
+/// A restore continued two windows from copies that were published while their branches ran.
+/// Another node has taken their partition over from a copy of its list that was made before the
+/// second branch began, so the list names the first one alone. When the unit ends both, the first
+/// may send a result it left. The second is told to send nothing, and it alone counts as lost.
 #[nervix_primitives::test]
 async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
     let runtime = Runtime::default();
@@ -538,23 +609,31 @@ async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
     });
     let acme = string_branch_key("tenant", "acme");
     let globex = string_branch_key("tenant", "globex");
-    let _partition = runtime.install_test_branch_partition(
+    let partition = runtime.install_test_branch_partition_without_table(
         &domain,
         &by_tenant,
         Unit::SINGLE,
         named("node-1"),
+    );
+    partition.replace_recovered(
+        recovered_table_start(1, afterwards()),
+        1,
         acme.clone().map(|key| (key, 1)),
     );
     let mut listed = held_branch();
     let mut unlisted = held_branch();
     let mut instances = ProcessorParts::new(&runtime, &domain, &template);
-    listed.task.continued_copy = Some(ContinuedCopy::window());
-    unlisted.task.continued_copy = Some(ContinuedCopy::window());
-    for (key, task) in [(&acme, listed.task), (&globex, unlisted.task)] {
+    for (key, incarnation, branch) in [(&acme, 1, &mut listed), (&globex, 2, &mut unlisted)] {
+        let task = &mut branch.task;
+        task.continued_copy = Some(ContinuedCopy::window());
+        let tenant = key.as_ref().assured("both branches have a key");
+        task.work = runtime.branch_work_of_part(&domain, &by_tenant, tenant, incarnation);
+    }
+    for (key, incarnation, task) in [(&acme, 1, listed.task), (&globex, 2, unlisted.task)] {
         instances.restored(
             key.clone(),
             just_now(),
-            1,
+            incarnation,
             ProcessorBranchSlot::Live(Box::new(task)),
         );
     }
@@ -573,7 +652,7 @@ async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
         &mut instances,
         &mut steps,
     );
-    assert_eq!(lost, 1, "the rows of the copy that no list names are lost");
+    assert_eq!(lost, 1, "the branch that the list lacks is lost");
     let mut told = Vec::new();
     for (told_to_stop, may_end) in [
         (listed.told_to_stop, listed.may_end),

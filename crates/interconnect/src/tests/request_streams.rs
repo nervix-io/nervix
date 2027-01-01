@@ -14,8 +14,8 @@
 )]
 
 use nervix_models::{
-    ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, RemoteBranchKey,
-    RemoteRuntimeField, RemoteRuntimeValue,
+    CheckpointLineage, ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber,
+    RemoteBranchKey, RemoteRuntimeField, RemoteRuntimeValue,
 };
 
 use super::*;
@@ -251,10 +251,16 @@ async fn branch_table_page_fetch_advances_with_all_command_streams_occupied() {
         node_b,
         ..
     } = connected_transports().await;
+    let start = BranchTableStart {
+        lineage: CheckpointLineage::new(1),
+        revision: 0,
+        at: None,
+    };
     transport_b
-        .register_handler::<BranchTablePageRequest, _, _>(|_context, _request| async move {
+        .register_handler::<BranchTablePageRequest, _, _>(move |_context, _request| async move {
             BranchOwnershipResponse {
                 result: Ok(BranchOwnershipAnswer::Table {
+                    start,
                     version: 1,
                     total: 0,
                     entries: Vec::new(),
@@ -277,10 +283,11 @@ async fn branch_table_page_fetch_advances_with_all_command_streams_occupied() {
     assert!(matches!(
         response.result,
         Ok(BranchOwnershipAnswer::Table {
+            start: sent,
             version: 1,
             total: 0,
             entries
-        }) if entries.is_empty()
+        }) if sent == start && entries.is_empty()
     ));
 
     occupied.release().await;

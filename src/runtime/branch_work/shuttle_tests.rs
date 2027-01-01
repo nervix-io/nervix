@@ -138,7 +138,7 @@ fn shuttle_a_part_that_waits_for_its_branch_hears_the_next_decision() {
             });
             resuming.await.assured(JOINS);
             partition.await.assured(JOINS);
-            branch.let_go(VIEW);
+            branch.let_go(VIEW, BranchEnd::Decided);
             ending.await.assured(JOINS);
         });
     });

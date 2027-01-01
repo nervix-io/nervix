@@ -153,12 +153,12 @@ fn a_draining_branch_is_marked_again_only_while_nothing_of_it_is_in_motion_here(
 fn a_branch_is_over_once_no_table_holds_it() {
     let branch = branch("acme", &clock_at(second(10)));
     branch.decide(LATER_VIEW, BranchStanding::Living);
-    branch.let_go(VIEW);
+    branch.let_go(VIEW, BranchEnd::Decided);
     assert!(
         branch.is_living(),
         "the partition the key left forgets it after the claim"
     );
-    branch.let_go(LATER_VIEW);
+    branch.let_go(LATER_VIEW, BranchEnd::Decided);
     assert!(branch.is_removed() && !branch.is_held());
 
     branch.decide(LATER_VIEW, BranchStanding::Living);
@@ -182,7 +182,7 @@ fn a_branch_drains_once_no_table_says_that_it_lives() {
     assert!(!branch.take_finished(LATER_VIEW));
 
     let last = start(&branch, WorkOrigin::Accepted);
-    branch.let_go(VIEW);
+    branch.let_go(VIEW, BranchEnd::Decided);
     assert!(branch.read().draining);
     assert!(branch.start(WorkOrigin::Accepted).is_none());
     drop(last);
@@ -217,7 +217,7 @@ fn a_table_that_gave_the_branch_away_does_not_decide_about_it() {
 
     branch.decide(LATER_VIEW, BranchStanding::Draining(Arc::default()));
     assert!(!branch.is_living());
-    branch.let_go(LATER_VIEW);
+    branch.let_go(LATER_VIEW, BranchEnd::Decided);
     assert!(
         branch.is_removed(),
         "the partition that has the branch now ended it"
@@ -248,18 +248,93 @@ fn a_view_begins_with_what_the_one_before_it_said() {
     let replaced = branch("acme", &clock);
     replaced.succeed(VIEW, LATER_VIEW);
     assert!(replaced.follows(LATER_VIEW) && !replaced.follows(VIEW));
-    replaced.let_go(LATER_VIEW);
+    replaced.let_go(LATER_VIEW, BranchEnd::Decided);
     assert!(replaced.is_removed());
 
     let shared = branch("beta", &clock);
     shared.share(VIEW, LATER_VIEW);
-    shared.let_go(LATER_VIEW);
+    shared.let_go(LATER_VIEW, BranchEnd::Decided);
     assert!(shared.is_living(), "the earlier epoch still holds it");
     shared.share(LATER_VIEW, ViewGeneration(3));
     assert!(
         !shared.follows(ViewGeneration(3)),
         "a view that had lost the branch says nothing about it"
     );
+}
+
+/// A unit asks how a branch ended, to say what it lost. Only a branch that lived when its
+/// partition's owner was lost can be lost with it.
+#[test]
+fn a_branch_tells_how_it_ended() {
+    let clock = clock_at(second(10));
+    let ended = |name: &str, standing: BranchStanding, end: BranchEnd| {
+        let branch = branch(name, &clock);
+        branch.decide(VIEW, standing);
+        assert_eq!(branch.end(), None, "a table holds the branch");
+        branch.let_go(VIEW, end);
+        branch.end()
+    };
+    for end in [BranchEnd::Decided, BranchEnd::Lost, BranchEnd::Unknown] {
+        assert_eq!(ended("acme", BranchStanding::Living, end), Some(end));
+        assert_eq!(
+            ended("beta", BranchStanding::Draining(Arc::default()), end),
+            Some(BranchEnd::Decided),
+            "the partition was ending the branch already"
+        );
+        assert_eq!(
+            ended("gamma", BranchStanding::Released, end),
+            Some(BranchEnd::Decided),
+            "another partition has the branch"
+        );
+    }
+}
+
+/// What the first table that lacks a branch says of its end stands. The tables after it lack the
+/// branch too, and so does the view of a unit that hears of it late.
+#[test]
+fn the_end_of_a_branch_stands_once_it_is_told() {
+    let branch = branch("acme", &clock_at(second(10)));
+    branch.let_go(VIEW, BranchEnd::Lost);
+    branch.let_go(VIEW, BranchEnd::Decided);
+    branch.let_go(LATER_VIEW, BranchEnd::Unknown);
+    branch.withdraw(VIEW);
+    assert_eq!(branch.end(), Some(BranchEnd::Lost));
+
+    branch.decide(LATER_VIEW, BranchStanding::Living);
+    assert_eq!(branch.end(), None, "a table names the branch after all");
+    branch.let_go(LATER_VIEW, BranchEnd::Decided);
+    assert_eq!(branch.end(), Some(BranchEnd::Decided));
+}
+
+/// While the partition count changes, two tables can hold a branch. The one that ends it says how.
+#[test]
+fn a_table_beside_another_does_not_tell_how_the_branch_ended() {
+    let branch = branch("acme", &clock_at(second(10)));
+    branch.share(VIEW, LATER_VIEW);
+    branch.let_go(VIEW, BranchEnd::Lost);
+    assert_eq!(
+        branch.end(),
+        None,
+        "the other partition still has the branch"
+    );
+    branch.let_go(LATER_VIEW, BranchEnd::Decided);
+    assert_eq!(branch.end(), Some(BranchEnd::Decided));
+}
+
+/// The view of a partition can go before any table told how the branch ended, and rows can come of
+/// a branch that no table has named. Nobody can tell from the count then.
+#[test]
+fn nobody_tells_how_a_branch_ended_that_no_table_let_go() {
+    let clock = clock_at(second(10));
+    let withdrawn = branch("acme", &clock);
+    withdrawn.withdraw(VIEW);
+    assert_eq!(withdrawn.end(), Some(BranchEnd::Unknown));
+
+    let key = string_branch_key("tenant", "beta").assured("one string field forms a concrete key");
+    let unnamed = BranchWork::unnamed(key.clone(), 7, clock.clone());
+    assert_eq!(unnamed.end(), Some(BranchEnd::Unknown));
+    let outlived = BranchWork::removed(key, 7, clock);
+    assert_eq!(outlived.end(), Some(BranchEnd::Unknown));
 }
 
 /// A node that does not follow the partition's owner has no table that would drain the branch. It
@@ -288,7 +363,7 @@ fn a_closed_branch_finishes_what_it_has_and_starts_nothing() {
     );
     assert!(!branch.take_finished(VIEW));
 
-    branch.let_go(VIEW);
+    branch.let_go(VIEW, BranchEnd::Decided);
     branch.close(VIEW, &looking);
     assert!(branch.is_removed(), "a branch that is over does not drain");
 }
@@ -353,7 +428,7 @@ fn a_branch_no_table_has_named_yet_lives_until_a_table_says_otherwise() {
     assert!(named.is_held());
 
     let missing = ahead("beta");
-    missing.let_go(VIEW);
+    missing.let_go(VIEW, BranchEnd::Decided);
     assert!(missing.is_removed());
 }
 
@@ -457,7 +532,7 @@ async fn a_wait_for_a_branch_ends_with_the_decision_it_waits_for() {
         assert!(futures_util::poll!(&mut lives).is_ready());
         assert!(futures_util::poll!(&mut ends).is_pending());
     }
-    branch.let_go(VIEW);
+    branch.let_go(VIEW, BranchEnd::Decided);
     branch.ends().await;
     branch.drains().await;
 }
@@ -473,7 +548,7 @@ async fn a_wait_for_a_name_ends_with_the_first_word_of_a_table() {
         if exists {
             branch.decide(VIEW, BranchStanding::Living);
         } else {
-            branch.let_go(VIEW);
+            branch.let_go(VIEW, BranchEnd::Decided);
         }
         assert!(futures_util::poll!(&mut named).is_ready());
         assert_eq!(branch.is_held(), exists);

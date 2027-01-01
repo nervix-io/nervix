@@ -126,8 +126,8 @@ const PLACEMENT_UNDER_REPLICATED_UNITS: &str = "placement_under_replicated_units
 const PLACEMENT_UNIT_LABELS: &[&str] = &["domain"];
 const BRANCH_EVICTIONS_TOTAL: &str = "branch_evictions_total";
 const WINDOW_STATE_RECOVERIES_TOTAL: &str = "window_state_recoveries_total";
-const WINDOW_LOST_BRANCHES_TOTAL: &str = "window_lost_branches_total";
 const WINDOW_DROPPED_ROWS_TOTAL: &str = "window_dropped_rows_total";
+const GRAPH_NODE_LOST_BRANCHES_TOTAL: &str = "graph_node_lost_branches_total";
 const PARAMETRIZER_PARTITION_EPOCH: &str = "parametrizer_partition_epoch";
 const PARAMETRIZER_PARTITION_KEYS_PENDING: &str = "parametrizer_partition_keys_pending";
 const PARAMETRIZER_PARTITION_KEYS_CLAIMED_TOTAL: &str = "parametrizer_partition_keys_claimed_total";
@@ -223,6 +223,7 @@ const PROMETHEUS_LABELS: &[&str] = &[
 ];
 const BRANCH_PROMETHEUS_LABELS: &[&str] = &["domain", "parametrizer", "physical_node_id"];
 const WINDOW_PROMETHEUS_LABELS: &[&str] = &["domain", "window", "physical_node_id"];
+const GRAPH_NODE_LOST_BRANCHES_LABELS: &[&str] = &["domain", "kind", "node", "physical_node_id"];
 const ENTRYPOINT_BRANCH_PROMETHEUS_LABELS: &[&str] = &[
     "domain",
     "target_kind",
@@ -2426,8 +2427,8 @@ struct PrometheusMetrics {
     placement_under_replicated_units: IntGaugeVec,
     branch_evictions_total: IntCounterVec,
     window_state_recoveries_total: IntCounterVec,
-    window_lost_branches_total: IntCounterVec,
     window_dropped_rows_total: IntCounterVec,
+    graph_node_lost_branches_total: IntCounterVec,
     parametrizer_partition_epoch: IntGaugeVec,
     parametrizer_partition_keys_pending: IntGaugeVec,
     parametrizer_partition_keys_claimed_total: IntCounterVec,
@@ -2734,12 +2735,13 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let window_lost_branches_total = IntCounterVec::new(
+        let window_dropped_rows_total = IntCounterVec::new(
             Opts::new(
-                WINDOW_LOST_BRANCHES_TOTAL,
-                "Total window branches a restore on this node brought back that ended because \
-                 their parametrizer's list of branches does not name them, losing every row their \
-                 copies held.",
+                WINDOW_DROPPED_ROWS_TOTAL,
+                "Total rows that rested in a window on this node when their branch was removed, \
+                 by its TTL, by the limit of branches or because their parametrizer's list of \
+                 branches came back without it. The window had confirmed them, and no result will \
+                 include them.",
             )
             .namespace("nervix"),
             WINDOW_PROMETHEUS_LABELS,
@@ -2748,15 +2750,15 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let window_dropped_rows_total = IntCounterVec::new(
+        let graph_node_lost_branches_total = IntCounterVec::new(
             Opts::new(
-                WINDOW_DROPPED_ROWS_TOTAL,
-                "Total rows that rested in a window on this node when their branch was removed, \
-                 by its TTL or by the limit of branches. The window had confirmed them, and no \
-                 result will include them.",
+                GRAPH_NODE_LOST_BRANCHES_TOTAL,
+                "Total branches of a graph node that ended on this node, with the state the graph \
+                 node kept of them, because their parametrizer's list of branches came back from \
+                 an older copy that does not name them.",
             )
             .namespace("nervix"),
-            WINDOW_PROMETHEUS_LABELS,
+            GRAPH_NODE_LOST_BRANCHES_LABELS,
         )
         .assured(
             "the metric name, help text and label names are constants that satisfy Prometheus \
@@ -3041,13 +3043,13 @@ impl PrometheusMetrics {
                  name",
             );
         registry
-            .register(Box::new(window_lost_branches_total.clone()))
+            .register(Box::new(window_dropped_rows_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
             );
         registry
-            .register(Box::new(window_dropped_rows_total.clone()))
+            .register(Box::new(graph_node_lost_branches_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -3364,8 +3366,8 @@ impl PrometheusMetrics {
             placement_under_replicated_units,
             branch_evictions_total,
             window_state_recoveries_total,
-            window_lost_branches_total,
             window_dropped_rows_total,
+            graph_node_lost_branches_total,
             parametrizer_partition_epoch,
             parametrizer_partition_keys_pending,
             parametrizer_partition_keys_claimed_total,
@@ -5201,21 +5203,23 @@ impl RuntimeMetrics {
             .inc();
     }
 
-    /// Counts `branches` branches of `window` that ended on `physical_node_id` after a restore
-    /// brought them back, because their parametrizer's list of branches does not name them.
-    pub(crate) fn record_lost_window_branches(
+    /// Counts `branches` branches of the graph node `node` that ended on `physical_node_id`, with
+    /// what it kept of them, because their parametrizer's list of branches came back from an older
+    /// copy that does not name them.
+    pub(crate) fn record_lost_branches(
         &self,
         domain: &DomainName,
-        window: &ModelName,
+        node: &NodeRef,
         physical_node_id: Option<&ClusterNodeName>,
         branches: usize,
     ) {
         self.series
             .prometheus
-            .window_lost_branches_total
+            .graph_node_lost_branches_total
             .with_label_values(&[
                 domain.as_str(),
-                window.as_str(),
+                node.kind.as_str(),
+                node.identifier.as_str(),
                 physical_node_label(physical_node_id),
             ])
             .inc_by(branches.arch_into());

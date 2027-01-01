@@ -41,12 +41,13 @@ use crate::{
         RelayRuntimeFanIn, Runtime, RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
         RuntimeStatePlacement, RuntimeStateStore, TaskStopWait, UnitRestore, branch_lru_placement,
         encode_branch_lru_snapshot,
-        parametrizer_partition::TestBranchPartition,
+        parametrizer_partition::{TestBranchPartition, recovered_table_start},
         processor_branch_task::{ProcessorNodeChannels, run_processor_node_runtime},
         test_fixtures::{
             batch_value, domain, end_test_domain_stop, install_test_domain_execution,
-            install_unpaced_test_domain, named, nonzero_capacity, publish_state_identity,
-            row_value, string_branch_key, tenant_parametrizer, unpaced_domain_state,
+            install_unpaced_test_domain, lost_branches_of, named, nonzero_capacity,
+            publish_state_identity, row_value, string_branch_key, tenant_parametrizer,
+            unpaced_domain_state,
         },
     },
     runtime_ack::AckRootTracker,
@@ -175,16 +176,21 @@ impl TakingOver {
             _directory: directory,
         };
         let received_at = server
-            .runtime
-            .bind_domain_clock(&server.domain)
-            .assured("the domain has a clock")
-            .snapshot()
-            .assured("the clock of an unpaced domain reads")
             .now()
             .checked_sub(waited)
             .assured("the orders arrived after the earliest time there is");
         server.save(received_at, branches).await;
         server
+    }
+
+    /// The time of the domain now.
+    fn now(&self) -> Timestamp {
+        self.runtime
+            .bind_domain_clock(&self.domain)
+            .assured("the domain has a clock")
+            .snapshot()
+            .assured("the clock of an unpaced domain reads")
+            .now()
     }
 
     /// Saves what the lost owner did: the last copy of each of `branches`, and the unit's own list
@@ -422,10 +428,12 @@ impl RunningUnit {
     }
 }
 
-/// A server can start the unit it takes over before it knows which branches still exist. The time of
-/// both orders passed long ago, yet neither leaves, because a branch may have ended since its last
-/// copy was saved. Then the partition's list arrives and names acme alone. Acme's order leaves once.
-/// Beta ends, its order never leaves, and its copy is taken back.
+/// A server can start the unit it takes over before it knows which branches still exist. The time
+/// of both orders passed long ago, yet neither leaves, because a branch may have ended since its
+/// last copy was saved. Then the partition's list arrives, from an owner that also just took over.
+/// The copy it went on from was made before beta began, so the list names acme alone. Acme's order
+/// leaves once. Beta ends and is reported as lost, its order never leaves, and its copy is taken
+/// back.
 #[nervix_primitives::test]
 async fn overdue_orders_leave_a_unit_that_takes_over_only_once_a_list_names_their_branch() {
     let mut server = TakingOver::new(
@@ -458,11 +466,17 @@ async fn overdue_orders_leave_a_unit_that_takes_over_only_once_a_list_names_thei
 
     let acme = string_branch_key("tenant", "acme");
     let listed = acme.clone().assured("acme is a tenant");
-    partition.replace(3, [(listed, 3)]);
+    let took_over = recovered_table_start(3, server.now());
+    partition.replace_recovered(took_over, 3, [(listed, 3)]);
     assert_eq!(server.next_unpaid().await, (acme, "A-1".to_owned()));
     unit.until_it_runs(&[RunningBranch::of("acme", &[])]).await;
     server.until_it_saved_nothing("beta").await;
     server.releases_nothing().await;
+    assert_eq!(
+        lost_branches_of(&server.runtime, &server.template.owner.node),
+        Some(1),
+        "the order of beta is gone, and nobody ended beta"
+    );
 
     unit.stop().await;
     assert!(

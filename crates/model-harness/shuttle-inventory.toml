@@ -360,6 +360,7 @@ checks = [
   "runtime::parametrizer_partition::reader_notices::shuttle_tests::shuttle_nodes_with_sessions_hear_of_every_ended_branch_once_and_after_the_followers",
   "runtime::parametrizer_partition::shuttle_tests::shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it",
   "runtime::parametrizer_partition::shuttle_tests::shuttle_a_record_that_waits_for_a_draining_branch_hears_what_ends_its_wait",
+  "runtime::parametrizer_partition::shuttle_tests::shuttle_a_unit_that_misses_its_branch_in_the_list_learns_how_it_ended",
   "runtime::parametrizer_partition::takeover_questions::shuttle_tests::shuttle_a_branch_goes_on_in_one_partition_although_two_ask_for_it",
   "runtime::parametrizer_partition::takeover_questions::shuttle_tests::shuttle_a_statement_recovers_a_released_branch_racing_takeover_passes_and_claims",
   "runtime::parametrizer_partition::takeover_questions::shuttle_tests::shuttle_an_older_record_gets_its_branch_whatever_becomes_of_the_claim_of_its_key",
