@@ -59,10 +59,7 @@ use cli_values::{parse_human_bytes, parse_human_duration, parse_trace_sample_rat
 use client_consumers::ClientConsumerRouter;
 use client_endpoint_availability::ClientEndpointAvailability;
 use client_producers::ClientProducerRouter;
-use domain_clock::{
-    DomainClockAttachmentSenders, DomainClockRetirements, DomainClockTask,
-    reconcile_domain_clock_tasks, run_domain_clock_authority_reconciliation,
-};
+use domain_clock::{run_domain_clock_authority_reconciliation, run_domain_clock_reconciliation};
 use error_stack::{Report, ResultExt};
 use failure_detection::FailureDetection;
 use futures_util::{future::join_all, stream};
@@ -802,7 +799,7 @@ impl Application {
         let application_progress =
             completion::ApplicationProgressState::new(local_health_identity.clone());
         let completion_exchanges = completion::CompletionExchanges::new();
-        let (domain_clock_attachments, mut clock_attachment_installation) =
+        let (domain_clock_attachments, clock_attachment_installation) =
             domain_clock::DomainClockAttachments::new(application_progress.identity());
         let branch_exchange_handlers = branch_ownership::register_branch_exchange_handlers(
             &interconnect,
@@ -2553,86 +2550,12 @@ impl Application {
         let clock_service = service.clone();
         let clock_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            let mut domain_state_rx = clock_service.inner.runtime.subscribe_domain_state();
-            let mut admitted_rx = clock_service.inner.runtime_admission.subscribe_admitted();
-            // The clock owner installs committed authority fences only once this run holds a
-            // valid run-bound scheduler admission decision, and attaches after each runtime
-            // revision its domain clocks match.
-            let mut committed_domains_rx = clock_service.inner.consensus.subscribe_domains();
-            let mut committed_schedule_rx = clock_service.inner.consensus.subscribe_schedule();
-            let mut tasks: HashMap<DomainName, DomainClockTask> = HashMap::new();
-            let mut retirements = DomainClockRetirements::default();
-            let mut attachment_senders = DomainClockAttachmentSenders::default();
-
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                drop(admitted_rx.borrow_and_update());
-                if !clock_service
-                    .inner
-                    .runtime_admission
-                    .verify_still_admitted(&clock_service.inner.consensus)
-                {
-                    clock_attachment_installation.clear();
-                    for (_, task) in tasks.drain() {
-                        task.task.stop().await;
-                    }
-                    let old_senders = std::mem::take(&mut attachment_senders);
-                    old_senders.stop_all().await;
-                    nervix_primitives::select! {
-                        _ = clock_shutdown.cancelled() => break,
-                        changed = admitted_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
-                        _ = retirements.join_next(), if !retirements.is_empty() => {}
-                    }
-                    continue;
-                }
-                let state = clock_service.inner.consensus.current_runtime_state().await;
-                clock_service.install_committed_domain_clocks(&state);
-                reconcile_domain_clock_tasks(
-                    &clock_service,
-                    &clock_shutdown,
-                    &state,
-                    &mut tasks,
-                    &mut retirements,
-                    &mut clock_attachment_installation,
-                )
-                .await;
-                attachment_senders.reconcile(&clock_service, &clock_shutdown, &state).await;
-                nervix_primitives::select! {
-                    _ = clock_shutdown.cancelled() => break,
-                    changed = admitted_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    changed = domain_state_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    changed = committed_domains_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    changed = committed_schedule_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    _ = retirements.join_next(), if !retirements.is_empty() => {}
-                }
-            }
-
-            clock_attachment_installation.clear();
-            attachment_senders.stop_all().await;
-            for (_, task) in tasks {
-                task.task.stop().await;
-            }
-            retirements.stop_all().await;
+            run_domain_clock_reconciliation(
+                clock_service,
+                clock_shutdown,
+                clock_attachment_installation,
+            )
+            .await;
         }));
 
         let partition_topology_service = service.clone();
