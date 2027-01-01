@@ -708,6 +708,7 @@ class InventoryTests(unittest.TestCase):
             "models-header-pairs",
             "models-otel-mappings",
             "console-label-drafts",
+            "console-users-panel-drafts",
             "console-pending-backups",
             "console-pending-backups-malformed",
             "console-restore-drafts",
