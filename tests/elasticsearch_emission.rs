@@ -414,8 +414,8 @@ async fn when_elasticsearch_rolls_over_during_bulk(world: &mut ScenarioWorld) {
 
 #[then(expr = "within {string} the held Elasticsearch bulk exchange is waiting")]
 async fn then_held_elasticsearch_bulk_is_waiting(world: &mut ScenarioWorld, within: String) {
-    let within = humantime::parse_duration(&within)
-        .assured("the scenario wait duration is a valid humantime expression");
+    let within = nervix_models::parse_duration_text(&within)
+        .assured("the scenario wait duration is a valid duration expression");
     let fixture = world
         .elasticsearch_emission
         .as_mut()
