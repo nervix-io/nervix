@@ -64,6 +64,17 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A graph node whose state tables a `DELETE`/`UPDATE` statement names in the current
+    /// [`Domain`](crate::Domain): in `Domain::Plexus` this excludes WASM processors until State
+    /// Tables 08 adds their change grammar; in `Domain::Vocabulary` it covers every stateful kind.
+    pub fn changeable_state_table_target(&mut self) -> StateTableTarget {
+        if self.entropy().flag() {
+            StateTableTarget::MaterializedRelay(self.name())
+        } else {
+            StateTableTarget::Processor(self.changeable_state_inspected_processor())
+        }
+    }
+
     pub fn state_change_operation(&mut self) -> StateChangeOperation {
         let operations = StateChangeOperation::iter().collect::<Vec<_>>();
         self.element_of(&operations)

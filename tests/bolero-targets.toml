@@ -1302,7 +1302,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus"
-domain_version = 142
+domain_version = 143
 features = []
 id = "plexus-statement"
 invariant = "Canonical Plexus of every generated current statement form, session-only forms, state-table SHOW ... STATE <table> [WHERE ...] forms and the ordered SET list of UPDATE ... STATE included, reparses through the client and server grammars to the complete statement. Deduplicator CREATE and ALTER preserve the named key construction and operation order. A MEMORY REQUEST keeps its exact bytes in CREATE and in the ALTER that sets it. Includes ALTER USER SET PASSWORD, ALTER USER DISABLE/ENABLE, and DELETE USER as structured statements with exact target and access status."
@@ -1392,7 +1392,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
-domain_version = 140
+domain_version = 141
 features = []
 id = "plexus-statement-text"
 invariant = "Edited canonical text, including cluster user password, access-status, and permanent deletion changes, is either rejected with located diagnostics or read as statements whose canonical Plexus reparses to them."
@@ -1407,7 +1407,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatted_documents_keep_their_statements/corpus"
-domain_version = 137
+domain_version = 138
 features = []
 id = "plexus-format-document"
 invariant = "Formatting a generated document with gaps, comments and either line ending keeps its statements and comments and is idempotent."
@@ -1422,7 +1422,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatter_text_is_formatted_or_rejected/corpus"
-domain_version = 136
+domain_version = 137
 features = []
 id = "plexus-format-text"
 invariant = "Edited documents are either refused as unparseable or formatted without changing their statements, idempotently."
