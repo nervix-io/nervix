@@ -1,15 +1,20 @@
-//! What a follower reads of its owner's decisions while they arrive, and a record that waits for
-//! one of them.
+//! What a follower reads of its owner's decisions while they arrive, a record that waits for one of
+//! them, and a unit that misses its branch in the next owner's list.
 
 use meticulous::ResultExt as _;
-use nervix_model_harness::shuttle::check_interleavings;
+use nervix_model_harness::shuttle::{check_interleavings, check_spinning_interleavings};
 
 use super::{
-    counted_ahead_tests::{ScheduledPartition, by_tenant, hear, hear_table, node},
+    counted_ahead_tests::{
+        ScheduledPartition, by_tenant, count_in, hear, hear_table, hear_table_of, node,
+    },
     tests::{at, clock_at, ordered, subject, tenant},
     *,
 };
-use crate::runtime::test_fixtures::{domain, schedule_parametrizer};
+use crate::runtime::{
+    branch_work::BranchEnd,
+    test_fixtures::{domain, schedule_parametrizer},
+};
 
 #[test]
 fn shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it() {
@@ -139,4 +144,51 @@ async fn a_record_waiting_for_a_draining_branch(end: WaitEnd) {
     waiting
         .await
         .assured("Shuttle fails the execution when a model task panics");
+}
+
+/// Invariant: a unit that no longer finds its branch in the partition's list learns from the branch
+/// how it ended, whenever the next owner's list lands against its look. A unit that found nothing
+/// there could not tell a loss from an end that the partition decided.
+///
+/// A unit looks with every batch, so the modeled one looks until it meets the next owner's list. One
+/// look alone is nearly always over before the list lands.
+#[test]
+fn shuttle_a_unit_that_misses_its_branch_in_the_list_learns_how_it_ended() {
+    check_spinning_interleavings(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let schedule_on =
+                |owner| ScheduledPartition::followed(PartitionEpochNumber::FIRST, owner);
+            let key = tenant("beta");
+            let lost = schedule_on(node("node-2")).install(&runtime);
+            assert!(hear_table(&runtime, &lost, 4, [(key.clone(), 4)]));
+            let branch = count_in(&lost, &key, 4);
+            let next = schedule_on(node("node-3")).install(&runtime);
+
+            let looking = nervix_primitives::task::spawn({
+                let next = next.clone();
+                let key = key.clone();
+                let branch = branch.clone();
+                async move {
+                    loop {
+                        nervix_primitives::task::consume_budget().await;
+                        let list = next.view.load_full();
+                        if list.owner.is_some() {
+                            assert!(list.entry(&key).is_none());
+                            assert_eq!(branch.end(), Some(BranchEnd::Lost));
+                            return;
+                        }
+                        nervix_primitives::task::yield_now().await;
+                    }
+                }
+            });
+            let start = recovered_table_start(3, at(10));
+            assert!(hear_table_of(&runtime, &next, start, 3, []));
+            looking
+                .await
+                .assured("Shuttle fails the execution when a model task panics");
+
+            assert_eq!(branch.end(), Some(BranchEnd::Lost));
+        });
+    });
 }

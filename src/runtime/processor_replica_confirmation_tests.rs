@@ -328,6 +328,54 @@ impl<'unit> DrivenClaims<'unit> {
         )
         .expect("the unit's regular snapshot stores its list");
     }
+
+    /// Restarts `key`'s branch at `incarnation` with a newly stored state at `revision`, as a
+    /// state replacement step (such as a WASM reset) does while its partition keeps `incarnation`.
+    async fn restart_branch_of(&mut self, key: &BranchKey, incarnation: u64, revision: u64) {
+        let branch = Some(key.clone());
+        let unit = self.unit;
+        unit.fixture
+            .store_window(
+                &unit.runtime,
+                &unit.domain,
+                revision,
+                &OpenBranch {
+                    key: branch.clone(),
+                    incarnation,
+                    latency: 10,
+                },
+            )
+            .await;
+        let prepared = crate::runtime::processor_branch_task::PreparedProcessorBranch::prepare(
+            self.context.clone(),
+            &self.template,
+            branch.clone(),
+            crate::runtime::ProcessorBranchLifetime::Restored { claimed_copy: None },
+            incarnation,
+            crate::runtime::BranchWasmGeneration::Recorded,
+            &crate::runtime::RetainedStateOpening::OnNodeExecutor,
+        )
+        .await
+        .expect("the replacement branch prepares");
+        let task = prepared.start(std::collections::VecDeque::new(), None);
+        self.parts.install_claimed(
+            &branch,
+            incarnation,
+            Timestamp::from_unix_nanos(1_000),
+            key.inherited_origin().map(|origin| origin.epoch),
+            ProcessorBranchSlot::Live(Box::new(task)),
+        );
+        self.parts.advance_version();
+        let mut persisted = 0;
+        persist_branch_lru_snapshot(
+            &unit.runtime,
+            &unit.domain,
+            &self.template,
+            &self.parts,
+            &mut persisted,
+        )
+        .expect("the unit stores the replacement lifecycle");
+    }
 }
 
 /// While only the claimant's node has a claimed key, the loss of that node would leave the key with
@@ -665,8 +713,363 @@ async fn a_replica_with_the_state_a_key_left_has_not_confirmed_the_state_it_come
     assert_eq!(unit.stored_window(&beta).await, Some(vec![10, 20]));
 }
 
+/// A `Stored` forget lets older input on the holder proceed before the claimant's replicas hold the
+/// moved branch, leaving the key published as `held` on the holder until the claimant sends the
+/// follow-up `Replicated` forget. If the branch ends at the claimant while the claimant's replica is
+/// still behind, the claimant must still settle the holder once no partition's table names the
+/// branch, so the holder's replicas confirm the removal and the published `held` count drops to 0.
+#[nervix_primitives::test]
+async fn a_stored_forget_whose_branch_ends_at_the_claimant_still_settles_the_holder() {
+    let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
+    unit.inherit_partitions();
+    let own_partition = unit.decide_partition();
+    let _others = unit.decide_other_partitions();
+    let beta_former =
+        crate::runtime::test_fixtures::inherited_tenant_key("beta", 1, PartitionEpochNumber::FIRST);
+    let beta_moved =
+        crate::runtime::test_fixtures::inherited_tenant_key("beta", 5, unit.transition.epoch);
+    own_partition.replace(1, [(beta_moved.clone(), 4)]);
+
+    let holder = RunningHolder::beside_with_replicas(
+        &unit,
+        &beta_former,
+        CheckpointLineage::new(7),
+        &["node-3"],
+    )
+    .await;
+    assert_eq!(holder.held_count(), 1);
+    let initial_offer = holder.until_removal_offered_after(None).await;
+
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
+    unit.store_claimed_window(&beta_moved).await;
+    assert!(!claims.runs(&beta_moved));
+    // An older record on the holder demands the key while the claim is in flight, which makes the
+    // claimant settle with a local-only (`Stored`) forget first and spawn `confirm_after_local_forget`.
+    claims.moves.take_demand(
+        &claims.context,
+        &claims.template,
+        &claims.parts,
+        crate::runtime::partition_key_handover::DemandedKey {
+            epoch: unit.transition.epoch,
+            key: beta_moved.clone(),
+            holder: HOLDER,
+        },
+    );
+    claims.progress(ClaimProgress::Located {
+        key: beta_moved.clone(),
+        result: Ok(Some(LocatedKey::only_in(HOLDER))),
+        offer: None,
+    });
+    claims.install(&beta_moved, 4).await;
+    claims.record(&[&beta_moved]).await;
+
+    // The holder drops `beta` locally for the `Stored` forget, keeps `held = 1`, and does not offer
+    // the removal to its replica while `beta` is still alive at the claimant without a replica copy.
+    holder.processor.until_it_runs(&[]).await;
+    assert_eq!(holder.held_count(), 1);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        holder.offered_lsm(),
+        Some(initial_offer),
+        "a holder must not offer a Stored removal early while the claimant's copy could be the \
+         only other one"
+    );
+
+    // The branch expires at the claimant while the claimant's replica (`node-2`) is still behind.
+    own_partition.replace(2, []);
+    claims.end_branch_of(&beta_moved).await;
+
+    // Once no partition's table names the branch, the claimant settles the holder, the holder offers
+    // the removal to its replica (`node-3`), and once `node-3` confirms it, `held` drops to 0.
+    let offered = holder
+        .until_removal_offered_after(Some(initial_offer))
+        .await;
+    holder.replica_stored_lifecycle("node-3", offered);
+    holder.until_held_count(0).await;
+
+    holder.processor.stop().await;
+}
+
+/// If a moved branch leaves the claimant's catalog temporarily during a state replacement (such as
+/// a WASM reset) while the partition table still names that branch incarnation, the follow-up
+/// forget after `Stored` must keep waiting for the replacement state rather than letting the holder
+/// offer its removal early.
+#[nervix_primitives::test]
+async fn a_stored_forget_still_waits_for_replacement_state_when_the_partition_keeps_the_branch() {
+    let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
+    unit.inherit_partitions();
+    let own_partition = unit.decide_partition();
+    let _others = unit.decide_other_partitions();
+    let beta_former =
+        crate::runtime::test_fixtures::inherited_tenant_key("beta", 1, PartitionEpochNumber::FIRST);
+    let beta_moved =
+        crate::runtime::test_fixtures::inherited_tenant_key("beta", 5, unit.transition.epoch);
+    own_partition.replace(1, [(beta_moved.clone(), 4)]);
+
+    let holder = RunningHolder::beside_with_replicas(
+        &unit,
+        &beta_former,
+        CheckpointLineage::new(7),
+        &["node-3"],
+    )
+    .await;
+    assert_eq!(holder.held_count(), 1);
+    let initial_offer = holder.until_removal_offered_after(None).await;
+
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
+    unit.store_claimed_window(&beta_moved).await;
+    assert!(!claims.runs(&beta_moved));
+    claims.moves.take_demand(
+        &claims.context,
+        &claims.template,
+        &claims.parts,
+        crate::runtime::partition_key_handover::DemandedKey {
+            epoch: unit.transition.epoch,
+            key: beta_moved.clone(),
+            holder: HOLDER,
+        },
+    );
+    claims.progress(ClaimProgress::Located {
+        key: beta_moved.clone(),
+        result: Ok(Some(LocatedKey::only_in(HOLDER))),
+        offer: None,
+    });
+    claims.install(&beta_moved, 4).await;
+    claims.record(&[&beta_moved]).await;
+
+    holder.processor.until_it_runs(&[]).await;
+    assert_eq!(holder.held_count(), 1);
+
+    // Drop the branch from the claimant's catalog WITHOUT removing `(beta_moved, 4)` from the
+    // partition table, matching the gap during a WASM state reset.
+    claims.end_branch_of(&beta_moved).await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        holder.offered_lsm(),
+        Some(initial_offer),
+        "a state replacement while the partition still names the branch must not settle early"
+    );
+    assert_eq!(holder.held_count(), 1);
+
+    // Once the replacement branch starts, the wait still waits for the claimant's replica to
+    // confirm both the replacement lifecycle and the replacement state revision.
+    claims
+        .restart_branch_of(&beta_moved, 4, CLAIMED_REVISION + 1)
+        .await;
+    unit.replica_stored_list("node-2");
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        holder.offered_lsm(),
+        Some(initial_offer),
+        "the replacement branch state itself must be confirmed by the claimant's replica"
+    );
+
+    unit.replica_stored("node-2", unit.window_of(&beta_moved), CLAIMED_REVISION + 1);
+    let offered = holder
+        .until_removal_offered_after(Some(initial_offer))
+        .await;
+    holder.replica_stored_lifecycle("node-3", offered);
+    holder.until_held_count(0).await;
+
+    holder.processor.stop().await;
+}
+
+/// If the claimant stops or moves after sending `Stored` and the moved branch then ends everywhere,
+/// no claimant sends a follow-up `Replicated` forget. The holder's own partition-table pass must
+/// still promote the ended pending removal, offer it to its replica, and drop `held` to 0 once its
+/// replica confirms it.
+#[nervix_primitives::test]
+async fn a_holder_settles_an_ended_stored_forget_itself_after_its_claimant_stops() {
+    let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
+    unit.inherit_partitions();
+    let own_partition = unit.decide_partition();
+    let _others = unit.decide_other_partitions();
+    let beta_former =
+        crate::runtime::test_fixtures::inherited_tenant_key("beta", 1, PartitionEpochNumber::FIRST);
+    let beta_moved =
+        crate::runtime::test_fixtures::inherited_tenant_key("beta", 5, unit.transition.epoch);
+    own_partition.replace(1, [(beta_moved.clone(), 4)]);
+
+    let holder = RunningHolder::beside_with_replicas(
+        &unit,
+        &beta_former,
+        CheckpointLineage::new(7),
+        &["node-3"],
+    )
+    .await;
+    assert_eq!(holder.held_count(), 1);
+    let initial_offer = holder.until_removal_offered_after(None).await;
+
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
+    unit.store_claimed_window(&beta_moved).await;
+    assert!(!claims.runs(&beta_moved));
+    claims.moves.take_demand(
+        &claims.context,
+        &claims.template,
+        &claims.parts,
+        crate::runtime::partition_key_handover::DemandedKey {
+            epoch: unit.transition.epoch,
+            key: beta_moved.clone(),
+            holder: HOLDER,
+        },
+    );
+    claims.progress(ClaimProgress::Located {
+        key: beta_moved.clone(),
+        result: Ok(Some(LocatedKey::only_in(HOLDER))),
+        offer: None,
+    });
+    claims.install(&beta_moved, 4).await;
+    claims.record(&[&beta_moved]).await;
+
+    holder.processor.until_it_runs(&[]).await;
+    assert_eq!(holder.held_count(), 1);
+
+    // The claimant ends before sending a follow-up forget.
+    drop(claims);
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(holder.offered_lsm(), Some(initial_offer));
+
+    // Once no partition's table names the branch, the holder promotes and confirms the removal.
+    own_partition.replace(2, []);
+    let offered = holder
+        .until_removal_offered_after(Some(initial_offer))
+        .await;
+    holder.replica_stored_lifecycle("node-3", offered);
+    holder.until_held_count(0).await;
+
+    holder.processor.stop().await;
+}
+
+/// A holder's regular snapshot already offers every local removal (including withheld `Stored`
+/// forgets) to its replicas. Once the holder's replicas have confirmed that offered snapshot, the
+/// withheld key no longer blocks early offers for other settled removals.
+#[nervix_primitives::test]
+async fn a_holders_confirmed_regular_snapshot_unblocks_other_settled_removals() {
+    let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
+    unit.inherit_partitions();
+    let own_partition = unit.decide_partition();
+    let _others = unit.decide_other_partitions();
+    let beta_former =
+        crate::runtime::test_fixtures::inherited_tenant_key("beta", 1, PartitionEpochNumber::FIRST);
+    let beta_moved =
+        crate::runtime::test_fixtures::inherited_tenant_key("beta", 5, unit.transition.epoch);
+    let gamma_former = crate::runtime::test_fixtures::inherited_tenant_key(
+        "gamma",
+        1,
+        PartitionEpochNumber::FIRST,
+    );
+    let gamma_moved =
+        crate::runtime::test_fixtures::inherited_tenant_key("gamma", 5, unit.transition.epoch);
+    own_partition.replace(1, [(beta_moved.clone(), 4), (gamma_moved.clone(), 5)]);
+
+    let holder = RunningHolder::beside_with_branches(
+        &unit,
+        &[(beta_former.clone(), 4), (gamma_former.clone(), 5)],
+        CheckpointLineage::new(7),
+        &["node-3"],
+    )
+    .await;
+    assert_eq!(holder.held_count(), 2);
+    let initial_offer = holder.until_removal_offered_after(None).await;
+
+    let mut claims = DrivenClaims::begin(&unit, unit.parts());
+    unit.store_claimed_window(&beta_moved).await;
+    assert!(!claims.runs(&beta_moved));
+    claims.moves.take_demand(
+        &claims.context,
+        &claims.template,
+        &claims.parts,
+        crate::runtime::partition_key_handover::DemandedKey {
+            epoch: unit.transition.epoch,
+            key: beta_moved.clone(),
+            holder: HOLDER,
+        },
+    );
+    claims.progress(ClaimProgress::Located {
+        key: beta_moved.clone(),
+        result: Ok(Some(LocatedKey::only_in(HOLDER))),
+        offer: None,
+    });
+    claims.install(&beta_moved, 4).await;
+    claims.record(&[&beta_moved]).await;
+
+    // `beta` was dropped locally on a `Stored` forget; `gamma` still runs on the holder.
+    holder
+        .processor
+        .until_it_runs(&[(Some(gamma_former.clone()), 5)])
+        .await;
+    assert_eq!(holder.held_count(), 2);
+    assert_eq!(holder.offered_lsm(), Some(initial_offer));
+
+    // Simulate the holder's regular snapshot offering the current lifecycle (which already omits
+    // `beta`) and `node-3` confirming it while `beta` is still live and unreplicated at claimant.
+    let snapshot_lsm = holder.offer_regular_snapshot();
+    holder.replica_stored_lifecycle("node-3", snapshot_lsm);
+    assert_eq!(
+        holder.held_count(),
+        2,
+        "a regular snapshot alone does not clear the held count before a Replicated forget"
+    );
+
+    // A settled `Replicated` forget for `gamma` now offers promptly (> snapshot_lsm) instead of
+    // being blocked by `beta`.
+    let subject = nervix_interconnect::PartitionClaimSubject {
+        domain: unit.domain.clone(),
+        entity: holder.entity.clone(),
+        epoch: unit.transition.epoch,
+        holder: HOLDER,
+        claimant: unit.transition.unit,
+    };
+    let page = crate::runtime::partition_claims::ForgetPage::of(&gamma_former, HOLDER);
+    let ended = CancellationToken::new();
+    let runtime = unit.runtime.clone();
+    let gamma_forget = nervix_primitives::task::spawn(async move {
+        runtime
+            .forget_held_keys(
+                &subject,
+                &page,
+                &crate::runtime::state_replication::HeldBy::Nobody,
+                crate::runtime::partition_claims::ForgetAwaitedBy::Transition,
+                &ended,
+            )
+            .await
+    });
+
+    let offered = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(lsm) = holder.offered_lsm()
+                && lsm > snapshot_lsm
+            {
+                return lsm;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect(
+        "gamma's settled removal offers promptly once beta's removal was replicated by a regular \
+         snapshot",
+    );
+    holder.replica_stored_lifecycle("node-3", offered);
+    assert!(matches!(
+        gamma_forget.await.expect("gamma forget task joins"),
+        Some(Ok(
+            crate::runtime::partition_claims::ForgetOutcome::Forgotten
+        ))
+    ));
+    holder.until_held_count(0).await;
+
+    holder.processor.stop().await;
+}
+
 /// The holder of one key as a unit that runs on its claimant's node.
 struct RunningHolder {
+    runtime: Runtime,
+    domain: DomainName,
+    parametrizer: ParametrizerName,
+    epoch: PartitionEpochNumber,
+    entity: NodeRef,
+    history: CheckpointLineage,
     processor: RunningProcessor,
     /// Keeps the holder's input open, which no row arrives on.
     _input: ProcessorFeed,
@@ -681,36 +1084,153 @@ impl RunningHolder {
         key: &BranchKey,
         history: CheckpointLineage,
     ) -> Self {
+        Self::beside_with_replicas(claimant, key, history, &[]).await
+    }
+
+    async fn beside_with_replicas(
+        claimant: &RepartitionedUnit,
+        key: &BranchKey,
+        history: CheckpointLineage,
+        replicas: &[&str],
+    ) -> Self {
+        Self::beside_with_branches(claimant, &[(key.clone(), 4)], history, replicas).await
+    }
+
+    async fn beside_with_branches(
+        claimant: &RepartitionedUnit,
+        branches: &[(BranchKey, u64)],
+        history: CheckpointLineage,
+        replicas: &[&str],
+    ) -> Self {
         let transition = UnitPartitionTransition {
             unit: HOLDER,
             ..claimant.transition.clone()
         };
         let mut fixture = OpenWindowFixture::new();
+        fixture.template.parametrizer = claimant.fixture.template.parametrizer.clone();
         fixture.enter(&transition);
         fixture.divide_relays_by(transition.current);
+        let entity = fixture.template.owner.node.clone();
         claimant.runtime.publish_unit_state_assignment(
-            DomainNodeUnitRef::new(
-                fixture.template.owner.node.in_domain(&claimant.domain),
-                HOLDER,
-            ),
-            unit_state_assignment(Some(owned_by(LOCAL, &[])), history),
+            DomainNodeUnitRef::new(entity.in_domain(&claimant.domain), HOLDER),
+            unit_state_assignment(Some(owned_by(LOCAL, replicas)), history),
         );
-        let branch = OpenBranch {
-            key: Some(key.clone()),
-            incarnation: 4,
-            latency: 10,
-        };
+        let stored_branches: Vec<_> = branches
+            .iter()
+            .map(|(key, incarnation)| OpenBranch {
+                key: Some(key.clone()),
+                incarnation: *incarnation,
+                latency: 10,
+            })
+            .collect();
         fixture
-            .store_checkpoints(&claimant.runtime, &claimant.domain, 5, &[branch])
+            .store_checkpoints(&claimant.runtime, &claimant.domain, 5, &stored_branches)
             .await;
         let input = fixture.feed(&claimant.runtime, &claimant.domain);
-        let processor = fixture.start_in_transition(&claimant.runtime, &claimant.domain, &input);
+        let processor = fixture.start_in_transition_scanning(
+            &claimant.runtime,
+            &claimant.domain,
+            &input,
+            Duration::from_millis(20),
+        );
         claimant.run_beside(HOLDER, processor.commands.clone());
-        processor.until_it_runs(&[(Some(key.clone()), 4)]).await;
+        let expected: Vec<_> = branches
+            .iter()
+            .map(|(key, incarnation)| (Some(key.clone()), *incarnation))
+            .collect();
+        processor.until_it_runs(&expected).await;
         Self {
+            runtime: claimant.runtime.clone(),
+            domain: claimant.domain.clone(),
+            parametrizer: claimant.transition.parametrizer.clone(),
+            epoch: claimant.transition.epoch,
+            entity,
+            history,
             processor,
             _input: input,
         }
+    }
+
+    fn offer_regular_snapshot(&self) -> u64 {
+        let placement = self.lifecycle_placement();
+        let stored = self
+            .runtime
+            .stored_runtime_state_snapshot(&placement)
+            .expect("the state store reads the holder lifecycle")
+            .expect("the holder has stored a lifecycle");
+        let lsm = stored.lsm;
+        self.runtime
+            .replicated_branch_lifecycle(&placement)
+            .publish(stored);
+        lsm
+    }
+
+    fn lifecycle_placement(&self) -> RuntimeStatePlacement {
+        self.runtime
+            .run_state_placement_for_unit(
+                &self.domain,
+                RuntimeStateKind::BranchLru,
+                self.entity.kind,
+                self.entity.identifier.clone(),
+                HOLDER,
+                None,
+            )
+            .expect("the holder keeps a published lifecycle placement")
+    }
+
+    fn offered_lsm(&self) -> Option<u64> {
+        let placement = self.lifecycle_placement();
+        self.runtime
+            .replicated_branch_lifecycle(&placement)
+            .offered()
+            .map(|checkpoint| checkpoint.lsm())
+    }
+
+    async fn until_removal_offered_after(&self, before: Option<u64>) -> u64 {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(lsm) = self.offered_lsm()
+                    && before.is_none_or(|prev| lsm > prev)
+                {
+                    return lsm;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the holder offers the removal to its replica once the branch has ended")
+    }
+
+    fn held_count(&self) -> u64 {
+        self.runtime
+            .partition_transition_holdings(&self.domain, &self.parametrizer, self.epoch)
+            .into_iter()
+            .find(|holding| holding.entity == self.entity && holding.unit == HOLDER)
+            .map_or(0, |holding| holding.counts.held)
+    }
+
+    async fn until_held_count(&self, expected: u64) {
+        timeout(Duration::from_secs(2), async {
+            while self.held_count() != expected {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "holder published held count stayed {}, expected {expected}",
+                self.held_count()
+            )
+        });
+    }
+
+    fn replica_stored_lifecycle(&self, replica: &str, lsm: u64) {
+        let confirmed = StateSyncAck {
+            placement: self.lifecycle_placement(),
+            revision: CheckpointRevision::new(self.history, lsm),
+        };
+        self.runtime
+            .handle_state_replication_ack(&named(replica), confirmed);
     }
 
     /// Checks that the holder still has `key`, because of `reason`. A claimant that waits for

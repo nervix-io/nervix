@@ -1269,6 +1269,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         commands: commands.clone(),
         delivery_lifetime,
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+        work: None,
         continued_copy: None,
         wasm_generation: None,
         claim_rest: None,

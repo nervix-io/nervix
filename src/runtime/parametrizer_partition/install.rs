@@ -368,10 +368,14 @@ impl Runtime {
     /// A key the stored registry names although another partition decides about it is left out, as if
     /// this one had stored a registry after it forgot the key. While the partition count changes, the
     /// owner then takes the key over from that partition as every other one its catalog names.
+    ///
+    /// `clock` is the domain's. An owner that goes on from a stored registry notes that registry's
+    /// revision and the time it begins at, by which other nodes tell the branches it never knew.
     fn build_partition_owner(
         &self,
         partition: &ScheduledPartition<'_>,
         peers: &ScheduledPeers,
+        clock: &DomainClockLifecycle,
         former: Option<&ParametrizerPartition>,
         stage_for_swap: bool,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
@@ -394,6 +398,11 @@ impl Runtime {
             partition.order.clone(),
             placement.checkpoint_lineage.clone(),
         );
+        owner.start.at = match clock.execution_snapshot() {
+            Ok(snapshot) => Some(snapshot.now()),
+            // The domain does not run here now, so nothing tells its time.
+            Err(_) => None,
+        };
         owner.expiry.follow_schedule(&peers.asked);
         owner.attach_held_memory(
             &self
@@ -453,6 +462,7 @@ impl Runtime {
                 );
             }
             owner.finish_restore(lsm);
+            owner.start.revision = lsm;
             owner.last_persisted_lsm = lsm;
             if let Some(unit) = partition.transition.as_ref() {
                 let current_units = unit.current.units();
@@ -587,6 +597,8 @@ impl Runtime {
             owner.restore_entry(key, last_ingestion, incarnation, wasm, claimed_in);
         }
         owner.finish_restore(former.registry.version());
+        // It goes on with everything the former owner knew, as if that one went on itself.
+        owner.start = former.start;
         owner.must_persist_lsm = former.must_persist_lsm;
         if former.transition_epoch() != transition {
             owner.renew_registry();
@@ -686,6 +698,7 @@ impl Runtime {
             let mut owner = self.build_partition_owner(
                 partition,
                 peers,
+                &clock,
                 former.as_deref().and_then(Option::as_ref),
                 stage_for_swap,
             )?;

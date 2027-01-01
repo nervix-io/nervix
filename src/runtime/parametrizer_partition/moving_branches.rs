@@ -277,6 +277,7 @@ impl ParametrizerPartitionService {
         let mut next = BranchTableView::clone(&view);
         next.departures = Some(departures.without(found));
         self.view.store(StdArc::new(next));
+        self.parametrizer_changes.announce_rescan();
     }
 }
 

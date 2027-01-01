@@ -6,8 +6,9 @@
 //!   node owns the partition, also when a new partition epoch began with that owner, and once its
 //!   own ownership went on in a later history, in which the node offers the registry again. Also of
 //!   what an owner still answers and tells the nodes that follow it once the node keeps the registry
-//!   of the owner that replaced it, and of which one of two owners on one node stores the registry,
-//!   until the change that began the later one is over or failed.
+//!   of the owner that replaced it, of which one of two owners on one node stores the registry,
+//!   until the change that began the later one is over or failed, and of what an owner notes of the
+//!   registry it begins with.
 //! - **Depends on.** The production owner histories, the installation, rollback and stop of a
 //!   partition's service, a state store and a loopback cluster of one node.
 //! - **Must not know.** How a replica compares registries, or how a promoted one is chosen.
@@ -165,6 +166,14 @@ impl OwnedPartition {
             .get(&self.unit())
             .expect("the partition's service is installed")
             .clone()
+    }
+
+    /// What the owner that decides in the installed service began with.
+    async fn owners_start(&self) -> BranchTableStart {
+        let service = self.service();
+        let owner = service.owner.lock().await;
+        let owner = owner.as_ref().expect("this node owns the partition");
+        owner.start
     }
 
     /// Creates the branch of `key`, as the partition does for the key's first record.
@@ -567,4 +576,41 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
         partition.stored(),
         naming(LATER_HISTORY, &["alpha", "beta"])
     );
+}
+
+/// Every table an owner sends says what the owner began with. That tells the other nodes which
+/// branches it never knew. The partition's first owner began with an empty registry. When it has
+/// stopped, the next one goes on from the registry that this node stored last.
+#[nervix_primitives::test]
+async fn an_owner_notes_the_registry_it_goes_on_from() {
+    let partition = OwnedPartition::new().await;
+    let first = partition.owners_start().await;
+    assert_eq!(first.lineage, FIRST_HISTORY);
+    assert_eq!(first.revision, 0);
+    let first_began = first.at.expect("the domain runs on this node");
+
+    for key in ["alpha", "beta"] {
+        partition.create(key).await;
+    }
+    partition.stop().await;
+    let schedule = partition.learn_owner(LOCAL, LATER_HISTORY);
+    partition.install(&schedule).await;
+
+    let next = partition.owners_start().await;
+    assert_eq!(next.lineage, LATER_HISTORY);
+    assert_eq!(Some(next.revision), partition.stored_revision());
+    assert!(next.at.expect("the domain runs on this node") >= first_began);
+}
+
+/// A new partition epoch can leave the partition with this node. Its owner takes everything from
+/// the one before it, also what the registry has not stored yet, so nothing of it can be lost.
+#[nervix_primitives::test]
+async fn an_owner_that_takes_over_from_one_on_its_node_keeps_what_that_one_began_with() {
+    let partition = OwnedPartition::new().await;
+    let start = partition.owners_start().await;
+    partition.create("alpha").await;
+
+    partition.begin_next_epoch(LOCAL, LATER_HISTORY).await;
+
+    assert_eq!(partition.owners_start().await, start);
 }

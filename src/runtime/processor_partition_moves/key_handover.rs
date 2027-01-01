@@ -170,7 +170,13 @@ impl ProcessorPartitionMoves {
             // holder forgets its copy once a stored lifecycle names the key.
             self.holder_waits = true;
             self.claimant.await_claim(key.clone());
-            self.spawn_recorded(key, parts.version(), LocatedKey::only_in(claimed_from));
+            let incarnation = parts.incarnation_of(&Some(key.clone()));
+            self.spawn_recorded(
+                key,
+                parts.version(),
+                incarnation,
+                LocatedKey::only_in(claimed_from),
+            );
             self.publish();
             return;
         }
@@ -181,11 +187,13 @@ impl ProcessorPartitionMoves {
             && self.runs_here(runtime, domain, parts, &key);
         if outdated {
             let copies = LocatedKey::only_in(holder);
+            let incarnation = parts.incarnation_of(&Some(key.clone()));
             self.spawn_forgets(
                 runtime,
                 domain,
                 key,
                 parts.version(),
+                incarnation,
                 copies,
                 ForgetAwaitedBy::HolderInput,
             );

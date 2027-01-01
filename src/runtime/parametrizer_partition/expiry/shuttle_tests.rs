@@ -97,6 +97,7 @@ impl TwoNodes {
         let incarnation = partition.place(ordered(&key), second(1)).incarnation;
         let table = OwnersTable {
             owner: node("node-1"),
+            start: partition.start,
             table: partition.table.clone(),
         };
         let service = |owner| {

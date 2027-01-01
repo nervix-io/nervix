@@ -99,7 +99,7 @@ pub(super) type MisplacedKeys = GenericOrdMap<BranchKeyFingerprint, MisplacedKey
 pub(super) enum HoldingStatus {
     Present,
     AwaitLocalSave { revision: u64, offer: ForgetOffer },
-    AwaitReplica { offer: ForgetOffer },
+    AwaitReplica { revision: u64, offer: ForgetOffer },
 }
 
 /// Whether offering a removal can discard a claimant's only recoverable copy.
@@ -114,6 +114,8 @@ pub(super) enum ForgetOffer {
 pub(super) struct MisplacedKey {
     /// The key as the unit has it, with the origin of the last record the unit had of it.
     pub(super) key: BranchKey,
+    /// The branch's incarnation when this unit is a processor holding a branch copy.
+    pub(super) incarnation: Option<u64>,
     /// How this unit came to hold the copy in its origin's partition epoch.
     pub(super) standing: InheritedCopyStanding,
     pub(super) target: KeyPartitionTarget,
@@ -591,7 +593,10 @@ impl UnitHoldingsPublication {
             } = entry.status
                 && pending <= revision
             {
-                entry.status = HoldingStatus::AwaitReplica { offer };
+                entry.status = HoldingStatus::AwaitReplica {
+                    revision: pending,
+                    offer,
+                };
                 changed = true;
             }
         }
@@ -620,9 +625,11 @@ impl UnitHoldingsPublication {
                     changed = true;
                 }
                 HoldingStatus::AwaitReplica {
+                    revision,
                     offer: ForgetOffer::AwaitClaimant,
                 } => {
                     entry.status = HoldingStatus::AwaitReplica {
+                        revision,
                         offer: ForgetOffer::Ready,
                     };
                     changed = true;
@@ -634,6 +641,7 @@ impl UnitHoldingsPublication {
                 }
                 | HoldingStatus::AwaitReplica {
                     offer: ForgetOffer::Ready,
+                    ..
                 } => {}
             }
         }
@@ -656,6 +664,7 @@ impl UnitHoldingsPublication {
                 }
                 | HoldingStatus::AwaitReplica {
                     offer: ForgetOffer::Ready,
+                    ..
                 } => pending = true,
                 HoldingStatus::AwaitLocalSave {
                     offer: ForgetOffer::AwaitClaimant,
@@ -663,10 +672,64 @@ impl UnitHoldingsPublication {
                 }
                 | HoldingStatus::AwaitReplica {
                     offer: ForgetOffer::AwaitClaimant,
+                    ..
                 } => return false,
             }
         }
         pending
+    }
+
+    /// Lifts `AwaitClaimant` on every pending forgotten entry for which `allow` returns `true`,
+    /// publishing once if any entry changed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the holder evaluates each pending forgotten key against its own runtime \
+                      state"
+        )
+    )]
+    fn allow_removal_offer_if(
+        &self,
+        mut allow: impl FnMut(&BranchKey, Option<u64>, u64, ForgetOffer) -> bool,
+    ) {
+        let published = self.published.load();
+        let mut updated: Option<UnitHoldings> = None;
+        for (fingerprint, entry) in published.misplaced.iter() {
+            let (revision, offer) = match entry.status {
+                HoldingStatus::Present => continue,
+                HoldingStatus::AwaitLocalSave { revision, offer }
+                | HoldingStatus::AwaitReplica { revision, offer } => (revision, offer),
+            };
+            if !allow(&entry.key, entry.incarnation, revision, offer) {
+                continue;
+            }
+            if offer != ForgetOffer::AwaitClaimant {
+                continue;
+            }
+            let holdings = updated.get_or_insert_with(|| UnitHoldings::clone(&published));
+            if let Some(target) = holdings.misplaced.get_mut(fingerprint) {
+                target.status = match target.status {
+                    HoldingStatus::AwaitLocalSave {
+                        revision,
+                        offer: ForgetOffer::AwaitClaimant,
+                    } => HoldingStatus::AwaitLocalSave {
+                        revision,
+                        offer: ForgetOffer::Ready,
+                    },
+                    HoldingStatus::AwaitReplica {
+                        revision,
+                        offer: ForgetOffer::AwaitClaimant,
+                    } => HoldingStatus::AwaitReplica {
+                        revision,
+                        offer: ForgetOffer::Ready,
+                    },
+                    other => other,
+                };
+            }
+        }
+        if let Some(holdings) = updated {
+            self.publish(holdings);
+        }
     }
 
     /// Ends the publication of `key` alone.
@@ -849,6 +912,23 @@ impl HoldingsTracker {
         Self::begin_with_given(runtime, unit, transition, held, std::iter::empty())
     }
 
+    /// Begins tracking a processor unit's branches with their incarnations, so the holder can tell
+    /// whether a locally-forgotten key's branch has ended everywhere.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the owner supplies an iterator over the entries of its own branch registry"
+        )
+    )]
+    pub(super) fn begin_branches(
+        runtime: &Runtime,
+        unit: DomainNodeUnitRef,
+        transition: &UnitPartitionTransition,
+        held: impl IntoIterator<Item = (Option<BranchKey>, Option<u64>, InheritedCopyStanding)>,
+    ) -> Self {
+        Self::begin_entries(runtime, unit, transition, held, std::iter::empty())
+    }
+
     /// Begins tracking `unit`, which holds `held` under `transition` and already gave `given` away
     /// before this owner began, and publishes what it holds outside its partition.
     ///
@@ -868,8 +948,31 @@ impl HoldingsTracker {
         held: impl IntoIterator<Item = (Option<BranchKey>, InheritedCopyStanding)>,
         given: impl IntoIterator<Item = (BranchKey, GivenKey)>,
     ) -> Self {
+        Self::begin_entries(
+            runtime,
+            unit,
+            transition,
+            held.into_iter()
+                .map(|(key, standing)| (key, None, standing)),
+            given,
+        )
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the owner supplies iterators over the keys of its own branch registry"
+        )
+    )]
+    fn begin_entries(
+        runtime: &Runtime,
+        unit: DomainNodeUnitRef,
+        transition: &UnitPartitionTransition,
+        held: impl IntoIterator<Item = (Option<BranchKey>, Option<u64>, InheritedCopyStanding)>,
+        given: impl IntoIterator<Item = (BranchKey, GivenKey)>,
+    ) -> Self {
         let mut misplaced = MisplacedKeys::new();
-        for (key, standing) in held {
+        for (key, incarnation, standing) in held {
             if !transition.misplaces(&key) {
                 continue;
             }
@@ -884,6 +987,7 @@ impl HoldingsTracker {
                     concrete.fingerprint(),
                     MisplacedKey {
                         key: concrete.clone(),
+                        incarnation,
                         standing,
                         target,
                         status: HoldingStatus::Present,
@@ -974,6 +1078,7 @@ impl HoldingsTracker {
             key.fingerprint(),
             MisplacedKey {
                 key: key.clone(),
+                incarnation: None,
                 standing,
                 target: KeyPartitionTarget::Unknown,
                 status: HoldingStatus::Present,
@@ -1223,6 +1328,35 @@ impl HoldingsTracker {
             return false;
         }
         self.publication.may_offer_removals(settled_request)
+    }
+
+    /// Lifts `AwaitClaimant` on every pending forgotten entry for which `allow` returns `true`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the holder evaluates each pending forgotten key against its own runtime \
+                      state"
+        )
+    )]
+    pub(super) fn allow_removal_offer_if(
+        &self,
+        allow: impl FnMut(&BranchKey, Option<u64>, u64, ForgetOffer) -> bool,
+    ) {
+        if self.unreplicated.is_none() {
+            return;
+        }
+        self.publication.allow_removal_offer_if(allow);
+    }
+
+    /// Whether any forgotten key still awaits confirmation by the holder's assigned replicas.
+    pub(super) fn has_pending_forgotten(&self) -> bool {
+        self.unreplicated.is_some()
+    }
+
+    /// The newest locally-saved removal revision still awaiting confirmation by the holder's
+    /// assigned replicas, if any.
+    pub(super) fn unreplicated_revision(&self) -> Option<u64> {
+        self.unreplicated
     }
 
     /// Notes that the unit and its assigned replicas hold `revision`. Returns whether that ends

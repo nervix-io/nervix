@@ -21,8 +21,9 @@
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
     BranchDecisionKind, BranchTableEntryWire, BranchTablePublication, BranchTableStanding,
+    BranchTableStart,
 };
-use nervix_models::{BranchWasmStates, ClusterNodeName, RemoteBranchKey};
+use nervix_models::{BranchWasmStates, ClusterNodeName, RemoteBranchKey, Timestamp};
 use nervix_primitives::sync::Arc;
 
 use super::{
@@ -35,7 +36,7 @@ use super::{
 use crate::runtime::{
     BranchKey,
     branch_key_order::{AfterKey, BranchKeyOrder, OrderedBranchKey},
-    branch_work::BranchWork,
+    branch_work::{BranchEnd, BranchWork},
     partition_claims::GivenKey,
 };
 
@@ -86,7 +87,31 @@ impl BranchTableEntry {
 #[derive(Clone)]
 pub(in crate::runtime) struct OwnersTable {
     pub(in crate::runtime) owner: ClusterNodeName,
+    /// What the owner began with.
+    pub(in crate::runtime) start: BranchTableStart,
     pub(in crate::runtime) table: BranchTable,
+}
+
+/// How the next table of a view follows the one it goes by, which tells how a branch ended that
+/// only the earlier one names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TableSuccession {
+    /// The owner whose table it was goes on, so it ended the branch itself.
+    Continued,
+    /// Another owner decides now, or the same one after it began anew. It went on from the registry
+    /// as that was at `revision`, which knew of every lifetime numbered up to there. So the
+    /// partition itself has ended such a branch, and one with a higher number is lost.
+    Restarted { revision: u64 },
+}
+
+impl TableSuccession {
+    /// How the branch of `incarnation` ended.
+    pub(super) fn end_of(self, incarnation: u64) -> BranchEnd {
+        match self {
+            Self::Restarted { revision } if incarnation > revision => BranchEnd::Lost,
+            Self::Continued | Self::Restarted { .. } => BranchEnd::Decided,
+        }
+    }
 }
 
 /// The owner's immutable publication. Only the owner constructs its next value.
@@ -336,6 +361,10 @@ pub(in crate::runtime) struct BranchTableView {
     /// The branches that left the partition and may go on in another one. Only while the partition
     /// count changes.
     pub(super) departures: Option<Departures>,
+    /// What the owner of the last complete table began with. It stays while the view has no table,
+    /// also in the view that takes this one's place, so that the next table can be told from one of
+    /// the same owner. Absent as long as this node has had no table of the partition.
+    pub(super) start: Option<BranchTableStart>,
 }
 
 impl BranchTableView {
@@ -349,6 +378,7 @@ impl BranchTableView {
             heard: 0,
             next_sweep: 0,
             departures: None,
+            start: None,
         }
     }
 
@@ -507,6 +537,7 @@ impl BranchTableView {
                         before,
                         Some(change.incarnation),
                         publication.version,
+                        TableSuccession::Continued,
                         &mut decisions,
                     );
                     let mut decision = BranchTableEntry::living(change.incarnation);
@@ -581,6 +612,7 @@ impl BranchTableView {
                         view.branches.get(key.key()),
                         None,
                         publication.version,
+                        TableSuccession::Continued,
                         &mut decisions,
                     );
                     view.branches.release_decision(key.key(), awaited);
@@ -610,6 +642,7 @@ impl BranchTableView {
         counts: &ViewCounts<'_>,
     ) -> ChangedView {
         let mut decisions = Vec::new();
+        let succession = self.succession_of(followed);
         let mut view = Self {
             branches: LinkedViewBranches::empty(followed.table.branches.order().clone()),
             released: 0,
@@ -618,6 +651,7 @@ impl BranchTableView {
             heard: self.heard_once_more(),
             next_sweep: 0,
             departures: None,
+            start: Some(followed.start),
         };
         for (key, decision) in followed.table.branches.iter() {
             let before = self.branches.get(key);
@@ -626,6 +660,7 @@ impl BranchTableView {
                 before,
                 Some(decision.incarnation),
                 followed.table.version,
+                succession,
                 &mut decisions,
             );
             decisions.push(CountDecision::Held(work.clone(), decision.standing));
@@ -651,8 +686,13 @@ impl BranchTableView {
             if followed.table.branches.get(key).is_some() {
                 continue;
             }
-            let awaited =
-                counts.unnamed_by_table(Some(before), None, followed.table.version, &mut decisions);
+            let awaited = counts.unnamed_by_table(
+                Some(before),
+                None,
+                followed.table.version,
+                succession,
+                &mut decisions,
+            );
             let kept_parts = before.parts.clone().filter(|parts| !parts.is_empty());
             let entry = BranchViewEntry::awaiting(awaited, kept_parts);
             if !entry.is_empty() {
@@ -663,11 +703,47 @@ impl BranchTableView {
         ChangedView { view, decisions }
     }
 
+    /// How the owner's complete table `followed` follows the last one this view, or the one before
+    /// it, had. A view that had none names no branch the owner could have failed to know.
+    fn succession_of(&self, followed: &OwnersTable) -> TableSuccession {
+        match self.start {
+            Some(start) if start != followed.start => TableSuccession::Restarted {
+                revision: followed.start.revision,
+            },
+            Some(_) | None => TableSuccession::Continued,
+        }
+    }
+
+    /// Whether the owner whose table this view goes by began without the branch of `incarnation`,
+    /// which had begun by then and was active last at `last_activity`. If the table does not name
+    /// the branch, the partition has lost it.
+    ///
+    /// A unit asks this about a branch that no table has named here, such as one it restored. The
+    /// owner went on from the registry as it was at one revision, and numbers the branches it
+    /// begins from there. So one of these can have the number of a branch that was lost, but it was
+    /// active after the owner began.
+    pub(in crate::runtime) fn began_without(
+        &self,
+        incarnation: u64,
+        last_activity: Timestamp,
+    ) -> bool {
+        let Some(BranchTableStart {
+            revision,
+            at: Some(began),
+            ..
+        }) = self.start
+        else {
+            return false;
+        };
+        incarnation > revision && last_activity < began
+    }
+
     /// This view with every decided branch moved to unnamed counts, for a newly installed service
     /// whose owner's table has not arrived yet. Non-empty parts containers stay with their keys so
     /// the replacement service keeps the node's running branch parts.
     pub(super) fn awaiting_its_table(&self, order: BranchKeyOrder) -> Self {
         let mut view = Self::empty(order);
+        view.start = self.start;
         for (key, entry) in self.branches.iter() {
             let awaiting = entry.awaiting_its_table();
             if !awaiting.is_empty() {

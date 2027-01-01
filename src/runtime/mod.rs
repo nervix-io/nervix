@@ -336,6 +336,7 @@ mod local_drain;
 mod local_save;
 mod lookup_hash_map;
 mod lookup_loading;
+mod lost_branches;
 mod lost_owners;
 mod lsm_sequence;
 mod materialized_partition_moves;
@@ -717,7 +718,7 @@ use planning::{
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
 use processor_branch_restore::{
-    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, UnitRestore, report_lost_copies,
+    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, UnitRestore,
 };
 use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,

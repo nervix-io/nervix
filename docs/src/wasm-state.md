@@ -201,6 +201,7 @@ state](./data-plane-concurrency.md#acknowledgement-state).
 | The owner's process crashes, its [node database fails](./shutdown.md#local-database-failures) or an enforced stop ends it, and the same node goes on | The newest save that node wrote. The changes after it are lost: at most those of one `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by default |
 | The owner is lost, and another node of the processor holds a copy | The newest copy that reached such a node. The changes after it are lost: about those of one `--runtime-state-publication-interval`, one second by default, and of the time the copy takes to cross |
 | The owner is lost, and no other node holds a copy | Nothing. The branch starts over with a fresh guest |
+| The node that keeps the parametrizer's list of branches is lost, and the copy of the list that takes over does not name the branch | Nothing, also when the guest's own node was never down. The processor [reports the branch as lost](./processors.md#branches-lost-with-their-list), and the key's next record starts a fresh guest |
 | A host loses power and comes back | The newest save its disk kept, which can be older than the newest one written, because a periodic write does not wait for the disk to synchronize |
 
 The inputs whose changes a crash or a lost owner takes were already answered, so their sources do
@@ -1125,7 +1126,8 @@ Readiness is judged from every current branch of the unit, whatever the read sel
 
 Nervix exports no metric of its own for guest state. The saves a node holds count in the `state`
 line of its [held memory](./metrics-and-observability.md) and, by processor, in
-`nervix_graph_node_private_state_bytes`.
+`nervix_graph_node_private_state_bytes`. The branches whose guest state was lost with their list
+count in [`nervix_graph_node_lost_branches_total`](./metrics-and-observability.md#lost-branches).
 
 Checkpoint, recovery and entry counts use the vocabulary's fixed-width 64-bit archive
 adapter, so an interconnect response preserves their complete native magnitude. Decoding refuses a

@@ -237,3 +237,122 @@ fn a_wait_racing_a_step_that_replaces_the_branchs_state() {
 fn shuttle_a_branch_given_another_state_ends_the_wait_for_its_replicas() {
     check_interleavings(a_wait_racing_a_step_that_replaces_the_branchs_state);
 }
+
+/// A follow-up replica wait watches for the branch ending everywhere while the branch drops from
+/// the catalog, its partition table removes it, and the replica confirms the copy — all racing
+/// concurrently in every order. Regardless of whether the catalog or the table drops the branch
+/// first, or the replica confirms before the end completes, the wait always finishes without
+/// deadlocking, and returns [`HeldBy::Nobody`] only once both the catalog and the partition table
+/// have dropped the branch.
+fn a_branch_end_watch_racing_replica_confirmation() {
+    shuttle::future::block_on(async {
+        let unit = Arc::new(ClaimingUnit::with_replicas(&[REPLICA]));
+        let acme = tenant("acme");
+        let branch = unit.begin(&acme, CLAIMED);
+        let (table_ended_tx, table_ended_rx) = watch::channel(false);
+        let table_ended = Arc::new(table_ended_tx);
+        let catalog_end = nervix_primitives::task::spawn({
+            let unit = unit.clone();
+            async move {
+                unit.end(branch);
+            }
+        });
+        let table_end = nervix_primitives::task::spawn({
+            let table_ended = table_ended.clone();
+            async move {
+                table_ended.send_replace(true);
+            }
+        });
+        let replica = nervix_primitives::task::spawn({
+            let unit = unit.clone();
+            let acme = acme.clone();
+            async move {
+                unit.stored_by(REPLICA, &list(), NAMING);
+                unit.stored_by(REPLICA, &state_of(&acme), CLAIMED);
+            }
+        });
+
+        let ended = CancellationToken::new();
+        let outcome = unit
+            .replicas()
+            .until_they_hold_with_end(
+                &taken_over(&acme),
+                WhileMissing::Wait,
+                unit.schedules(),
+                BranchEndSource::Flag(table_ended_rx),
+                &ended,
+            )
+            .await;
+
+        match outcome {
+            Some(HeldBy::Nobody) => {
+                assert!(
+                    unit.lifecycle()
+                        .catalog()
+                        .starting_copy(&Some(acme.clone()))
+                        .is_none(),
+                    "HeldBy::Nobody requires the branch to have left the catalog"
+                );
+                assert!(
+                    *table_ended.borrow(),
+                    "HeldBy::Nobody requires the partition table to have dropped the branch"
+                );
+            }
+            Some(held) => assert_eq!(held, held_by(&[REPLICA])),
+            None => panic!("the wait must end with either replica confirmation or branch end"),
+        }
+
+        catalog_end.await.assured(MODEL_TASK_JOINS);
+        table_end.await.assured(MODEL_TASK_JOINS);
+        replica.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[test]
+fn shuttle_a_branch_ending_while_replicas_confirm_always_ends_the_wait() {
+    check_interleavings(a_branch_end_watch_racing_replica_confirmation);
+}
+
+/// With the branch-end watch armed, a state replacement (such as a WASM reset) temporarily removes
+/// the branch from the catalog while the partition table keeps naming it (`false`). The wait must
+/// never return [`HeldBy::Nobody`] during that gap and must always finish once the replica confirms
+/// the replacement state.
+fn a_branch_end_watch_racing_state_replacement() {
+    shuttle::future::block_on(async {
+        let unit = Arc::new(ClaimingUnit::with_replicas(&[REPLICA]));
+        let acme = tenant("acme");
+        let first = unit.begin(&acme, CLAIMED);
+        let (_table_ended_tx, table_ended_rx) = watch::channel(false);
+        let step = nervix_primitives::task::spawn({
+            let unit = unit.clone();
+            let acme = acme.clone();
+            async move {
+                unit.end(first);
+                let next = unit.begin(&acme, 1);
+                unit.stored_by(REPLICA, &list(), NAMING + 1);
+                unit.stored_by(REPLICA, &state_of(&acme), 1);
+                next
+            }
+        });
+
+        let ended = CancellationToken::new();
+        let outcome = unit
+            .replicas()
+            .until_they_hold_with_end(
+                &taken_over(&acme),
+                WhileMissing::Wait,
+                unit.schedules(),
+                BranchEndSource::Flag(table_ended_rx),
+                &ended,
+            )
+            .await;
+
+        assert_eq!(outcome, Some(held_by(&[REPLICA])));
+        let _next = step.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[test]
+fn shuttle_a_state_replacement_with_branch_end_watch_waits_for_the_new_state() {
+    check_interleavings(a_branch_end_watch_racing_state_replacement);
+}

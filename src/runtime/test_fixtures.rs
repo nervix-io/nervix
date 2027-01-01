@@ -1943,6 +1943,23 @@ impl FreezingMove {
     }
 }
 
+/// How many branches of the graph node `node` this node has counted as lost, or nothing while it
+/// has counted none.
+pub(super) fn lost_branches_of(runtime: &super::Runtime, node: &NodeRef) -> Option<u64> {
+    let kind = format!("kind=\"{}\"", node.kind.as_str());
+    let name = format!("node=\"{}\"", node.identifier.as_str());
+    let metrics = runtime.inner.metrics.prometheus_text();
+    let sample = metrics.lines().find(|sample| {
+        sample.starts_with("nervix_graph_node_lost_branches_total{")
+            && sample.contains(&kind)
+            && sample.contains(&name)
+    })?;
+    let (_, count) = sample
+        .rsplit_once(' ')
+        .expect("a sample ends with its value");
+    Some(count.parse().expect("a counter counts whole branches"))
+}
+
 /// Schedules the parametrizer `by_tenant` in `domain`, through which a node finds the partition
 /// that decides about a key's branch.
 pub(super) fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {

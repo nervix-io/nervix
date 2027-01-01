@@ -45,7 +45,7 @@ pub use branch_ownership::{
     BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
     BranchPlaceMode, BranchPublicationRequest, BranchPublicationResponse, BranchReference,
     BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication, BranchTableStanding,
-    BranchWorkReport, HeldBranchTable,
+    BranchTableStart, BranchWorkReport, HeldBranchTable,
 };
 pub mod backup;
 mod capability_publication;

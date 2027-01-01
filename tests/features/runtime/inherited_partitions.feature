@@ -3067,3 +3067,122 @@ Feature: Parametrizers inherit their external producers' partitions
       | cluster_size | replicas |
       | 1            | 0        |
       | 3            | 1        |
+
+  # After a Kafka topic grows from 2 partitions to 4, an older record of acme waits at partition 0
+  # while beta moves from partition 1 to partition 3. node-2 leads and owns every parametrizer
+  # partition (replicated to node-1), while node-3 owns every window_processor partition
+  # (replicated to node-1). Cutting node-1 and node-3 leaves the claimant's replica unreachable while
+  # the parametrizer still replicates and expires idle branches. Because the claimant's holder_waits
+  # flag is set, beta's holder drops beta locally and waits for a follow-up Replicated forget once
+  # the claimant's replica has beta. Beta stays quiet and expires past TTL before node-1 and node-3
+  # reconnect; once they do, the transition must still retire rather than leaving partition 1
+  # counting beta forever.
+  Scenario: A grown topic's partition change still ends when a moved branch expires before its replica saves it
+    Given Kafka is running
+    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Kafka topic "ended_moved_key_{{test_id}}" exists with 2 partitions
+    When leadership is transferred to node "node-2"
+    And these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-1;
+      CORDON NODE node-3;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( tenant STRING, value I64 );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 20s PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY totals SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'ended_moved_key_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'ended_moved_{{test_id}}' START AT EARLIEST INSTANCES 1
+        MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR open_total FROM readings
+        WIDTH 4 MESSAGES STEP 4 MESSAGES PARAMETRIZED BY by_tenant
+        TO totals SET tenant = FIRST(input.tenant), value = SUM(input.value);
+      CREATE PLACEMENT intake_node FOR inherited_reader REQUIRE NODES WHERE node.name = 'node-2';
+      START;
+      """
+    Then within "60s" node "node-2" eventually reports status containing "kind=window_processor name=open_total unit=partition:1 owner=node-2"
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "ended_moved_key_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","value":10}
+      """
+    And Kafka message is published to topic "ended_moved_key_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","value":10}
+      """
+    Then within "30s" a client of every node sees window "open_total" hold 2 rows
+    When Kafka topic "ended_moved_key_{{test_id}}" partition count is changed to 4
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" contains
+      """
+      partitions: 4
+      external partitions: 4
+      partition epoch: 2
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-2;
+      UNCORDON NODE node-1;
+      UNCORDON NODE node-3;
+      RELOCATE WINDOW PROCESSOR open_total ONTO NODE node-3 IGNORE PREFERENCES;
+      """
+    Then within "60s" node "node-2" eventually reports status containing "kind=window_processor name=open_total unit=partition:3 owner=node-3 replicas=node-1"
+    And within "60s" node "node-2" eventually reports status containing "kind=window_processor name=open_total unit=partition:1 owner=node-3 replicas=node-1"
+    When these Plexus commands are executed on the leader node
+      """
+      UNCORDON NODE node-2;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When application health probes from node "node-1" to node "node-3" fail
+    And application health probes from node "node-3" to node "node-1" fail
+    And gossip exchanges involving node "node-1" are blocked with a "0s" send delay
+    Then within "60s" node "node-1" omits node "node-3" from its live interconnect targets
+    And within "60s" node "node-3" omits node "node-1" from its live interconnect targets
+    # Hold acme's claim on partition 3 so an older record of acme waiting on partition 0 sets
+    # holder_waits on partition 3 before beta settles from partition 1.
+    When the next partition install of window processor "open_total" is held
+    And Kafka message is published to topic "ended_moved_key_{{test_id}}" partition 3
+      """
+      {"tenant":"acme","value":20}
+      """
+    Then within "60s" the partition install of window processor "open_total" reaches its hold
+    When Kafka message is published to topic "ended_moved_key_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","value":30}
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" reports these moves, whatever their owners
+      """
+      window_processor open_total partition 0: held=1 claiming=0 waiting=1 claimed=0
+      """
+    When Kafka message is published to topic "ended_moved_key_{{test_id}}" partition 3
+      """
+      {"tenant":"beta","value":20}
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" reports these moves, whatever their owners
+      """
+      window_processor open_total partition 1: held=1 claiming=0 waiting=0 claimed=0
+      window_processor open_total partition 3: held=0 claiming=1 waiting=1 claimed=1
+      """
+    When the held partition install of window processor "open_total" is released
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" reports these moves, whatever their owners
+      """
+      window_processor open_total partition 3: held=0 claiming=0 waiting=0 claimed=2
+      """
+    # Let both moved branches expire past TTL while the claimant's replica (node-1) is unreachable.
+    Given client "operator" is connected to node "node-2" with cluster seeds
+    Then within "45s" client "operator" sees window "open_total" hold 0 rows
+    When gossip exchanges involving node "node-1" are restored
+    And application health probes from node "node-1" to node "node-3" are restored
+    And application health probes from node "node-3" to node "node-1" are restored
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-2" reports no partition transition

@@ -193,6 +193,12 @@ impl ParametrizerBranchChangesReceiver {
         }
     }
 
+    /// Marks every change recorded so far as seen so [`Self::next_change`] resolves only on
+    /// changes recorded after this call.
+    pub(in crate::runtime) fn mark_seen(&mut self) {
+        self.cursor = self.rx.borrow_and_update().next_seq;
+    }
+
     pub(in crate::runtime) async fn next_change(&mut self) -> ParametrizerBranchChange {
         loop {
             if let Some(change) = self.take_pending() {

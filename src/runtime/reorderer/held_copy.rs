@@ -443,33 +443,6 @@ pub(in crate::runtime) fn report_continued_branches(
     );
 }
 
-/// Report at `info` the `branches` branches of `reorderer` in `domain` that ended although a restore
-/// had brought them back with rows, because their parametrizer partition's list of branches does not
-/// name them.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "one processor restore compares its branches with their partition's list once"
-    )
-)]
-pub(in crate::runtime) fn report_lost_branches(
-    domain: &DomainName,
-    reorderer: &ModelName,
-    branches: usize,
-) {
-    if branches == 0 {
-        return;
-    }
-    info!(
-        domain = domain.as_str(),
-        reorderer = reorderer.as_str(),
-        branches,
-        "reorderer branches ended because their parametrizer's list of branches does not name \
-         them; every row their copies held is lost"
-    );
-}
-
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,
