@@ -41,7 +41,7 @@ use crate::runtime::{
     branch_lru_state::encode_branch_lru_snapshot,
     partition_claims::UnitPartitionTransition,
     partition_holdings::HolderReply,
-    processor_branch_task::run_processor_node_runtime,
+    processor_branch_task::spawn_processor_node_runtime,
     processor_partition_moves::{HolderKeyRequest, HolderStep, OfferedKey},
     test_fixtures::{
         install_committed_test_domain_revision, place_test_units, scheduled_model,
@@ -373,47 +373,37 @@ impl MovingWindowUnits {
             });
     }
 
-    fn start_unit(&self, unit: Unit, input: &RelayBroadcast<RelayRecordBatch>) -> RunningUnit {
+    fn feed(&self) -> ProcessorFeed {
+        ProcessorFeed::divided(
+            &self.runtime,
+            &self.domain,
+            &self.base_fixture.input_relay,
+            4,
+            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
+                self.current_partitions,
+            )),
+        )
+    }
+
+    fn start_unit(&self, unit: Unit, input: &ProcessorFeed) -> RunningUnit {
         let fixture = self.fixture_for(unit);
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let (commands, command_rx) = mpsc::channel(4);
-        let (reads, read_rx) =
-            mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
-        let (course, course_rx) = watch::channel(UnitCourse::RunsOn);
-        let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
-        let (restore_tx, restore) = watch::channel(UnitRestore::Pending);
-        let mut context = ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone());
-        context.course = course_rx;
-        context.tenure = tenure_rx;
-        let task = nervix_primitives::task::spawn(run_processor_node_runtime(
+        let (shutdown, _) = watch::channel(false);
+        let context = ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone());
+        let mut scheduled = spawn_processor_node_runtime(
             context,
+            &shutdown,
             fixture.template.clone(),
-            vec![(
-                fixture.input_relay.clone(),
-                RelayRuntimeFanIn::new(input.new_receiver()),
-            )],
-            shutdown_rx,
-            ProcessorNodeChannels {
-                commands: command_rx,
-                reads: read_rx,
-                claim_reports: Some(commands.clone()),
-                restore: restore_tx,
-            },
-            Vec::new(),
+            vec![input.input(&fixture.template.owner)],
             NEVER,
-        ));
+        );
         let owner = fixture.template.owner.clone();
-        let placeholder = nervix_primitives::task::spawn(async {});
-        let scheduled = ScheduledNodeTask {
-            commands: commands.clone(),
-            reads,
-            restore: restore.clone(),
-            change_turn: crate::runtime::state_change::ChangeTurn::of_new_task(),
-            claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
-            course: course.clone(),
-            tenure,
-            task: placeholder,
-        };
+        let commands = scheduled.commands.clone();
+        let course = scheduled.course.clone();
+        let restore = scheduled.restore.clone();
+        let task = std::mem::replace(
+            &mut scheduled.task,
+            nervix_primitives::task::spawn(async {}),
+        );
         self.runtime
             .inner
             .executions
@@ -509,12 +499,11 @@ impl MovingWindowUnits {
             .assured("the window snapshot encodes")
     }
 
-    async fn take_results(&mut self) -> Vec<(Option<BranchKey>, RuntimeValue)> {
+    fn take_results(&mut self) -> Vec<(Option<BranchKey>, RuntimeValue)> {
         self.output
             .take()
             .assured("the fixture takes results once")
             .close_by_branch()
-            .await
     }
 }
 
@@ -547,7 +536,7 @@ async fn a_frozen_holders_release_suppresses_a_due_timer_and_preserves_its_captu
             ],
         )
         .await;
-    let holder_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let holder_input = cluster.feed();
     let mut holder = cluster.start_unit(HOLDER, &holder_input);
     holder.wait_restored().await;
 
@@ -576,7 +565,7 @@ async fn a_frozen_holders_release_suppresses_a_due_timer_and_preserves_its_captu
     holder.put_on_course(UnitCourse::HandedOver);
     holder.stop().await;
     cluster.lift_freeze().await;
-    let results = cluster.take_results().await;
+    let results = cluster.take_results();
     assert!(
         results.is_empty(),
         "neither the frozen release nor the handed-over unit may emit a due result: {results:?}"
@@ -612,7 +601,7 @@ async fn a_called_off_move_keeps_a_released_key_quiet_and_lets_unclaimed_keys_se
             ],
         )
         .await;
-    let holder_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let holder_input = cluster.feed();
     let mut holder = cluster.start_unit(HOLDER, &holder_input);
     holder.wait_restored().await;
 
@@ -647,7 +636,7 @@ async fn a_called_off_move_keeps_a_released_key_quiet_and_lets_unclaimed_keys_se
     drop(holder.checkpoint().await);
     holder.stop().await;
 
-    let results = cluster.take_results().await;
+    let results = cluster.take_results();
     assert_eq!(
         results,
         vec![(Some(gamma), RuntimeValue::I64(1))],
@@ -661,7 +650,7 @@ async fn a_called_off_move_keeps_a_released_key_quiet_and_lets_unclaimed_keys_se
 async fn a_release_after_a_called_off_move_sends_the_due_result_once() {
     let mut cluster = MovingWindowUnits::open(opened_at());
     let beta = tenant("beta");
-    let claimant_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let claimant_input = cluster.feed();
     let mut claimant = cluster.start_unit(CLAIMANT, &claimant_input);
     claimant.wait_restored().await;
     cluster.holder_partition.replace(1, [(beta.clone(), 3)]);
@@ -676,7 +665,7 @@ async fn a_release_after_a_called_off_move_sends_the_due_result_once() {
             }],
         )
         .await;
-    let holder_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let holder_input = cluster.feed();
     let mut holder = cluster.start_unit(HOLDER, &holder_input);
     holder.wait_restored().await;
 
@@ -699,7 +688,7 @@ async fn a_release_after_a_called_off_move_sends_the_due_result_once() {
     holder.stop().await;
     claimant.stop().await;
 
-    let results = cluster.take_results().await;
+    let results = cluster.take_results();
     assert_eq!(
         results,
         vec![(Some(beta), RuntimeValue::I64(1))],
@@ -733,7 +722,7 @@ async fn a_restored_misplaced_branch_rests_until_claimant_answers_and_stays_quie
             }],
         )
         .await;
-    let claimant_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let claimant_input = cluster.feed();
     let mut claimant = cluster.start_unit(CLAIMANT, &claimant_input);
     claimant.wait_restored().await;
     // Let CLAIMANT emit beta's one due result.
@@ -764,7 +753,7 @@ async fn a_restored_misplaced_branch_rests_until_claimant_answers_and_stays_quie
             ],
         )
         .await;
-    let holder_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let holder_input = cluster.feed();
     let mut holder = cluster.start_unit(HOLDER, &holder_input);
     holder.wait_restored().await;
 
@@ -801,7 +790,7 @@ async fn a_restored_misplaced_branch_rests_until_claimant_answers_and_stays_quie
     holder.stop().await;
     claimant.stop().await;
 
-    let mut results = cluster.take_results().await;
+    let mut results = cluster.take_results();
     results.sort_by_key(|(key, _)| key.as_ref().map(|k| k.as_str().to_string()));
     assert_eq!(
         results,
@@ -838,7 +827,7 @@ async fn a_restored_misplaced_branch_wakes_on_holdings_change_when_an_in_flight_
         .node_tasks
         .insert(cluster.unit_ref(HOLDER), intercept_scheduled);
 
-    let claimant_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let claimant_input = cluster.feed();
     let mut claimant = cluster.start_unit(CLAIMANT, &claimant_input);
     claimant.wait_restored().await;
     let (offer_reply, offer_done) = oneshot::channel();
@@ -872,7 +861,7 @@ async fn a_restored_misplaced_branch_wakes_on_holdings_change_when_an_in_flight_
             }],
         )
         .await;
-    let holder_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let holder_input = cluster.feed();
     let mut holder = cluster.start_unit(HOLDER, &holder_input);
     holder.wait_restored().await;
     let holder_fixture = cluster.fixture_for(HOLDER);
@@ -934,7 +923,7 @@ async fn a_restored_misplaced_branch_wakes_on_holdings_change_when_an_in_flight_
     holder.stop().await;
     claimant.stop().await;
 
-    let results = cluster.take_results().await;
+    let results = cluster.take_results();
     assert_eq!(
         results,
         vec![(Some(zeta), RuntimeValue::I64(1))],
@@ -979,8 +968,8 @@ mod shuttle_checks {
             )
             .await;
 
-        let holder_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-        let claimant_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let holder_input = cluster.feed();
+        let claimant_input = cluster.feed();
         let mut holder = cluster.start_unit(shuttle_holder, &holder_input);
         let mut claimant = cluster.start_unit(shuttle_claimant, &claimant_input);
         holder.wait_restored().await;
@@ -1021,10 +1010,7 @@ mod shuttle_checks {
                 claimed_incarnation, incarnation,
                 "both partitions follow the same branch incarnation"
             );
-            claimant_input
-                .broadcast(claim_batch)
-                .await
-                .assured("the claim input queues");
+            claimant_input.publish(claim_batch).await;
             let outcome = completion.wait().await;
             assert_eq!(outcome, AckOutcome::Ack, "the claimed key's input succeeds");
             claimant_input
@@ -1069,7 +1055,7 @@ mod shuttle_checks {
             .publish(captured_lifecycle);
         cluster.lift_freeze().await;
 
-        let next_holder_input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let next_holder_input = cluster.feed();
         let mut next_holder = cluster.start_unit(shuttle_holder, &next_holder_input);
         next_holder.wait_restored().await;
 
@@ -1082,7 +1068,7 @@ mod shuttle_checks {
         next_holder.stop().await;
         claimant.stop().await;
 
-        let results = cluster.take_results().await;
+        let results = cluster.take_results();
         assert_eq!(
             results.len(),
             1,

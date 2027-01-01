@@ -120,7 +120,7 @@ impl RelaySender {
             ack_timing: timing,
             decoded_bytes: 0,
             delivery: self.slot.next_delivery_with_policy(timing),
-            route: self.route,
+            route: self.route.clone(),
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,
@@ -236,7 +236,11 @@ impl RestartingReceiver {
             sender: RelaySender {
                 dispatcher,
                 receiver: named("node-2"),
-                route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+                route: RelayPayloadRoute::Routed(Box::new(nervix_interconnect::RoutedRelayBatch {
+                    first: RelayMessagePosition::new([1; 16], 0),
+                    readers: Vec::new(),
+                    sessions: nervix_interconnect::RoutedSessions::Served,
+                })),
                 slot: Arc::new(RelayOutboundSlot::new()),
             },
         };
@@ -1145,9 +1149,16 @@ async fn a_leaving_owner_gives_up_a_receiver_that_does_not_come_back(
 #[rstest::rstest]
 #[case::an_owner_that_stays(
     false,
-    RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0))
+    RelayPayloadRoute::Routed(Box::new(nervix_interconnect::RoutedRelayBatch {
+        first: RelayMessagePosition::new([1; 16], 0),
+        readers: Vec::new(),
+        sessions: nervix_interconnect::RoutedSessions::Served,
+    }))
 )]
-#[case::a_subscription(true, RelayPayloadRoute::SubscriptionFanout)]
+#[case::a_subscription(
+    true,
+    RelayPayloadRoute::SubscriptionFanout(nervix_interconnect::SessionHandOver::Awaited)
+)]
 #[nervix_primitives::test]
 async fn any_other_delivery_ends_with_a_receiver_that_seems_gone(
     #[case] owner_leaves: bool,

@@ -29,7 +29,7 @@ use crate::{
         install_unpaced_test_domain, junction_branch_template, named,
         processor_branch_events::BranchCommands,
         processor_branch_task::{
-            BranchTaskChannels, PreparedProcessorBranch, ProcessorBranchCommand,
+            BranchIntake, BranchTaskChannels, PreparedProcessorBranch, ProcessorBranchCommand,
             ProcessorBranchLifetime, ProcessorBranchRunIdentity, ProcessorSnapshotTask,
             run_processor_branch_task,
         },
@@ -485,7 +485,11 @@ async fn a_branch_asked_right_after_its_move_was_given_up_publishes_its_rows() {
         incarnation: LIFETIME,
         claimed_copy: None,
     };
-    let (_input, input_rx) = mpsc::channel(1);
+    let clock = node
+        .runtime
+        .bind_domain_clock(&node.domain)
+        .expect("the test domain has a clock");
+    let intake = BranchIntake::new(clock, LIFETIME, counters.clone());
     let (commands, command_rx) = mpsc::channel(1);
     let (requests, request_rx) = mpsc::channel(1);
     let (shutdown_tx, _) = watch::channel(false);
@@ -501,7 +505,7 @@ async fn a_branch_asked_right_after_its_move_was_given_up_publishes_its_rows() {
         identity,
         branch,
         BranchTaskChannels {
-            input: input_rx,
+            intake,
             commands: taken,
             claim_rest: None,
         },

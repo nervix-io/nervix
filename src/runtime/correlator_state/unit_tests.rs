@@ -31,22 +31,24 @@ use tempfile::TempDir;
 
 use super::{
     ReplicatedCorrelatorState,
-    cases::{Correlator, SETTLE_ORDERS, UNPAID, copy_of},
+    cases::{Correlator, SETTLE_ORDERS, copy_of},
 };
 use crate::{
     runtime::{
         BranchKey, BranchStateReadError, BranchTemplate, DomainRoutingSnapshot,
         ProcessorNodeCommand, ProcessorRuntimeContext, ProcessorUnitRead, RelayBoundaryFanout,
-        RelayBoundaryServices, RelayBroadcast, RelayOwnerTask, RelayPartitioning, RelayRecordBatch,
-        RelayRuntimeFanIn, Runtime, RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
-        RuntimeStatePlacement, RuntimeStateStore, TaskStopWait, UnitRestore, branch_lru_placement,
-        encode_branch_lru_snapshot,
+        RelayBoundaryServices, RelayPartitioning, RelayRuntimeFanIn, Runtime, RuntimeEnvironment,
+        RuntimeSettings, RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore, UnitRestore,
+        branch_lru_placement, encode_branch_lru_snapshot,
         parametrizer_partition::TestBranchPartition,
-        processor_branch_task::{ProcessorNodeChannels, run_processor_node_runtime},
+        processor_branch_task::{ProcessorNodeChannels, ProcessorUnitStart, run_processor_unit},
+        processor_parts::ProcessorParts,
+        relay_boundary::RemoteRuntimeConsumers,
         test_fixtures::{
             batch_value, domain, end_test_domain_stop, install_test_domain_execution,
-            install_unpaced_test_domain, named, nonzero_capacity, publish_state_identity,
-            row_value, string_branch_key, tenant_parametrizer, unpaced_domain_state,
+            install_unpaced_test_domain, named, nonzero_capacity, processor_feed::ProcessorFeed,
+            publish_state_identity, row_value, string_branch_key, tenant_parametrizer, test_reader,
+            unpaced_domain_state,
         },
     },
     runtime_ack::AckRootTracker,
@@ -92,9 +94,8 @@ struct TakingOver {
     runtime: Runtime,
     domain: DomainName,
     template: BranchTemplate,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ProcessorFeed,
     unpaid: RelayRuntimeFanIn,
-    unpaid_owner: RelayOwnerTask,
     _directory: TempDir,
 }
 
@@ -141,37 +142,25 @@ impl TakingOver {
             },
         );
 
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(4));
-        let unpaid =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(4));
+        let unpaid = fanout.register_reader(&test_reader("unpaid_reader"), AckMode::Attached);
         let services = Arc::new(RelayBoundaryServices::new(
             fanout,
-            1,
-            0,
-            Vec::new(),
+            &RemoteRuntimeConsumers::default(),
             None,
             RelayPartitioning::Whole,
             Arc::new(AckRootTracker::default()),
         ));
-        let unpaid_owner = runtime
-            .spawn_relay_owner_task(
-                &domain,
-                &named(UNPAID),
-                Unit::SINGLE,
-                services.clone(),
-                None,
-            )
-            .assured("a whole relay has one owner unit");
         let mut template = correlator.template(max_time, services);
         template.parametrizer = Some(named("by_tenant"));
 
+        let input = ProcessorFeed::of_tenants(&runtime, &domain, &named("orders"), 4);
         let server = Self {
             runtime,
             domain,
             template,
-            input: RelayBroadcast::with_capacity(nonzero_capacity(4)),
+            input,
             unpaid,
-            unpaid_owner,
             _directory: directory,
         };
         let received_at = server
@@ -269,11 +258,14 @@ impl TakingOver {
         let (commands, command_rx) = mpsc::channel(1);
         let (reads, read_rx) = mpsc::channel(1);
         let (restore, _restored) = watch::channel(UnitRestore::Pending);
-        let orders = RelayRuntimeFanIn::new(self.input.new_receiver());
-        let task = nervix_primitives::task::spawn(run_processor_node_runtime(
+        let parts = ProcessorParts::new(&self.runtime, &self.domain, &self.template);
+        let task = nervix_primitives::task::spawn(run_processor_unit(
             ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone()),
-            self.template.clone(),
-            vec![(named("orders"), orders)],
+            ProcessorUnitStart {
+                template: self.template.clone(),
+                parts,
+            },
+            vec![self.input.input(&self.template.owner)],
             shutdown_rx,
             ProcessorNodeChannels {
                 commands: command_rx,
@@ -336,12 +328,7 @@ impl TakingOver {
         .assured("a branch that ended takes its copy back");
     }
 
-    async fn stop(self) {
-        self.unpaid_owner
-            .stop(TaskStopWait::Finish { report_after: WAIT })
-            .await
-            .assured("the owner of the relay of unpaid orders stops");
-    }
+    async fn stop(self) {}
 }
 
 impl RunningUnit {

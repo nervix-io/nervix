@@ -3,13 +3,14 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** A claimant unit's catalog of the keys other units hold for it, the input it parks
-//!   for a key while that key is unresolved or claimed, the bound on that parked input, which
-//!   claims are in flight and what a failed step waits for before it is taken again; the requests
-//!   a claimant sends to the owner of a holding unit (a release, a forget, a catalog page), which
-//!   interconnect request carries each, which keys one forget names, that a forget is asked for
-//!   only while the claimant's replicas have those keys, a holder's question whether its claimant
-//!   has a key, and how each request fails; and naming where a claimed key's state came from.
+//! - **Owns.** A claimant unit's catalog of the keys other units hold for it, what it parks for a
+//!   key while that key is unresolved or claimed (the key's input itself, or a mark that the input
+//!   waits elsewhere), the bound on what it parks, which claims are in flight and what a failed step
+//!   waits for before it is taken again; the requests a claimant sends to the owner of a holding
+//!   unit (a release, a forget, a catalog page), which interconnect request carries each, which keys
+//!   one forget names, that a forget is asked for only while the claimant's replicas have those
+//!   keys, a holder's question whether its claimant has a key, and how each request fails; and
+//!   naming where a claimed key's state came from.
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
 //!   carries, where the copies of a key lie, the installed revision's unit owners, the owners the
 //!   installed partition services name, which of these owners are lost, where a released copy
@@ -455,9 +456,13 @@ impl ReadCatalog {
     }
 }
 
-/// The input one claimant unit parks for the keys it is resolving or claiming, bounded by a count
-/// of parked inputs: once the bound is reached the unit stops taking input, so its relays hold the
-/// rest back, until a resolution releases what it parked.
+/// What one claimant unit parks for the keys it is resolving or claiming, bounded by a count of
+/// parked inputs.
+///
+/// A materialized relay's unit parks the batches themselves. Once the bound is reached it stops
+/// taking input, so its relay holds the rest back, until a resolution releases what it parked. A
+/// processor's unit parks one mark for each key, and the key's batches stay unread in the unit's
+/// relays. Once the bound is reached it looks for no further key, until a resolution releases one.
 ///
 /// Input of a key that is still being resolved or claimed fills `capacity`. A claimant can keep the
 /// input of a key parked for a moment after its claim installed the key's state, until it has
@@ -841,7 +846,9 @@ impl<I> PartitionClaimant<I> {
         }
     }
 
-    /// Parks a further input of `key`, whose claim installed its state, behind those that wait.
+    /// Parks an input of `key`, whose claim installed the key's state before any input of it came,
+    /// as the claim of an offered key can. It waits only until the unit has recorded that, so it
+    /// takes no place of input whose key is still being resolved or claimed.
     pub(super) fn park_installed(&mut self, key: BranchKey, input: I) {
         self.park(key, input);
         self.installed_inputs = self

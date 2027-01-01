@@ -125,7 +125,11 @@ impl NodeDrop {
         &mut self,
         interaction: &mut RelayInteraction<C>,
     ) {
-        interaction.release_held_input_as_done(self.kind, &mut self.released);
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a drop ends a node's relay interaction once and releases held input",
+            interaction.release_held_input_as_done(self.kind, &mut self.released)
+        );
     }
 
     /// What the drop released as done, which the node's task answers it with.

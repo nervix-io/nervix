@@ -88,7 +88,7 @@ impl StoringNode {
 struct StoredHolder {
     runtime: Runtime,
     domain: DomainName,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ReadersOnlyRelay,
     read: MaterializedRelayStateRead,
     subject: PartitionClaimSubject,
     schema: Arc<CompiledSchema>,
@@ -431,11 +431,7 @@ async fn a_materialized_holder_confirms_its_forgets_once_a_save_they_share_left_
         AckSet::empty(),
     )
     .assured("the new tenant's row builds");
-    holder
-        .input
-        .broadcast(first_row)
-        .await
-        .assured("the holder takes input while its save waits");
+    holder.input.publish(first_row).await;
     holder.until(|rows| rows.holds_row(&tenant("gimel"))).await;
     let absent = PartitionTransitionRequest::Release {
         subject: holder.subject.clone(),

@@ -43,7 +43,7 @@ use super::{
         partition_key_handover::{DemandedKey, KeyHandover},
         processor_parts::ProcessorParts,
     },
-    ClaimProgress, ProcessorBranchInput, ProcessorPartitionMoves, TakenOffer,
+    ClaimProgress, InputWaits, ProcessorPartitionMoves, TakenOffer,
 };
 
 impl ProcessorPartitionMoves {
@@ -192,22 +192,12 @@ impl ProcessorPartitionMoves {
         }
     }
 
-    /// Whether `key` or any parked input in `inputs` confirms an inherited key in this unit's
+    /// Whether `key` or any waiting key mark in `inputs` confirms an inherited key in this unit's
     /// current epoch.
-    pub(super) fn confirms_located(
-        &self,
-        key: &BranchKey,
-        inputs: &VecDeque<ProcessorBranchInput>,
-    ) -> bool {
+    pub(super) fn confirms_located(&self, key: &BranchKey, inputs: &VecDeque<InputWaits>) -> bool {
         !self.transition.needs_key_lookup()
             || key.is_of_epoch(self.transition.epoch)
-            || inputs.iter().any(|input| {
-                input
-                    .batch
-                    .key
-                    .as_ref()
-                    .is_some_and(|key| key.is_of_epoch(self.transition.epoch))
-            })
+            || inputs.iter().any(|input| input.confirms_epoch)
     }
 
     /// Whether the branch of `key` in `slot` stays in this unit although `claimant` takes `step`

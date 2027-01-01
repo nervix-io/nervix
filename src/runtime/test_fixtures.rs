@@ -23,8 +23,11 @@ use std::{
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
 pub(super) mod counting_guest;
+pub(super) mod delivering_nodes;
+pub(super) mod held_branch;
 pub(super) mod node_worker_stack;
 mod owner_questions;
+pub(super) mod processor_feed;
 pub(super) mod receiver_run;
 // The tests that change a running domain also fail and pause its swaps through the swap fault
 // injection, which only a test build carries.
@@ -40,6 +43,7 @@ use ahash::HashMap;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
+use nervix_interconnect::{RelayMessagePosition, RoutedReader, RoutedRelayBatch, RoutedSessions};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIdentity,
     ClusterNodeIncarnation, ClusterNodeName, CreateParametrizer, CreateSchema, DomainConfig,
@@ -65,13 +69,14 @@ pub(super) use self::{
 };
 use super::{
     branch_work::ViewGeneration,
+    relay_sending::{Entering, Entrance, NotEntered, Reached, Sender},
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
     *,
 };
 use crate::{
     registry::EntrypointPlans,
-    runtime_ack::AckSet,
+    runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
     },
@@ -119,20 +124,6 @@ pub(super) fn scheduled_unit(
         tenure,
         task,
     }
-}
-
-/// The course of a unit that runs on for good, for a test that dispatches a unit's input without the
-/// unit's handle: nothing publishes on it, so a branch reads `RunsOn` and stops watching.
-pub(super) fn course_that_runs_on() -> watch::Receiver<UnitCourse> {
-    let (_unit, course) = watch::channel(UnitCourse::RunsOn);
-    course
-}
-
-/// The tenure of a unit that nobody asks to hand over, for a test that dispatches a unit's input
-/// without the unit's handle.
-pub(super) fn staying_unit() -> watch::Receiver<UnitTenure> {
-    let (_unit, tenure) = watch::channel(UnitTenure::Stays);
-    tenure
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -539,16 +530,84 @@ pub(super) fn parametrizer_model(schema: &str, relay: &str, _fields: &[&str]) ->
     }
 }
 
+/// The services of a relay outside any branch that no other node reads.
 pub(super) fn test_relay_boundary_services() -> Arc<super::RelayBoundaryServices> {
+    test_services_of(super::RelayBoundaryFanout::unparametrized_with_capacity(
+        STUPID_CHANNEL_CAPACITY_REMOVE_ME,
+    ))
+}
+
+/// The services of `fanout`'s relay, which is one unit and which no other node reads.
+pub(super) fn test_services_of(
+    fanout: super::RelayBoundaryFanout,
+) -> Arc<super::RelayBoundaryServices> {
+    test_partitioned_services_of(fanout, RelayPartitioning::Whole)
+}
+
+/// The services of `fanout`'s relay divided as `partitioning` says, which no other node reads.
+pub(super) fn test_partitioned_services_of(
+    fanout: super::RelayBoundaryFanout,
+    partitioning: RelayPartitioning,
+) -> Arc<super::RelayBoundaryServices> {
     Arc::new(super::RelayBoundaryServices::new(
-        super::RelayBoundaryFanout::direct_with_capacity(STUPID_CHANNEL_CAPACITY_REMOVE_ME),
-        0,
-        0,
-        Vec::new(),
+        fanout,
+        &super::RemoteRuntimeConsumers::default(),
         None,
-        RelayPartitioning::Whole,
+        partitioning,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ))
+}
+
+/// The graph node a test's reader of a relay stands for.
+pub(super) fn test_reader(name: &str) -> NodeRef {
+    NodeRef::new(ModelKind::Junction, named::<ModelName>(name))
+}
+
+/// A batch that the owner of a relay on another node routed to readers of the relay on this one.
+pub(super) struct RoutedTestBatch<'a> {
+    pub(super) runtime: &'a super::Runtime,
+    pub(super) domain: &'a DomainName,
+    pub(super) relay: &'a RelayName,
+    pub(super) services: &'a super::RelayBoundaryServices,
+    pub(super) batch: &'a super::RelayRecordBatch,
+    pub(super) readers: &'a [RoutedReader],
+}
+
+impl RoutedTestBatch<'_> {
+    /// Brings the batch to its readers here, as the delivery that carried it does.
+    pub(super) async fn enter(self) -> Result<Reached, NotEntered> {
+        self.enter_with_sessions(RoutedSessions::Served).await
+    }
+
+    /// Brings the batch to its readers here with explicit session delivery handling.
+    pub(super) async fn enter_with_sessions(
+        self,
+        sessions: RoutedSessions,
+    ) -> Result<Reached, NotEntered> {
+        let part = self
+            .services
+            .bind_part(&self.batch.key, None)
+            .expect("the relay has a part for the batch");
+        let span = RelayMessagePosition::new([1; 16], 0)
+            .span(self.batch.message_count())
+            .expect("a test batch's rows fit behind the first position");
+        let entered = Entrance {
+            runtime: self.runtime,
+            domain: self.domain,
+            relay: self.relay,
+            part: part.part(),
+            batch: self.batch,
+            entering: Entering::Readers {
+                span,
+                readers: self.readers,
+                sessions,
+            },
+            sender: Sender::Producer(None),
+        }
+        .pass(self.services)
+        .await?;
+        Ok(entered.reached)
+    }
 }
 
 /// Attaches `runtime` to a cluster of one node on loopback, named `node_id`, the way a starting
@@ -1796,7 +1855,7 @@ fn install_test_execution(
             reingestor_tasks: HashMap::default(),
             placement_tasks: HashMap::default(),
             relay_state_tasks: BTreeMap::default(),
-            relay_owner_tasks: BTreeMap::default(),
+            relay_unit_owners: BTreeMap::default(),
             tasks: Vec::new(),
         },
     );
@@ -1814,6 +1873,15 @@ impl FreezingMove {
     /// Freezes `unit` on `runtime`'s node once the unit has no work left. A unit that still has
     /// some stays as it is, and its move would look again once that work ended.
     pub(super) fn begin(runtime: &Runtime, unit: &DomainNodeUnitRef) -> Option<Self> {
+        Self::begin_closing(runtime, unit, &[])
+    }
+
+    /// The same for a move whose hold closed `relays`, which also waits for what they hold.
+    pub(super) fn begin_closing(
+        runtime: &Runtime,
+        unit: &DomainNodeUnitRef,
+        relays: &[RelayName],
+    ) -> Option<Self> {
         let coordination = nervix_models::GateOperation::Coordination(CoordinationIdentity::new(
             named("coordinator"),
             1,
@@ -1823,7 +1891,7 @@ impl FreezingMove {
         let drained = runtime.freeze_drained_ownership_handoff(
             &coordination,
             &unit.entity.domain,
-            &[],
+            relays,
             &EntityGateTargets::Units(vec![member]),
             nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
         );
@@ -2068,26 +2136,52 @@ pub(super) fn junction_branch_template(
 }
 
 pub(super) fn quiesce_test_batch() -> super::RelayRecordBatch {
-    super::RelayRecordBatch::single(
-        test_schema(&[("value", ParseAsType::I64)]),
-        None,
-        test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
-        AckSet::empty(),
-    )
-    .expect("quiesce test batch should build")
+    valued_batch(None, 1, AckSet::empty())
 }
 
-/// A relay of `domain` on `runtime` that takes in what other nodes forward to its consumers here.
+/// A batch of one row that carries `value`, belongs to the branch `key` and is acknowledged through
+/// `acks`.
+pub(super) fn valued_batch(
+    key: Option<BranchKey>,
+    value: i64,
+    acks: AckSet,
+) -> super::RelayRecordBatch {
+    super::RelayRecordBatch::single(
+        test_schema(&[("value", ParseAsType::I64)]),
+        key,
+        test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
+        acks,
+    )
+    .expect("a one-row relay batch builds")
+}
+
+/// The value of the row that [`valued_batch`] put into `batch`.
+pub(super) fn value_of(batch: &super::RelayRecordBatch) -> i64 {
+    let row = batch
+        .runtime_row(0)
+        .expect("the batch carries the row its test built it with");
+    match row_value(&row, "value") {
+        Some(RuntimeValue::I64(value)) => value,
+        other => panic!("the batch carries an I64 value, not {other:?}"),
+    }
+}
+
+/// What the source of a batch learns within five seconds.
+pub(super) async fn source_answer(completion: AckCompletion) -> AckOutcome {
+    timeout(Duration::from_secs(5), completion.wait())
+        .await
+        .expect("every share of the batch is answered")
+}
+
+/// A relay of `domain` on `runtime` that takes in what other nodes forward to its readers here.
 pub(super) fn receiving_relay(
     runtime: &Runtime,
     domain: &DomainName,
     relay: &RelayName,
 ) -> Arc<RelayBoundaryServices> {
     let services = Arc::new(RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
-        0,
-        0,
-        Vec::new(),
+        RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
+        &RemoteRuntimeConsumers::default(),
         None,
         RelayPartitioning::Whole,
         runtime.domain_ack_root_tracker(domain),
@@ -2112,11 +2206,12 @@ pub(super) fn receiving_relay(
     services
 }
 
-/// One row that `node-a` forwarded to the consumers `relay` has here, and waits for.
+/// One row that `node-a` forwarded to `reader`, which reads `relay` attached here, and waits for.
 pub(super) async fn forwarded_row(
     runtime: &Runtime,
     domain: &DomainName,
     relay: &RelayName,
+    reader: &NodeRef,
 ) -> RelayPayload {
     let batch_ipc = quiesce_test_batch()
         .batch
@@ -2130,7 +2225,14 @@ pub(super) async fn forwarded_row(
             channel_incarnation: [1; 16],
             sequence: 0,
         },
-        route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+        route: RelayPayloadRoute::Routed(Box::new(RoutedRelayBatch {
+            first: RelayMessagePosition::new([1; 16], 0),
+            readers: vec![RoutedReader {
+                node: reader.clone(),
+                mode: AckMode::Attached,
+            }],
+            sessions: RoutedSessions::ReadAlong,
+        })),
         domain: domain.clone(),
         relay: relay.clone(),
         unit: Unit::SINGLE,
@@ -2777,29 +2879,32 @@ pub(crate) async fn let_the_raced_work_go_on() {
 }
 
 /// Relays a test builds on its own, whose content counts in held memory no node shows.
-impl super::relay_boundary::RelayConsumerFanout {
-    /// A fan-out of `capacity` owner places.
-    #[cfg(any(feature = "shuttle", feature = "loom"))]
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::new(capacity, &super::relay_boundary::test_held_memory())
-    }
-}
-
-impl super::relay_boundary::BranchCollapseNode {
-    /// A branch-collapsing node of `capacity` owner places.
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::new(capacity, &super::relay_boundary::test_held_memory())
-    }
-}
-
 impl super::RelayBoundaryFanout {
-    /// A direct fan-out of `capacity` owner places.
-    pub(super) fn direct_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::direct(capacity, &super::relay_boundary::test_held_memory())
+    /// A relay outside any branch, with `capacity` places.
+    pub(super) fn unparametrized_with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::unparametrized(capacity, &super::relay_boundary::test_held_memory())
     }
 
-    /// A branch-collapsing fan-out of `capacity` owner places.
-    pub(super) fn branch_collapse_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::branch_collapse(capacity, &super::relay_boundary::test_held_memory())
+    /// A relay with `capacity` places for every branch of `parametrizer`, whose partitions
+    /// `runtime` has installed.
+    pub(super) fn parametrized_with_capacity(
+        runtime: &super::Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        relay: &RelayName,
+        capacity: NonZeroUsize,
+    ) -> Self {
+        Self::parametrized(
+            capacity,
+            &super::relay_boundary::test_held_memory(),
+            super::BranchesOwner::new(runtime, domain, parametrizer, relay),
+        )
+    }
+}
+
+impl super::RelayBoundaryServices {
+    /// A session subscription of this relay, whatever its definition says.
+    pub(super) fn subscription_receiver(&self) -> super::RelaySubscriptionReceiver {
+        self.fanout.subscriptions().attach_undeclared()
     }
 }

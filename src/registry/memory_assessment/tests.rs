@@ -368,7 +368,7 @@ fn a_node_without_partitions_yet_is_shown_with_its_total_and_no_server() {
             },
             AwaitingMemory {
                 node: node(ModelKind::Relay, "incoming"),
-                planned: PlannedMemory::AtLeast(MIB),
+                planned: PlannedMemory::Exactly(3_000 * MIB),
                 basis: PlanBasis::Maximum,
             },
         ]

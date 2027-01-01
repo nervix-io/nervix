@@ -38,7 +38,7 @@ struct RestartedClaimant {
     partition: TestBranchPartition,
     /// The other partitions, the holder's among them. Their owner is never there.
     others: BTreeMap<Unit, TestBranchPartition>,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ProcessorFeed,
 }
 
 impl RestartedClaimant {
@@ -55,12 +55,13 @@ impl RestartedClaimant {
         let partition = unit.follow_partition_of(owner.node.clone());
         partition.replace(1, lifetimes_of(listed));
         let others = unit.follow_other_partitions(&named("node-3"));
+        let input = unit.feed();
         Self {
             unit,
             owner,
             partition,
             others,
-            input: RelayBroadcast::with_capacity(nonzero_capacity(4)),
+            input,
         }
     }
 

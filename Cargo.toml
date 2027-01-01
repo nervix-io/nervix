@@ -62,6 +62,7 @@ loom = [
   "nervix-model-harness/loom",
   "nervix-primitives/loom",
   "nervix-rate-limit/loom",
+  "nervix-relay-channel/loom",
 ]
 # Selects Shuttle's primitives for the whole graph through nervix-primitives. Sockets and the edge
 # I/O modules remain Tokio's real implementations, outside every model.
@@ -101,6 +102,7 @@ shuttle = [
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
   "nervix-rate-limit/shuttle",
+  "nervix-relay-channel/shuttle",
   "nervix-staging-room/shuttle",
   "nervix-wasm/shuttle",
 ]
@@ -239,6 +241,7 @@ nervix-plexus = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-rate-limit = { workspace = true }
 nervix-recovery = { workspace = true }
+nervix-relay-channel = { workspace = true }
 nervix-relay-slicing = { workspace = true }
 nervix-revision-installation = { workspace = true }
 nervix-roto = { workspace = true }
@@ -857,6 +860,7 @@ nervix-primitives = { package = "nervix-primitives", path = "crates/primitives" 
 nervix-primitives-macros = { package = "nervix-primitives-macros", path = "crates/primitives/macros" }
 nervix-rate-limit = { package = "nervix-rate-limit", path = "crates/rate-limit" }
 nervix-recovery = { package = "nervix-recovery", path = "crates/recovery" }
+nervix-relay-channel = { package = "nervix-relay-channel", path = "crates/relay-channel" }
 nervix-relay-slicing = { package = "nervix-relay-slicing", path = "crates/relay-slicing" }
 nervix-revision-installation = { package = "nervix-revision-installation", path = "crates/revision-installation" }
 nervix-roto = { package = "nervix-roto", path = "crates/nervix-roto" }

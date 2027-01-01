@@ -93,7 +93,6 @@ impl RuntimeIngestorHost {
     pub(super) async fn admit_and_take_in_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         self.pause_before_intake_if_armed().await;
         let in_hand = self.count_in_hand();
@@ -110,9 +109,7 @@ impl RuntimeIngestorHost {
                     .change_context(IngestorIntakeError::RateLimit)?
             }
             None => {
-                return self
-                    .take_in_unacknowledged(messages, maintenance, in_hand)
-                    .await;
+                return self.take_in_unacknowledged(messages, in_hand).await;
             }
         };
         let mut run = Vec::with_capacity(messages.len());
@@ -128,7 +125,7 @@ impl RuntimeIngestorHost {
         if run.is_empty() {
             return Ok(());
         }
-        self.take_in_unacknowledged(run, maintenance, in_hand).await
+        self.take_in_unacknowledged(run, in_hand).await
     }
 
     /// Takes in a batch as [`IngestorLoopServices::intake_acknowledged`] does, each payload once
@@ -136,7 +133,6 @@ impl RuntimeIngestorHost {
     pub(super) async fn admit_and_take_in_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
         self.pause_before_intake_if_armed().await;
         let in_hand = self.count_in_hand();
@@ -153,9 +149,7 @@ impl RuntimeIngestorHost {
                     .change_context(IngestorIntakeError::RateLimit)?
             }
             None => {
-                let acknowledgement = self
-                    .take_in_acknowledged(messages, maintenance, in_hand)
-                    .await?;
+                let acknowledgement = self.take_in_acknowledged(messages, in_hand).await?;
                 return Ok(IngestorBatchAcknowledgement::new(acknowledgement));
             }
         };
@@ -171,7 +165,7 @@ impl RuntimeIngestorHost {
             }
         }
         if !run.is_empty() {
-            let taken = self.take_in_acknowledged(run, maintenance, in_hand).await?;
+            let taken = self.take_in_acknowledged(run, in_hand).await?;
             join_run(&mut acknowledgement, taken);
         }
         let acknowledgement = match acknowledgement {
@@ -186,7 +180,6 @@ impl RuntimeIngestorHost {
     pub(super) async fn admit_and_take_in_unacknowledged_splitting(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorRateLimitSplit> {
         self.pause_before_intake_if_armed().await;
         let in_hand = self.count_in_hand();
@@ -205,8 +198,7 @@ impl RuntimeIngestorHost {
                     .change_context(IngestorIntakeError::RateLimit)?
             }
             None => {
-                self.take_in_unacknowledged(messages, maintenance, in_hand)
-                    .await?;
+                self.take_in_unacknowledged(messages, in_hand).await?;
                 return Ok(IngestorRateLimitSplit {
                     consumed: total,
                     pause_until: None,
@@ -241,8 +233,7 @@ impl RuntimeIngestorHost {
             run.push(message);
         }
         if !run.is_empty() {
-            self.take_in_unacknowledged(run, maintenance, in_hand)
-                .await?;
+            self.take_in_unacknowledged(run, in_hand).await?;
         }
         Ok(IngestorRateLimitSplit {
             consumed,
@@ -255,7 +246,6 @@ impl RuntimeIngestorHost {
     pub(super) async fn admit_and_take_in_acknowledged_splitting(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<SplitAcknowledgedIntake> {
         self.pause_before_intake_if_armed().await;
         let in_hand = self.count_in_hand();
@@ -274,9 +264,7 @@ impl RuntimeIngestorHost {
                     .change_context(IngestorIntakeError::RateLimit)?
             }
             None => {
-                let acknowledgement = self
-                    .take_in_acknowledged(messages, maintenance, in_hand)
-                    .await?;
+                let acknowledgement = self.take_in_acknowledged(messages, in_hand).await?;
                 return Ok(SplitAcknowledgedIntake {
                     split: IngestorRateLimitSplit {
                         consumed: total,
@@ -324,7 +312,7 @@ impl RuntimeIngestorHost {
             run.push(message);
         }
         if !run.is_empty() {
-            let taken = self.take_in_acknowledged(run, maintenance, in_hand).await?;
+            let taken = self.take_in_acknowledged(run, in_hand).await?;
             join_run(&mut acknowledgement, taken);
         }
         let acknowledgement = match acknowledgement {
@@ -346,7 +334,6 @@ impl RuntimeIngestorHost {
     pub(super) async fn admit_and_take_in_individual_splitting(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        mut maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<SplitIndividualIntake> {
         self.pause_before_intake_if_armed().await;
         let total = messages.len();
@@ -414,14 +401,7 @@ impl RuntimeIngestorHost {
                 continue;
             }
             let in_hand = self.count_in_hand();
-            match self
-                .take_in_acknowledged(
-                    vec![message],
-                    reborrow_maintenance(&mut maintenance),
-                    in_hand,
-                )
-                .await
-            {
+            match self.take_in_acknowledged(vec![message], in_hand).await {
                 Ok(acknowledgement) => outcomes.push(IndividualIntakeOutcome::Acknowledged(
                     IngestorBatchAcknowledgement::new(acknowledgement),
                 )),

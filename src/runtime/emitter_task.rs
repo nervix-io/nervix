@@ -1639,6 +1639,9 @@ impl EmitterTaskLoop<'_> {
             // them is the case.
             let retry_holds_records = !self.state.receives_input(self.held_messages.held());
             let holds_input = retry_holds_records || waiting_for_state;
+            let reads_held = self
+                .fault_injection
+                .emitter_reads_are_held(&self.context.domain);
             let refuses_input =
                 holds_input && *domain_stopping.borrow_and_update() != DomainStopping::EveryNode;
             let next = if clock_unreadable {
@@ -1659,7 +1662,8 @@ impl EmitterTaskLoop<'_> {
                     self.state.keepalive.wake(RuntimeWake::never(), false)
                 };
                 futures_util::future::Either::Right(
-                    self.interaction.next_with_input(wake, !refuses_input),
+                    self.interaction
+                        .next_with_input(wake, !reads_held && !refuses_input),
                 )
             } else {
                 // Registered before the wake reads the clock, so a replacement after a failed
@@ -1672,11 +1676,15 @@ impl EmitterTaskLoop<'_> {
                     .keepalive
                     .wake(self.state.wake(self.context), retry_active);
                 futures_util::future::Either::Right(
-                    self.interaction.next_with_input(wake, !refuses_input),
+                    self.interaction
+                        .next_with_input(wake, !reads_held && !refuses_input),
                 )
             };
             let work = nervix_primitives::select! {
                 biased;
+                () = self
+                    .fault_injection
+                    .emitter_reads_change(&self.context.domain, reads_held) => continue,
                 () = self.required_wait.until_ready(), if waiting_for_state && !resting && !self.context.cut_report.keeps_failures() => {
                     if let Some(ending) = self.drain_ready_required_wait(flush_policy_updates).await {
                         break ending;

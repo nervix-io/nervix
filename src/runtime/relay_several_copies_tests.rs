@@ -85,10 +85,7 @@ impl ChangingUnit {
         let batch =
             RelayRecordBatch::single(schema.clone(), Some(zeta(1, third())), row, AckSet::empty())
                 .assured("the record builds");
-        self.input
-            .broadcast(batch)
-            .await
-            .assured("the unit takes the record");
+        self.input.publish(batch).await;
     }
 
     /// Waits until `zeta`'s row in the unit has `value`. A row that takes the place of another

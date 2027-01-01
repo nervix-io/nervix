@@ -6,12 +6,23 @@
 //! - **Must not know.** Whole-node Raft application, Arrow row semantics or runtime ACK shares.
 
 use arch_into::ArchInto as _;
-use nervix_interconnect::{PeerReceiveSettings, RelayMessagePosition, RelayPayloadRoute};
+use nervix_interconnect::{
+    PeerReceiveSettings, RelayMessagePosition, RelayPayloadRoute, RoutedRelayBatch, RoutedSessions,
+};
 use nervix_models::{NodeCapabilities, NodeCapabilityRecord, RemoteAckOutcome, Unit};
 use nervix_relay_slicing::RelaySliceCursor;
 use ubyte::ByteUnit;
 
 use super::*;
+
+/// A routed payload whose first record stands at `first` in the whole batch.
+fn routed_from(first: u64) -> RelayPayloadRoute {
+    RelayPayloadRoute::Routed(Box::new(RoutedRelayBatch {
+        first: RelayMessagePosition::new([1; 16], first),
+        readers: Vec::new(),
+        sessions: RoutedSessions::ReadAlong,
+    }))
+}
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct CurrentReceiveBound;
@@ -171,10 +182,7 @@ fn capability_roll(run: ScenarioRun) -> Result<(), SimulationError> {
                             panic!("relay payload expected");
                         };
                         assert_eq!(payload.delivery.sequence, sequence);
-                        assert_eq!(
-                            payload.route,
-                            RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], first))
-                        );
+                        assert_eq!(payload.route, routed_from(first));
                         assert_eq!(payload.batch_ipc.len(), 4);
                         observed.extend_from_slice(&payload.batch_ipc);
                         assert_eq!(
@@ -244,7 +252,7 @@ fn capability_roll(run: ScenarioRun) -> Result<(), SimulationError> {
                     .await
                     .assured("the restarted peer answers within the host bound");
                     trace.record("client", "replacement receiver answered its bound probe");
-                    let route = RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0));
+                    let route = routed_from(0);
                     let make_payload = |sequence, first: usize, bytes: Vec<u8>| RelayPayload {
                         ack_timing: nervix_models::RemoteAckTiming::default(),
                         decoded_bytes: 0,

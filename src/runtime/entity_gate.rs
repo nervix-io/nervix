@@ -883,13 +883,13 @@ impl Runtime {
         relays
     }
 
-    /// Engages the whole-relay gate of every relay in `relays`, holding back what `hold` names.
+    /// Closes this node's gates before every relay in `relays`, for what `hold` keeps back.
     pub(in crate::runtime) fn engage_entity_gates(
         &self,
         domain: &DomainName,
         relays: &[RelayName],
         lease: EntityGateLease<'_>,
-        hold: RelayDispatchGateHold,
+        hold: RelayHold,
     ) -> EntityGateHold {
         let EntityGateLease { deadline, reason } = lease;
         let mut gates = Vec::with_capacity(relays.len());
@@ -903,8 +903,7 @@ impl Runtime {
             else {
                 continue;
             };
-            let gate = fanout.dispatch_gate();
-            gates.push(Self::engage_relay_gate(gate, deadline, reason, hold));
+            gates.extend(fanout.engage_hold(None, hold, deadline, reason));
         }
         EntityGateHold {
             gates,
@@ -921,28 +920,7 @@ impl Runtime {
         relays: &[RelayName],
         lease: EntityGateLease<'_>,
     ) -> EntityGateHold {
-        let EntityGateLease { deadline, reason } = lease;
-        let mut gates = Vec::with_capacity(relays.len());
-        for relay in relays {
-            let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone());
-            let Some(fanout) = self
-                .inner
-                .relay_boundary_fanouts
-                .get(&key)
-                .map(|fanout| fanout.clone())
-            else {
-                continue;
-            };
-            gates.push(RelayDispatchGateLease::engage_producers(
-                fanout.routed_gate().clone(),
-                deadline,
-                reason,
-            ));
-        }
-        EntityGateHold {
-            gates,
-            branch_gates: Vec::new(),
-        }
+        self.engage_entity_gates(domain, relays, lease, RelayHold::Arrivals)
     }
 
     /// Ownership moves of partition units fence only those input partitions. A logical selection
@@ -953,7 +931,7 @@ impl Runtime {
         relays: &[RelayName],
         targets: &EntityGateTargets,
         lease: EntityGateLease<'_>,
-        hold: RelayDispatchGateHold,
+        hold: RelayHold,
     ) -> EntityGateHold {
         let EntityGateTargets::Units(_) = targets else {
             return self.engage_entity_gates(domain, relays, lease, hold);
@@ -978,18 +956,10 @@ impl Runtime {
             };
             if let Some(selected) = selected {
                 for unit in selected {
-                    let gate = fanout
-                        .unit_dispatch_gate(unit)
-                        .verified("a partition has its own dispatch gate");
-                    gates.push(Self::engage_relay_gate(gate, deadline, reason, hold));
+                    gates.extend(fanout.engage_hold(Some(unit), hold, deadline, reason));
                 }
             } else {
-                gates.push(Self::engage_relay_gate(
-                    fanout.dispatch_gate(),
-                    deadline,
-                    reason,
-                    hold,
-                ));
+                gates.extend(fanout.engage_hold(None, hold, deadline, reason));
             }
         }
         EntityGateHold {
@@ -1006,7 +976,7 @@ impl Runtime {
         kept: &EntityGateScope,
         next: &EntityGateScope,
         lease: EntityGateLease<'_>,
-        hold: RelayDispatchGateHold,
+        hold: RelayHold,
     ) -> EntityGateHold {
         let EntityGateTargets::Units(_) = &next.targets else {
             let added_relays = next
@@ -1040,19 +1010,11 @@ impl Runtime {
                 match next_selected {
                     Some(selected) => {
                         for unit in selected {
-                            let gate = fanout
-                                .unit_dispatch_gate(unit)
-                                .verified("a partition has its own dispatch gate");
-                            gates.push(Self::engage_relay_gate(gate, deadline, reason, hold));
+                            gates.extend(fanout.engage_hold(Some(unit), hold, deadline, reason));
                         }
                     }
                     None => {
-                        gates.push(Self::engage_relay_gate(
-                            fanout.dispatch_gate(),
-                            deadline,
-                            reason,
-                            hold,
-                        ));
+                        gates.extend(fanout.engage_hold(None, hold, deadline, reason));
                     }
                 }
                 continue;
@@ -1066,19 +1028,11 @@ impl Runtime {
             match next_selected {
                 Some(selected) => {
                     for unit in selected.difference(&kept_selected) {
-                        let gate = fanout
-                            .unit_dispatch_gate(*unit)
-                            .verified("a partition has its own dispatch gate");
-                        gates.push(Self::engage_relay_gate(gate, deadline, reason, hold));
+                        gates.extend(fanout.engage_hold(Some(*unit), hold, deadline, reason));
                     }
                 }
                 None => {
-                    gates.push(Self::engage_relay_gate(
-                        fanout.dispatch_gate(),
-                        deadline,
-                        reason,
-                        hold,
-                    ));
+                    gates.extend(fanout.engage_hold(None, hold, deadline, reason));
                 }
             }
         }
@@ -1087,27 +1041,6 @@ impl Runtime {
             branch_gates: Vec::new(),
         }
     }
-
-    fn engage_relay_gate(
-        gate: Arc<RelayDispatchGate>,
-        deadline: Instant,
-        reason: &str,
-        hold: RelayDispatchGateHold,
-    ) -> RelayDispatchGateLease {
-        match hold {
-            RelayDispatchGateHold::Producers => {
-                RelayDispatchGateLease::engage_producers(gate, deadline, reason)
-            }
-            RelayDispatchGateHold::ProducersAndHandOn => {
-                RelayDispatchGateLease::engage(gate, deadline, reason)
-            }
-            // Nothing is on its way through a hold of reads, so it has no fence to bound.
-            RelayDispatchGateHold::StateReads => {
-                RelayDispatchGateLease::engage_state_reads(gate, reason)
-            }
-        }
-    }
-
     fn relay_partition_targets(
         revision: Option<&ExecutionRevision>,
         relay: &RelayName,
@@ -1292,12 +1225,8 @@ impl Runtime {
                 held_for: held_for.clone(),
             }));
         }
-        let mut gates = self.engage_extended_entity_unit_gates(
-            &kept,
-            &scope,
-            lease,
-            RelayDispatchGateHold::Producers,
-        );
+        let mut gates =
+            self.engage_extended_entity_unit_gates(&kept, &scope, lease, RelayHold::Entries);
         if !gates.wait_quiescent().await {
             gates.release();
             return Err(Report::new(EntityGateOperationError::RelayFenceDeadline {
@@ -1460,7 +1389,7 @@ impl Runtime {
                     deadline,
                     reason: &reason,
                 },
-                RelayDispatchGateHold::Producers,
+                RelayHold::Entries,
             ),
             EntityGatePurpose::ModelAlteration | EntityGatePurpose::PartitionChange => self
                 .engage_entity_gates(
@@ -1470,7 +1399,7 @@ impl Runtime {
                         deadline,
                         reason: &reason,
                     },
-                    RelayDispatchGateHold::Producers,
+                    RelayHold::Entries,
                 ),
         };
         if !gates.wait_quiescent().await {

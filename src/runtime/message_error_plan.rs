@@ -396,16 +396,8 @@ mod tests {
     }
 
     fn services() -> Arc<RelayBoundaryServices> {
-        Arc::new(RelayBoundaryServices::new(
-            RelayBoundaryFanout::direct_with_capacity(
-                NonZeroUsize::new(1).expect("nonzero test capacity"),
-            ),
-            0,
-            0,
-            Vec::new(),
-            None,
-            RelayPartitioning::Whole,
-            nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
+        test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
+            NonZeroUsize::new(1).expect("nonzero test capacity"),
         ))
     }
 

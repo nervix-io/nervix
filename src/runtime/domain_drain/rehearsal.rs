@@ -6,7 +6,7 @@
 //!   and the messages their emitters failed to publish.
 //! - **Depends on.** The wait for the planned moves that hold a unit here, the wait for an
 //!   ingestor's older acknowledgement roots, the force flush of single units, the relays' admitted
-//!   and handed-on totals, and the emitters' retries.
+//!   and handed-on totals and what their readers have not taken, and the emitters' retries.
 //! - **Must not know.** Who asks, what the answer decides, or how long the wait may take.
 //!
 //! The drain behind a closed gate reads counts that fall to zero, because nothing new arrives. Here
@@ -76,11 +76,12 @@ impl PublishingEmitter {
 }
 
 impl DomainDrainOwners {
-    /// Resolves once every relay handed on as many batches as it held as this wait began.
+    /// Resolves once every relay handed on what it held as this wait began, and its readers on this
+    /// node took it.
     async fn hand_on_held_batches(&self) {
         let mut relays = FuturesUnordered::new();
         for relay in &self.relays {
-            relays.push(relay.transit().hands_on_what_it_holds());
+            relays.push(relay.finishes_what_it_holds());
         }
         while let Some(()) = relays.next().await {
             nervix_primitives::task::consume_budget().await;

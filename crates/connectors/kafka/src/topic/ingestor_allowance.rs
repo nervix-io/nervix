@@ -1,5 +1,5 @@
 //! Kafka consumer-group control while the host holds an ingestor's reads back: during its read
-//! allowance hold, and while a payload it read waits for a data-path permit.
+//! allowance hold, and while a step of the host, such as an intake or a flush, waits.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The native fetch pauses taken during a hold, their release before the next read,

@@ -821,17 +821,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__relay_boundary__channels__tests__bolero_relay_sequences_preserve_exact_lifetimes_and_order/corpus"
-domain_version = 2
+corpus = "src/runtime/__fuzz__/runtime__relay_part__tests__bolero_a_branchs_batches_reach_a_reader_elsewhere_once_and_in_order/corpus"
+domain_version = 1
 features = []
-id = "relay-channel-lifetimes"
-invariant = "Bounded bind, send, per-partition owner replacement, route replacement, eviction and teardown sequences over two partitions preserve channel identity and order, cancel exactly the replaced partition's or retired handles and bound retained live tables to active branches and destinations."
+id = "relay-part-forwards"
+invariant = "Bounded sequences of sends, deliveries another node takes or gives back, ends and returns of the branch, and moves of its reader give the reader every batch of one sender once and in the order it was sent, number each channel's deliveries without a gap, answer every source, and leave no place taken and no part of an ended branch behind."
 manifest = "Cargo.toml"
-max_input_bytes = 64
+max_input_bytes = 96
 package = "nervix-server"
 random_iterations = 256
-source = "src/runtime/relay_channels_tests.rs"
-test = "runtime::relay_boundary::channels::tests::bolero_relay_sequences_preserve_exact_lifetimes_and_order"
+source = "src/runtime/relay_part_tests.rs"
+test = "runtime::relay_part::tests::bolero_a_branchs_batches_reach_a_reader_elsewhere_once_and_in_order"
 test_target = "lib"
 
 [[target]]
@@ -4272,10 +4272,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__remote_ack_owner__tests__bolero_remote_correlations_preserve_capacity_and_exact_generation_outcomes/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "remote-correlation-lifetimes"
-invariant = "A sequential reference model predicts every record and admission identity and outcome after bounded single/batch/detached registration, admission closure and reclamation, single/bulk admission by one of three receiver runs, Alive and ordered parked/resumed progress, terminal replies, clear, sweeps after a receiver run is replaced or its node leaves membership, admission-bound sweeps, memory refusal and shutdown; a record a live run admitted never expires however often it is swept, and exact per-receiver expirations, stale and foreign-row rejection, FIFO reuse before fresh claims, ever-claimed scan positions, tracker progress and complete reclamation of capacity and of the node's total agree at every step."
+invariant = "A sequential reference model predicts every record and admission identity and outcome after bounded single/batch/detached registration, admission closure and reclamation, single/bulk admission by one of three receiver runs, Alive and ordered parked/resumed progress, terminal replies, clear, sweeps after a receiver run is replaced or its node leaves membership, admission-bound sweeps, positions given back before anything was stored in them, memory refusal and shutdown; a record a live run admitted never expires however often it is swept, and exact per-receiver expirations, stale and foreign-row rejection, FIFO reuse before fresh claims, ever-claimed scan positions, tracker progress and complete reclamation of capacity and of the node's total agree at every step."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-server"
@@ -4470,7 +4470,7 @@ corpus = "src/runtime/__fuzz__/runtime__remote_dispatch__properties__bolero_rout
 domain_version = 41
 features = []
 id = "remote-relay-rows"
-invariant = "A relay batch a node routes to a consumer on another node decodes on the receiver into the same rows of the relay's exact schema with floats by their bits, the same branch or its absence with key values to the bit and its partition seed, every row's watermarks and one registration per row, under the payload's unit, which owns the decoded key."
+invariant = "A relay batch a node routes to a consumer on another node decodes on the receiver into the same rows of the relay's exact schema with floats by their bits, the same branch or its absence with key values to the bit and its partition seed, every row's watermarks, a registration for each row whose source waits for an answer and the delivery's own, under the payload's unit, which owns the decoded key."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -4500,7 +4500,7 @@ corpus = "crates/interconnect/src/__fuzz__/wire__properties__bolero_relay_messag
 domain_version = 51
 features = []
 id = "relay-wire-messages"
-invariant = "Every relay grant request with its captured coherent acknowledgement timing group, delivery position, original message position for routed batches, installing revision of an ingress batch's route or its absence, body length, branch key fields to the bit, row watermarks, registrations and admission, the payload the receiver rebuilds from it, and every grant reply, its typed refusals included, admission exchange, acknowledgement resolution, acknowledgement stream receipt, connection hello with its pool slot, binding sequence and prerequisite record, and accepted or refused connection answer round trip through the bounded codec, and nothing stays charged."
+invariant = "Every relay grant request with its captured coherent acknowledgement timing group, delivery position, route with the original message position and the named readers of a routed batch, the installing revision of an ingress batch's route or its absence, body length, branch with its key fields to the bit and its lifetime, row watermarks, registrations and admission, the payload the receiver rebuilds from it, and every grant reply, its typed refusals included, admission exchange, acknowledgement resolution, acknowledgement stream receipt, connection hello with its pool slot, binding sequence and prerequisite record, and accepted or refused connection answer round trip through the bounded codec, and nothing stays charged."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-interconnect"
@@ -4792,6 +4792,21 @@ package = "nervix-expiry-map"
 random_iterations = 256
 source = "crates/expiry-map/src/lib.rs"
 test = "tests::bolero_operation_sequences_match_a_safe_reference_model"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/relay-channel/src/tests/__fuzz__/tests__hand_over_reference__bolero_every_item_reaches_every_reader_once_and_senders_are_served_in_order/corpus"
+domain_version = 1
+features = []
+id = "relay-channel-hand-over"
+invariant = "A line of places and the inboxes of up to three readers match an independent reference at every step of asks, polls, reads, joins, leaves, cancellations, withdrawals, resizes and ends: a free place goes to the sender that has waited longest, every reader takes each item handed over while it was joined once and in order, and a place is free once the last reader took, lost or withdrew its item."
+manifest = "Cargo.toml"
+max_input_bytes = 192
+package = "nervix-relay-channel"
+random_iterations = 128
+source = "crates/relay-channel/src/tests/hand_over_reference.rs"
+test = "tests::hand_over_reference::bolero_every_item_reaches_every_reader_once_and_senders_are_served_in_order"
 test_target = "lib"
 
 [[target]]

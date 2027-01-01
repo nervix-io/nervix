@@ -68,16 +68,7 @@ async fn deliver_detached(emitter: &RunningEmitter, order: Order) {
     // Detached batches avoid remote acknowledgement keepalive beats, which a modeled timer under
     // Shuttle would spin endlessly while a delivery waits.
     let (batch, _) = emitter.batch_of(&[order]);
-    assert!(
-        emitter
-            .orders
-            .consumers()
-            .runtime_consumer_broadcast_for_mode(AckMode::Attached)
-            .broadcast(batch.detached())
-            .await
-            .is_ok(),
-        "the emitter reads the relay"
-    );
+    emitter.publish(batch.detached()).await;
 }
 
 /// A live client reload races an in-flight publish attempt that may either confirm (`Ack`) or

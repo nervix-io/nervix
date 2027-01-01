@@ -9154,6 +9154,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-relay-channel",
  "nervix-relay-slicing",
  "nervix-revision-installation",
  "nervix-roto",

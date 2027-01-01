@@ -192,7 +192,7 @@ mod tests {
     use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, DomainName, RelayName};
 
     use super::*;
-    use crate::{RelayMessagePosition, RelayPayloadRoute};
+    use crate::RelayPayloadRoute;
 
     fn registration(ack_id: u64) -> RemoteAckRegistration {
         RemoteAckRegistration {
@@ -221,7 +221,7 @@ mod tests {
             metadata: wire::RelayMetadata {
                 ack_timing: nervix_models::RemoteAckTiming::default(),
                 decoded_bytes,
-                route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+                route: RelayPayloadRoute::Ingress { installed_by: None },
                 domain: DomainName::parse("charged").assured("the fixture's domain is valid"),
                 relay: RelayName::parse("records").assured("the fixture's relay is valid"),
                 unit: nervix_models::Unit::SINGLE,

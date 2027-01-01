@@ -11,7 +11,7 @@
 
 use std::{collections::BTreeMap, fmt, future::Future};
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::sync::mpsc;
 use tracing::{Dispatch, Event, Subscriber, field::Visit, instrument::WithSubscriber};
 use tracing_subscriber::{Layer, layer::SubscriberExt as _};
@@ -21,6 +21,14 @@ use crate::captured_logs::IdleDispatch;
 #[derive(Debug, Default)]
 pub(crate) struct ReportLogRecord {
     pub(crate) fields: BTreeMap<String, String>,
+}
+
+impl ReportLogRecord {
+    fn reports(&self, message: &str) -> bool {
+        self.fields
+            .get("message")
+            .is_some_and(|value| value == message)
+    }
 }
 
 impl Visit for ReportLogRecord {
@@ -66,28 +74,41 @@ impl ReportLogObserver {
         future.with_subscriber(self.dispatch.clone()).await
     }
 
+    /// Observes everything this thread reports until the returned guard is dropped, for a boundary
+    /// whose reports come from tasks of its own on a current-thread runtime.
+    pub(crate) fn observe_thread(&self) -> tracing::dispatcher::DefaultGuard {
+        tracing::dispatcher::set_default(&self.dispatch)
+    }
+
     pub(crate) fn next(&mut self, message: &str) -> ReportLogRecord {
         while let Ok(record) = self.records.try_recv() {
-            if record
-                .fields
-                .get("message")
-                .is_some_and(|value| value == message)
-            {
+            if record.reports(message) {
                 return record;
             }
         }
         panic!("the observed boundary did not emit {message:?}")
     }
 
+    /// Waits until the observed boundary reports `message`.
+    pub(crate) async fn until(&mut self, message: &str) -> ReportLogRecord {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let record = self
+                .records
+                .recv()
+                .await
+                .assured("the observer keeps the dispatcher that holds its sender");
+            if record.reports(message) {
+                return record;
+            }
+        }
+    }
+
     /// Every record emitted so far whose message is `message`, in the order they were emitted.
     pub(crate) fn drain(&mut self, message: &str) -> Vec<ReportLogRecord> {
         let mut records = Vec::new();
         while let Ok(record) = self.records.try_recv() {
-            if record
-                .fields
-                .get("message")
-                .is_some_and(|value| value == message)
-            {
+            if record.reports(message) {
                 records.push(record);
             }
         }

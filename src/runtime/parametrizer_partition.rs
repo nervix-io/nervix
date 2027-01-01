@@ -50,6 +50,7 @@ mod planned_move;
 mod publication;
 mod reader_notices;
 mod registry_saves;
+mod relay_parts;
 #[cfg(test)]
 mod replica_confirmation_tests;
 mod requests;
@@ -62,7 +63,7 @@ mod table;
 #[cfg(test)]
 mod table_tests;
 mod takeover_questions;
-#[cfg(test)]
+#[cfg(any(test, feature = "benchmarks"))]
 mod test_fixtures;
 mod transition;
 #[cfg(all(test, feature = "shuttle"))]
@@ -71,6 +72,7 @@ mod transition_shuttle_tests;
 pub(super) mod transition_tests;
 #[cfg(test)]
 mod unfollowed_node_tests;
+mod view_decisions;
 mod walk;
 mod wasm_records;
 #[cfg(test)]
@@ -111,19 +113,21 @@ use nervix_primitives::{
     publication::ArcSwap,
     sync::{
         Arc, CancellationToken, Mutex, MutexGuard, Notify, StdArc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         blocking, watch,
     },
     task::AbortOnDropHandle,
     time::Instant,
 };
 use nervix_recovery::Reported as _;
-pub(super) use parts::{BeginPartBuild, BranchParts, NodePart, PartBuildGuard};
+pub(super) use parts::{BeginPartBuild, BranchParts, BranchStanding, NodePart, PartBuildGuard};
 use planned_move::{InstalledOwner, OwnerReadiness};
 use publication::OwnReading;
+pub(super) use relay_parts::Superseded;
 pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView, OwnersTable};
 #[cfg(test)]
 pub(super) use test_fixtures::{TestBranchPartition, tenant_order, test_table_view};
+use view_decisions::ViewStep;
 pub(super) use walk::{BranchWalk, WalkedBranch};
 
 #[cfg(all(test, feature = "shuttle"))]
@@ -1056,6 +1060,9 @@ pub(super) struct ParametrizerPartitionService {
     pub(super) owner: Mutex<Option<ParametrizerPartition>>,
     pub(super) view: ArcSwap<BranchTableView>,
     view_updates: ViewUpdates,
+    /// Monotonic sequence advanced under `view_updates` on every published decision or table, so
+    /// relay parts notified outside `view_updates` never roll back a newer standing.
+    relay_decisions: AtomicU64,
     /// Where this partition's keys can lie while the partition count changes.
     transition: Option<UnitPartitionTransition>,
     /// The clock of the partition's domain.
@@ -1163,6 +1170,7 @@ impl ParametrizerPartitionService {
             owner: Mutex::new(None),
             view: ArcSwap::from(StdArc::new(view)),
             view_updates: ViewUpdates::new(),
+            relay_decisions: AtomicU64::new(0),
             transition,
             clock,
             finished: Arc::new(Notify::new()),
@@ -1262,7 +1270,7 @@ impl ParametrizerPartitionService {
         if publication.subject != self.subject {
             return false;
         }
-        {
+        let step = {
             let Some(_updating) = self.view_updates.begin() else {
                 return false;
             };
@@ -1275,8 +1283,9 @@ impl ParametrizerPartitionService {
             let Some(changed) = current.apply(publication, &self.counts(former)) else {
                 return false;
             };
-            self.store_view(changed);
-        }
+            self.store_view(changed)
+        };
+        step.tell_relay_parts();
         self.announce(publication);
         true
     }
@@ -1339,32 +1348,34 @@ impl ParametrizerPartitionService {
     /// Replace this node's view by the owner's whole table `followed`, unless the view holds a later
     /// one of the same owner, or was given up.
     fn replace_view(&self, followed: OwnersTable, former: &FormerViews) {
-        {
+        let step = {
             let Some(_updating) = self.view_updates.begin() else {
                 return;
             };
-            self.follow_table(&self.view.load_full(), followed, former);
+            self.follow_table(&self.view.load_full(), followed, former)
+        };
+        if let Some(step) = step {
+            step.tell_all_relay_parts();
         }
         self.repeat_finished_branches();
         self.announce_view();
     }
 
     /// Have `current`, this node's view, follow the owner's whole table `followed`, unless it holds
-    /// a later one of the same owner. Returns whether it does. The caller holds the update of the
-    /// view.
+    /// a later one of the same owner. Returns the view step when it does. The caller holds the
+    /// update of the view and notifies relay parts after releasing the lock.
     fn follow_table(
         &self,
         current: &BranchTableView,
         followed: OwnersTable,
         former: &FormerViews,
-    ) -> bool {
+    ) -> Option<ViewStep> {
         let superseded = current.owner.as_ref() == Some(&followed.owner)
             && current.version > followed.table.version;
         if superseded {
-            return false;
+            return None;
         }
-        self.store_view(current.following(&followed, &self.counts(former)));
-        true
+        Some(self.store_view(current.following(&followed, &self.counts(former))))
     }
 
     /// Bring the view of the owner's own node to the owner's table after the view missed a change.
@@ -1384,16 +1395,30 @@ impl ParametrizerPartitionService {
         self.replace_view(self.table_of(owner), former);
         self.count_created(created);
     }
-
     /// The container of `key`'s branch in the lifetime `incarnation`, or nothing when `key` does
     /// not match this partition's key schema. One the view does not name joins it without a
     /// decision: a unit restores or claims a lifetime before the owner's table reaches this node,
     /// or keeps one whose key moved to another partition.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "an entry leaves the view only while no part can enter its container",
+            key = "one partition unit's service on this node",
+            bound = "one synchronous change of the view at a time; the guard never crosses an \
+                     await"
+        )
+    )]
     pub(super) fn hold(&self, key: &BranchKey, incarnation: u64) -> Option<BranchParts> {
         if let Some(parts) = self.view.load().branches.hold_in_place(key, incarnation) {
             return Some(parts);
         }
         let _updating = self.view_updates.hold();
+        self.hold_under_lock(key, incarnation)
+    }
+
+    /// [`Self::hold`], for a caller that holds `view_updates`.
+    pub(super) fn hold_under_lock(&self, key: &BranchKey, incarnation: u64) -> Option<BranchParts> {
         let current = self.view.load_full();
         if let Some(parts) = current.branches.hold_in_place(key, incarnation) {
             return Some(parts);
@@ -1406,13 +1431,23 @@ impl ParametrizerPartitionService {
 
     /// Let `key`'s entry leave this node's view once the owner removed it and its last part has
     /// stopped or been claimed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "an entry leaves the view only while no part can enter its container",
+            key = "one partition unit's service on this node",
+            bound = "one synchronous change of the view at a time; the guard never crosses an \
+                     await"
+        )
+    )]
     pub(super) fn release_removed(&self, key: &BranchKey) {
-        if !self.view.load().branches.is_released(key) {
-            return;
-        }
         let released = {
             let _updating = self.view_updates.hold();
             let current = self.view.load_full();
+            if let Some(parts) = current.branches.parts(key) {
+                parts.unlink_empty_earlier();
+            }
             if let Some(next) = current.without_released(key) {
                 self.view.store(StdArc::new(next));
                 true
@@ -2617,7 +2652,12 @@ impl Runtime {
             .collect::<Vec<_>>();
         keys.sort_unstable();
         for key in keys {
-            self.retire_parametrizer_partition_service(&key, true).await;
+            let Some(service) = self.withdraw_partition_service(&key) else {
+                continue;
+            };
+            service.stop_relay_parts();
+            self.retire_parametrizer_partition_service_handle(service, true)
+                .await;
         }
         self.retire_previous_parametrizer_partitions(Some(domain))
             .await;

@@ -16,7 +16,7 @@ use crate::application::cli_values::{HumanBytes, HumanDuration};
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Data-plane runtime capabilities")]
 pub struct DataPlaneArgs {
-    #[arg(value_name = super::value_kind::COUNT, id = nervix_models::RuntimeDeliveryCapacity::NAME, long = nervix_models::RuntimeDeliveryCapacity::NAME, env = "NERVIX_RUNTIME_DELIVERY_CAPACITY", help = super::settings::capability_help::<nervix_models::RuntimeDeliveryCapacity>("Maximum concurrent remote deliveries in each correlation lane", <nervix_models::RuntimeDeliveryCapacity as nervix_models::SettingDefinition>::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, id = nervix_models::RuntimeDeliveryCapacity::NAME, long = nervix_models::RuntimeDeliveryCapacity::NAME, env = "NERVIX_RUNTIME_DELIVERY_CAPACITY", help = super::settings::capability_help::<nervix_models::RuntimeDeliveryCapacity>("Deliveries to other nodes that can wait at once for the answers to their rows, and as many again for their receiver's decision", <nervix_models::RuntimeDeliveryCapacity as nervix_models::SettingDefinition>::default_value(&())))]
     pub delivery_capacity: Option<u64>,
     #[arg(value_name = super::value_kind::COUNT, id = nervix_models::RuntimeIngestGroupMaxRows::NAME, long = nervix_models::RuntimeIngestGroupMaxRows::NAME, env = "NERVIX_RUNTIME_INGEST_GROUP_MAX_ROWS", help = super::settings::capability_help::<nervix_models::RuntimeIngestGroupMaxRows>("Decoded rows that close an ingest group", <nervix_models::RuntimeIngestGroupMaxRows as nervix_models::SettingDefinition>::default_value(&())))]
     pub ingest_group_max_rows: Option<u64>,

@@ -41,7 +41,6 @@ struct FollowingRoute {
     domain: DomainName,
     parametrizer: ParametrizerName,
     fan_in: RelayRuntimeFanIn,
-    relay_owner: RelayOwnerTask,
     route: Arc<BranchExecutionRuntime>,
 }
 
@@ -56,21 +55,15 @@ impl FollowingRoute {
         owner_unit: Unit,
     ) -> Self {
         let relay = named::<RelayName>("notifications");
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1));
-        let fan_in =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1));
+        let fan_in = fanout.register_reader(&test_reader("reader"), AckMode::Attached);
         let services = Arc::new(RelayBoundaryServices::new(
             fanout,
-            1,
-            0,
-            Vec::new(),
+            &crate::runtime::relay_boundary::RemoteRuntimeConsumers::default(),
             None,
             RelayPartitioning::Whole,
             nervix_primitives::sync::Arc::new(AckRootTracker::default()),
         ));
-        let relay_owner = runtime
-            .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
-            .expect("a whole relay schedules its single unit");
         publish_unit_state_identity(
             &runtime,
             DomainNodeUnitRef::new(
@@ -107,7 +100,6 @@ impl FollowingRoute {
             domain,
             parametrizer,
             fan_in,
-            relay_owner,
             route,
         }
     }
@@ -176,12 +168,6 @@ impl FollowingRoute {
 
     async fn stop(self) {
         self.route.stop(RouteStop::Finish).await;
-        self.relay_owner
-            .stop(TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("the relay owner stops");
     }
 }
 

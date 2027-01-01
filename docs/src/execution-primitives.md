@@ -275,7 +275,7 @@ unverified:
 | The VM benchmarks' allocation probe | A global allocator counts allocations made on every thread | Nothing; the benchmark claims nothing about synchronization |
 | The server's test allocator | A global allocator runs on every thread of a test binary, inside and outside model executions, and keeps each thread's live bytes and their high-water mark in the standard library's thread-local storage | Nothing a check claims; only allocation tests read the high-water mark |
 | The application unit-test fixtures | Test databases and node ports must differ across every unit test the process runs in parallel, so their identities outlive each test | Nothing a check claims; no model builds the fixtures |
-| The records of the relay gate and fan-out, relay branch presence, entity gate, emitter record-write, durability barrier, WASM checkpoint, ingestor host-loop, stream-slot, retained-archive and client ingestor Shuttle checks | A record changes in the same scheduling step as the operation it records, so recording adds no scheduling point | Nothing the owner does: records observe and never synchronize, and the owners' own primitives are modeled |
+| The records of the relay gate, entity gate, emitter record-write, durability barrier, WASM checkpoint, ingestor host-loop, stream-slot, retained-archive and client ingestor Shuttle checks | A record changes in the same scheduling step as the operation it records, so recording adds no scheduling point | Nothing the owner does: records observe and never synchronize, and the owners' own primitives are modeled |
 | The Turmoil runner's real-time bound and the scenario driver's attempt deadline | A run's bound must expire even when a host blocks the scheduler thread and simulated time stops advancing, and the driver kills an attempt process that outlived its bound; both read the operating system's monotonic clock | Nothing a scenario claims: they decide only when a run fails, never how a simulated request proceeds |
 | The integration-test harness's port pool and the benchmark driver | They reserve free ports from the operating system for real node processes and containers, synchronously and before anything binds them, with the standard library's blocking listener | Nothing a check claims; the ports carry the traffic of real processes |
 
@@ -666,13 +666,19 @@ wait forever. Three tools keep every wait to a moment when the operation holds n
   to the class, so an operation that grows one step at a time runs a few times rather than once per
   step. A charge drawn from an allowance keeps the share held for as long as it lives, and so does
   an executor drawn through it, such as one a mapped view or a reader keeps for its later reads.
-- A synchronous job, which cannot wait at all, grows its charge without waiting
-  (`BudgetedBuffer`, `Reservation::grow_to`). When its class has no room, it gives everything back
-  and reports the charge it needs (`BudgetedBuffer::shortfall`, or the `Shortfall` attached to the
-  growth refusal), and its owner runs it again under that charge, at least twice the last one
-  (`Executor::run_growing`). Within an allowance the same refusal carries the share the
-  operation needs. An owner that counts an operation's own growth apart from its charge uses
-  `GrowingCharge`, so a retry under a larger charge does not count the same bytes twice.
+- A synchronous job, which cannot wait at all, grows its charge without waiting (`BudgetedBuffer`,
+  `Reservation::grow_to`). When its class has no room, it gives everything back and reports the
+  charge it needs (`BudgetedBuffer::shortfall`, or the `Shortfall` attached to the growth refusal),
+  and its owner runs it again under that charge, at least twice the last one
+  (`Executor::run_growing`). An owner that goes on with more bytes of the class once its job has
+  ended takes them in one charge with the job's (`Executor::run_growing_beside`): a relay delivery
+  takes the room of its acknowledgement records together with that of the message it encodes. The
+  kept bytes decide neither where the job runs nor how far it may grow inline. Such an owner may
+  also name the largest charge it waits for. A larger one is granted at once or not at all, and the
+  owner then asks for less work, as a relay delivery asks for fewer rows. Within an allowance the
+  same refusal carries the share the operation needs. An owner that counts an operation's own growth
+  apart from its charge uses `GrowingCharge`, so a retry under a larger charge does not count the
+  same bytes twice.
 
 A job whose only allocations are input that carries its own charge takes `Executor::charge_nothing`,
 a charge of no bytes that is granted at once. A job whose memory its caller cannot charge up front,

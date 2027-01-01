@@ -853,9 +853,11 @@ fn a_saved_removal_names_its_holder_for_settlement_without_offering_a_copy_to_cl
 fn an_installed_keys_input_gives_its_place_to_other_keys_and_has_a_bound_of_its_own() {
     let mut claimant = PartitionClaimant::new(1);
     let beta = tenant("beta");
+    let eta = tenant("eta");
     let zeta = tenant("zeta");
     claimant.catalog_read(BTreeMap::from([
         (beta.fingerprint(), Unit::partition(1).into()),
+        (eta.fingerprint(), Unit::partition(1).into()),
         (zeta.fingerprint(), Unit::partition(1).into()),
     ]));
     claimant.admit(beta.clone(), 1);
@@ -876,47 +878,75 @@ fn an_installed_keys_input_gives_its_place_to_other_keys_and_has_a_bound_of_its_
 
     claimant.claim_installed(&zeta);
     assert!(!claimant.is_full());
-    claimant.park_installed(zeta.clone(), 3);
+    claimant.admit(eta.clone(), 3);
+    claimant.claim_installed(&eta);
     assert!(
         claimant.is_full(),
         "more input of installed keys than the capacity stops the unit as well"
     );
-    assert_eq!(
-        claimant.installed_claim_settled(&zeta),
-        VecDeque::from([2, 3])
-    );
+    assert_eq!(claimant.installed_claim_settled(&zeta), VecDeque::from([2]));
     assert!(!claimant.is_full());
+    assert_eq!(claimant.installed_claim_settled(&eta), VecDeque::from([3]));
+    assert!(!claimant.is_full());
+}
+
+#[test]
+fn input_that_comes_after_an_offered_key_was_installed_takes_no_claims_place() {
+    let mut claimant = PartitionClaimant::new(1);
+    let beta = tenant("beta");
+    let zeta = tenant("zeta");
+    claimant.catalog_read(BTreeMap::from([(
+        zeta.fingerprint(),
+        Unit::partition(1).into(),
+    )]));
+    claimant.claim_offered(beta.clone(), Unit::partition(1));
+    claimant.claim_installed(&beta);
+    assert!(!claimant.is_parked(&beta), "no input asked for the key yet");
+
+    claimant.park_installed(beta.clone(), 1);
+    assert!(claimant.is_parked(&beta));
+    assert!(!claimant.is_full(), "the key's claim is over");
+    claimant.admit(zeta.clone(), 2);
+    assert!(claimant.is_full(), "another key's claim takes the place");
+    assert_eq!(claimant.installed_claim_settled(&beta), VecDeque::from([1]));
+    assert!(claimant.is_full(), "the other key is still being claimed");
 }
 
 #[test]
 fn both_kinds_of_parked_input_together_never_exceed_twice_the_capacity() {
     let mut claimant = PartitionClaimant::new(2);
     let beta = tenant("beta");
+    let eta = tenant("eta");
+    let theta = tenant("theta");
     let zeta = tenant("zeta");
     claimant.catalog_read(BTreeMap::from([
         (beta.fingerprint(), Unit::partition(1).into()),
+        (eta.fingerprint(), Unit::partition(1).into()),
+        (theta.fingerprint(), Unit::partition(1).into()),
         (zeta.fingerprint(), Unit::partition(1).into()),
     ]));
     claimant.admit(beta.clone(), 1);
     claimant.claim_installed(&beta);
-    claimant.park_installed(beta.clone(), 2);
-    claimant.admit(zeta.clone(), 3);
-    assert!(!claimant.is_full(), "each kind is still within its bound");
-    claimant.park_installed(beta.clone(), 4);
-    assert!(claimant.is_full(), "four inputs are twice the capacity");
+    claimant.admit(zeta.clone(), 2);
     claimant.claim_installed(&zeta);
+    claimant.admit(eta.clone(), 3);
+    assert!(!claimant.is_full(), "each kind is still within its bound");
+    claimant.admit(theta.clone(), 4);
+    assert!(claimant.is_full(), "four inputs are twice the capacity");
+    claimant.claim_installed(&eta);
     assert!(
         claimant.is_full(),
         "a further installed claim adds no input and frees no place"
     );
-    assert_eq!(
-        claimant.installed_claim_settled(&beta),
-        VecDeque::from([1, 2, 4])
-    );
+    assert_eq!(claimant.installed_claim_settled(&beta), VecDeque::from([1]));
     assert!(!claimant.is_full());
     assert_eq!(
         claimant.drain_parked(),
-        vec![(zeta, VecDeque::from([3]))],
+        vec![
+            (zeta, VecDeque::from([2])),
+            (eta, VecDeque::from([3])),
+            (theta, VecDeque::from([4])),
+        ],
         "a teardown ends the input of installed keys with the rest"
     );
     assert!(!claimant.is_full());

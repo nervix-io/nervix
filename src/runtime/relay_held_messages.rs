@@ -24,17 +24,30 @@ use nervix_primitives::time::uuid_v7;
 
 use super::*;
 
-/// A relay's single publication of its currently held message ranges. Each batch has one entry
-/// here, shared by the owner or routed dispatch and all of its local consumer queues. A consumer
-/// leaves this ownership when it takes the batch.
+/// How a relay handles batches that a dropping reader gives up.
+#[derive(Debug, Clone)]
+enum DepartureCapture {
+    /// The relay is live; a dropping reader reports what it did not take itself.
+    Open,
+    /// A drop is destroying this relay together with its readers; collect what departing readers
+    /// give up so the relay reports every batch once.
+    Capturing(OrdSet<RelayMessageSpan>),
+    /// Destruction already collected and reported everything the relay held.
+    Discarded,
+}
+
+/// A relay's single publication of its currently held message ranges. Each batch the relay stored
+/// has one entry here, shared by the readers on this node that have not taken it and by its
+/// deliveries to other nodes that have not ended. A reader leaves this ownership when it takes the
+/// batch.
 #[derive(Debug)]
 pub(super) struct RelayHeldMessages {
     origin: [u8; 16],
     next: AtomicU64,
     live: ArcSwapOption<OrdMap<u64, RelayMessageSpan>>,
-    /// Opened only while destroying this relay's dependent consumers. Its contents are the
-    /// queued copies the consumers returned during that destruction.
-    departures: ArcSwapOption<OrdSet<RelayMessageSpan>>,
+    /// Opened while destroying this relay's dependent consumers, and closed as discarded once
+    /// `discard` has taken every live and departed range.
+    departures: ArcSwap<DepartureCapture>,
     /// The relay's line for what relays hold, resolved when the relay was bound. Each batch this
     /// relay holds counts in it for as long as its hold lives.
     held: nervix_execution::HeldLine,
@@ -51,8 +64,8 @@ pub(super) struct RelayMessageHold {
     owner: Arc<RelayHeldMessages>,
     ticket: u64,
     span: RelayMessageSpan,
-    /// The batch's bytes in the relay's line for what relays hold, from its admission until the
-    /// relay's last share of it, in the owner's buffer, its hand-off or a reader's queue, is gone.
+    /// The batch's bytes in the relay's line for what relays hold, from the moment the relay stores
+    /// it until the last reader on this node took it and its last delivery to another node ended.
     /// The total counts the batch's buffers through their claim.
     _held: nervix_execution::HeldBytes,
 }
@@ -64,7 +77,7 @@ impl RelayHeldMessages {
             origin: uuid_v7().into_bytes(),
             next: AtomicU64::new(0),
             live: ArcSwapOption::from(Some(StdArc::new(OrdMap::new()))),
-            departures: ArcSwapOption::empty(),
+            departures: ArcSwap::from_pointee(DepartureCapture::Open),
             held: memory.line(nervix_models::HeldMemoryHolder::Relays),
             waiting: memory.line(nervix_models::HeldMemoryHolder::WaitingForRoom),
             pool: crate::runtime_schema::HeldArrowPool::new(memory.clone()),
@@ -83,15 +96,9 @@ impl RelayHeldMessages {
         self.waiting.hold_shared(batch.held_bytes())
     }
 
-    /// Count `batch`'s buffers in the node's total as the relay takes it, unless a holder before
-    /// the relay claimed them already. Whatever made the batch, the relay's content is in the
-    /// total.
-    pub(super) fn claim(&self, batch: &mut RelayRecordBatch) {
-        batch.claim_once(&self.pool);
-    }
-
-    /// As [`Self::claim`], for a batch the relay is about to copy into its buffer: the copy shares
-    /// the buffers claimed here.
+    /// Count `batch`'s buffers in the node's total as the relay is about to copy it into its part,
+    /// unless a holder before the relay claimed them already: the copy shares the buffers claimed
+    /// here. Whatever made the batch, the relay's content is in the total.
     pub(super) fn claim_borrowed(&self, batch: &RelayRecordBatch) {
         batch.claim_shared(&self.pool);
     }
@@ -148,9 +155,9 @@ impl RelayHeldMessages {
     }
 
     pub(super) fn capture_departures(&self) {
-        self.departures.rcu(|current| match current {
-            Some(current) => Some(current.clone()),
-            None => Some(StdArc::new(OrdSet::new())),
+        self.departures.rcu(|current| match current.as_ref() {
+            DepartureCapture::Open => StdArc::new(DepartureCapture::Capturing(OrdSet::new())),
+            DepartureCapture::Capturing(_) | DepartureCapture::Discarded => current.clone(),
         });
     }
 
@@ -158,13 +165,15 @@ impl RelayHeldMessages {
     /// before returning its live hold, so it appears in at least one of these two readings.
     pub(super) fn discard(&self) -> Vec<RelayMessageSpan> {
         let live = self.live.rcu(|_| None);
-        let departures = self.departures.rcu(|_| None);
+        let departures = self
+            .departures
+            .rcu(|_| StdArc::new(DepartureCapture::Discarded));
         let mut spans = Vec::new();
         if let Some(live) = live {
             spans.extend(live.values().copied());
         }
-        if let Some(departures) = departures {
-            spans.extend(departures.iter().copied());
+        if let DepartureCapture::Capturing(departed) = departures.as_ref() {
+            spans.extend(departed.iter().copied());
         }
         RelayMessageSpan::coalesce(&mut spans);
         spans
@@ -174,6 +183,17 @@ impl RelayHeldMessages {
 impl RelayMessageHold {
     pub(super) fn first(&self) -> RelayMessagePosition {
         self.span.first()
+    }
+
+    /// Counts the `rows` messages after the first `taken` as a batch of their own, which carries
+    /// `bytes`. Nothing once a drop destroyed the relay, which reported them already.
+    pub(super) fn rest_after(&self, taken: u64, rows: u64, bytes: u64) -> Option<Arc<Self>> {
+        let span = self
+            .first()
+            .offset(taken)
+            .and_then(|first| first.span(rows))
+            .verified("the rest of a batch lies within the range the batch was admitted with");
+        RelayHeldMessages::admit_routed(&self.owner, span, bytes)
     }
 
     /// Divides this hold between `first`, the first rows of the batch it holds, and `rest`, the
@@ -201,11 +221,17 @@ impl RelayMessageHold {
         RelayHeldMessages::publish(&self.owner, ticket, span, bytes)
     }
 
-    pub(super) fn record_departure(&self) {
-        self.owner.departures.rcu(|current| {
-            let departed = current.as_ref()?;
-            Some(StdArc::new(departed.update(self.span)))
+    /// Records that a reader the relay's own drop destroys gave the messages up, so the relay
+    /// reports them. Says whether a drop is destroying or has already destroyed the relay.
+    pub(super) fn record_departure(&self) -> bool {
+        let before = self.owner.departures.rcu(|current| match current.as_ref() {
+            DepartureCapture::Open => current.clone(),
+            DepartureCapture::Capturing(departed) => {
+                StdArc::new(DepartureCapture::Capturing(departed.update(self.span)))
+            }
+            DepartureCapture::Discarded => current.clone(),
         });
+        !matches!(before.as_ref(), DepartureCapture::Open)
     }
 }
 

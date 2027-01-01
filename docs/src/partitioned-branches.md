@@ -765,8 +765,8 @@ gives the protocol and its bounds.
   the server drops the state because the key has ended.
 - **Owner loss.** Failover moves only the lost node's units, each with its hard group. Every other
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
-  processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's
-  buffered batches and relay metrics are not replicated and are lost with the owner; a source that
+  processor state and domain-owned Kafka offsets, continues from its replicas. The batches a relay
+  held on the lost node and its relay metrics are not replicated and are lost with it; a source that
   acknowledges sends those records again. A key that has just moved in a repartition survives as
   well: the unit it left keeps its copy until every replica of the new one has the key. The unit's
   next owner goes on with the key from a replica, or takes it over from there once more. Without

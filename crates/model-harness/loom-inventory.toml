@@ -276,34 +276,6 @@ path = "src/runtime/relay_channel.rs"
 weakened = "self.closed.store(holds_dispatch, Ordering::Relaxed);"
 
 [[invariant]]
-claim = "A fence of an engagement that holds hand-on back counts every hand-on that finds the gate open: the engagement stores the hand-on flag before its fence reads the dispatch count by read-modify-write, and a hand-on raises the count by read-modify-write before it reads the flag, so one observes the other."
-id = "runtime.relay-dispatch-gate.hand-on-entry-fence"
-package = "nervix-server"
-test = "runtime::relay_channel::loom_models::loom_a_fence_holding_hand_on_counts_every_hand_on_that_finds_it_open"
-
-[[qualification]]
-failure = "the fence took its lease while a hand-on it did not count was still running"
-id = "runtime.relay-dispatch-gate.engagement-leaves-hand-on-open"
-invariant = "runtime.relay-dispatch-gate.hand-on-entry-fence"
-original = "            self.fanout_closed.store(true, Ordering::Relaxed);"
-path = "src/runtime/relay_channel.rs"
-weakened = "            // weakened: the engagement leaves hand-on open"
-
-[[invariant]]
-claim = "A hand-on that finds the gate reopened observes what the protected mutation changed while hand-on was held: reopening releases the hand-on flag and the hand-on's read of it acquires."
-id = "runtime.relay-dispatch-gate.hand-on-reopen-publication"
-package = "nervix-server"
-test = "runtime::relay_channel::loom_models::loom_a_hand_on_that_finds_the_gate_reopened_observes_the_protected_change"
-
-[[qualification]]
-failure = "a hand-on entered the reopened gate without the change made while it was held"
-id = "runtime.relay-dispatch-gate.relaxed-hand-on-reopen"
-invariant = "runtime.relay-dispatch-gate.hand-on-reopen-publication"
-original = "self.fanout_closed.store(holds_hand_on, Ordering::Release);"
-path = "src/runtime/relay_channel.rs"
-weakened = "self.fanout_closed.store(holds_hand_on, Ordering::Relaxed);"
-
-[[invariant]]
 claim = "A read of a relay's state that finds the gate reopened for such reads observes what the protected mutation changed while they were held: reopening releases their flag and the read's look at it acquires."
 id = "runtime.relay-dispatch-gate.state-read-reopen-publication"
 package = "nervix-server"
@@ -316,50 +288,6 @@ invariant = "runtime.relay-dispatch-gate.state-read-reopen-publication"
 original = ".store(holds_state_reads, Ordering::Release);"
 path = "src/runtime/relay_channel.rs"
 weakened = ".store(holds_state_reads, Ordering::Relaxed);"
-
-[[invariant]]
-claim = "A consumer that frees room a waiting publisher needs either admits it or wakes it: the publisher raises the waiting count before it reads the admission count, the consumer lowers the admission count before it reads the waiting count, and both reach the admission count by read-modify-write, so one observes the other."
-id = "runtime.relay-fanout.admission-wakeup"
-package = "nervix-server"
-test = "runtime::relay_channel::loom_models::loom_a_consumer_freeing_room_admits_or_wakes_the_publisher_waiting_for_it"
-
-[[qualification]]
-failure = "a consumer freed room without admitting or waking the publisher waiting for it"
-id = "runtime.relay-fanout.waiting-publisher-loads-the-admissions"
-invariant = "runtime.relay-fanout.admission-wakeup"
-original = "let admitted = self.admitted.fetch_add(0, Ordering::AcqRel);"
-path = "src/runtime/relay_channel.rs"
-weakened = "let admitted = self.admitted.load(Ordering::Acquire);"
-
-[[invariant]]
-claim = "An audience receiver published while its parent ends is observed by that ending or observes the ending itself; every resize carries the publication through the same capacity word. ArcSwap and queue internals remain opaque."
-id = "runtime.relay-fanout.audience-ending"
-package = "nervix-server"
-test = "runtime::relay_channel::loom_models::loom_an_audience_registering_as_its_parent_ends_is_seen_or_observes_the_ending"
-
-[[qualification]]
-failure = "audience registration escaped both the parent's ending and its own ending check"
-id = "runtime.relay-fanout.audience-registration-load"
-invariant = "runtime.relay-fanout.audience-ending"
-original = "self.capacity.fetch_add(0, Ordering::AcqRel) != 0"
-path = "src/runtime/relay_channel.rs"
-weakened = "self.capacity.load(Ordering::Acquire) != 0"
-
-[[qualification]]
-failure = "audience registration escaped both the parent's ending and its own ending check"
-id = "runtime.relay-fanout.audience-resize-store"
-invariant = "runtime.relay-fanout.audience-ending"
-original = "self.fanout.capacity.swap(capacity.get(), Ordering::AcqRel);"
-path = "src/runtime/relay_channel.rs"
-weakened = "self.fanout.capacity.store(capacity.get(), Ordering::Release);"
-
-[[qualification]]
-failure = "audience registration escaped both the parent's ending and its own ending check"
-id = "runtime.relay-fanout.audience-ending-store"
-invariant = "runtime.relay-fanout.audience-ending"
-original = "self.fanout.capacity.swap(0, Ordering::AcqRel);"
-path = "src/runtime/relay_channel.rs"
-weakened = "self.fanout.capacity.store(0, Ordering::Release);"
 
 [[invariant]]
 claim = "An operation admitted under a runtime-state binding that a rebind supersedes either observes the new binding and is refused, or finishes before the rebind returns with everything it did visible to the rebinding side: the operation counts itself in before it reads the binding, the rebind publishes the binding before it reads the count, both reach the count by read-modify-write, and finishing releases what the read acquires."
@@ -458,7 +386,7 @@ failure = "a client batch was admitted after a stop whose drain did not count it
 id = "runtime.client-ingestor.stop-drain-loads-the-work"
 invariant = "runtime.client-ingestor.stop-fence"
 original = "self.admitted.read()"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.admitted.load(Ordering::Acquire)"
 
 [[invariant]]
@@ -472,7 +400,7 @@ failure = "an endpoint request was let in after a quiesce whose drain did not co
 id = "runtime.endpoint-request.drain-loads-the-work"
 invariant = "runtime.endpoint-request.admission-fence"
 original = "self.admitted.read()"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.admitted.load(Ordering::Acquire)"
 
 [[invariant]]
@@ -500,35 +428,31 @@ failure = "a drain observation reported no work while a batch moved from a node 
 id = "runtime.local-drain.relaxed-node-work"
 invariant = "runtime.local-drain.moving-batch"
 original = "self.admitted.load(Ordering::Acquire)"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.admitted.load(Ordering::Relaxed)"
 
 [[invariant]]
-claim = "A batch a consumer takes from a relay while a drain observes the domain is never missing from the observation: the consumer's node counts the batch before the consumer returns the relay's admission, the observation reads the relay before the node, and returning the admission releases the node's count to the observation that acquires it."
+claim = "A batch a reader takes from a relay while a drain observes the domain is never missing from the observation: the reader's node counts the batch before the relay stops counting it as unread, the observation reads the relay before the node, and taking the batch out of the unread count releases the node's count to the observation that acquires it."
 id = "runtime.local-drain.taken-batch"
 package = "nervix-server"
-test = "runtime::local_drain::loom_models::loom_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it"
+test = "runtime::local_drain::loom_models::loom_a_batch_a_reader_takes_while_a_drain_observes_is_never_missing_from_it"
 
 [[qualification]]
-failure = "a drain observation reported no work while a consumer took a batch from a relay"
+failure = "a drain observation reported no work while a reader took a batch from a relay"
 id = "runtime.local-drain.relaxed-take"
 invariant = "runtime.local-drain.taken-batch"
-original = """
-        self.admitted
-            .fetch_sub(1, Ordering::AcqRel)"""
-path = "src/runtime/relay_channel.rs"
-weakened = """
-        self.admitted
-            .fetch_sub(1, Ordering::Relaxed)"""
+original = "self.word.fetch_sub(items, Ordering::AcqRel);"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_sub(items, Ordering::Relaxed);"
 
 [[invariant]]
-claim = "A batch a relay's owner hands on to its consumer while a drain observes the domain is never missing from the observation: the consumer admits the batch before the owner hands it on, the observation reads the relay's transit before its consumers' queues, and handing on releases the consumer's admission to the observation that acquires it."
+claim = "A batch a relay hands on to its reader while a drain observes the domain is never missing from the observation: the batch counts as unread before the relay hands it on, the observation reads the relay's transit before its unread batches, and handing on releases the unread count to the observation that acquires it."
 id = "runtime.local-drain.handed-on-batch"
 package = "nervix-server"
-test = "runtime::local_drain::loom_models::loom_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it"
+test = "runtime::local_drain::loom_models::loom_a_batch_a_relay_hands_on_while_a_drain_observes_is_never_missing_from_it"
 
 [[qualification]]
-failure = "a drain observation reported no work while a relay handed a batch on to its consumer"
+failure = "a drain observation reported no work while a relay handed a batch on to its reader"
 id = "runtime.local-drain.relaxed-hand-on"
 invariant = "runtime.local-drain.handed-on-batch"
 original = "self.handed_on.hand_on(Ordering::Release);"
@@ -588,7 +512,7 @@ failure = "a drain observation saw the flush complete without the message the fl
 id = "runtime.local-drain.relaxed-obligations"
 invariant = "runtime.local-drain.flush-completion"
 original = "self.force_flushes.load(Ordering::Acquire)"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.force_flushes.load(Ordering::Relaxed)"
 
 [[invariant]]
@@ -630,7 +554,7 @@ failure = "a turn started a result behind a reading that found its unit still"
 id = "runtime.domain-rest.reading-loads-the-work"
 invariant = "runtime.domain-rest.turn-behind-reading"
 original = "self.admitted.read()"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.admitted.load(Ordering::Acquire)"
 
 [[invariant]]
@@ -644,7 +568,7 @@ failure = "a flush started a result behind a reading that found its unit still"
 id = "runtime.domain-rest.reading-loads-the-flushes"
 invariant = "runtime.domain-rest.flush-behind-reading"
 original = "self.force_flushes.fetch_add(0, Ordering::AcqRel)"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.force_flushes.load(Ordering::Acquire)"
 
 [[invariant]]
@@ -658,7 +582,7 @@ failure = "a result came and went between two still readings that count the same
 id = "runtime.domain-rest.later-reading-loads-the-work"
 invariant = "runtime.domain-rest.row-between-readings"
 original = "self.admitted.read()"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.admitted.load(Ordering::Acquire)"
 
 [[invariant]]
@@ -686,7 +610,7 @@ failure = "a reading found a turn over without the share it parked"
 id = "runtime.domain-rest.relaxed-work-before-parked-shares"
 invariant = "runtime.domain-rest.record-left-parked"
 original = "self.admitted.read()"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.admitted.load(Ordering::Relaxed)"
 
 [[invariant]]
@@ -700,7 +624,7 @@ failure = "a reading found a turn over without the record its branch keeps"
 id = "runtime.domain-rest.relaxed-work-before-kept-records"
 invariant = "runtime.domain-rest.record-left-waiting"
 original = "self.admitted.read()"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.admitted.load(Ordering::Relaxed)"
 
 [[invariant]]
@@ -714,7 +638,7 @@ failure = "an ownership drain must see either the outstanding flush or the work 
 id = "runtime.ownership-handoff.relaxed-obligations"
 invariant = "runtime.ownership-handoff.flush-completion"
 original = "self.force_flushes.load(Ordering::Acquire)"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.force_flushes.load(Ordering::Relaxed)"
 
 [[invariant]]
@@ -728,7 +652,7 @@ failure = "an ownership drain missed a row on its way through a guest"
 id = "runtime.ownership-handoff.relaxed-admitted-work"
 invariant = "runtime.ownership-handoff.unflushed-input"
 original = "self.admitted.load(Ordering::Acquire)"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.admitted.load(Ordering::Relaxed)"
 
 [[qualification]]
@@ -736,7 +660,7 @@ failure = "an ownership drain missed a row on its way through a guest"
 id = "runtime.ownership-handoff.relaxed-unflushed-guests"
 invariant = "runtime.ownership-handoff.unflushed-input"
 original = "self.unflushed_guests.load(Ordering::Acquire)"
-path = "src/runtime/entity_gate.rs"
+path = "src/runtime/entity_gate/counters.rs"
 weakened = "self.unflushed_guests.load(Ordering::Relaxed)"
 
 [[invariant]]
