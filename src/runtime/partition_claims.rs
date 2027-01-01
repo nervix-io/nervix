@@ -1710,6 +1710,56 @@ impl Runtime {
         }
     }
 
+    /// Has the unit `subject` names as holder confirm a removal on its replicas after an earlier
+    /// `Stored` forget already dropped the holder's local copy.
+    ///
+    /// Waits for the claimant's replicas like [`Self::forget_claimed_keys`], and also sends the
+    /// follow-up forget with [`HeldBy::Nobody`] once the moved branch is missing from this unit's
+    /// catalog and every partition view in `transition` confirms that the branch ended everywhere.
+    /// A temporary absence during a state replacement such as a WASM reset still sees the branch
+    /// named in its partition view and keeps waiting for the replacement state.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant confirms a locally-forgotten key on its holder's replicas once \
+                      per claim, again only once its unit got another replica"
+        )
+    )]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn forget_claimed_keys_after_local_forget(
+        &self,
+        subject: &PartitionClaimSubject,
+        page: &ForgetPage,
+        taken: &TakenOver,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        incarnation: Option<u64>,
+        ended: &CancellationToken,
+    ) -> Option<error_stack::Result<(), PartitionClaimError>> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let held = self
+                .until_replicas_hold_or_branch_ended(
+                    taken,
+                    &subject.domain,
+                    transition,
+                    key,
+                    incarnation,
+                    ended,
+                )
+                .await?;
+            match self
+                .forget_held_keys(subject, page, &held, ForgetAwaitedBy::Transition, ended)
+                .await?
+            {
+                Ok(ForgetOutcome::Forgotten) => return Some(Ok(())),
+                Ok(ForgetOutcome::NotAsked) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+
     /// Has the unit `subject` names as holder forget the keys of `page`, which this node has stored
     /// and `held` confirmed, unless the claimant's unit has another replica by the time the holder
     /// is asked. It is taken like every claim step, so [`Self::until_partition_step`] says when a
