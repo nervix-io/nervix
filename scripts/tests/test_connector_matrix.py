@@ -20,8 +20,9 @@ def declarations():
             "locator": "TOPIC 'orders' (kafka_topic)", "options": [],
             "modes": ["NO ACK", "ACK SEQUENTIAL ACK TIMEOUT 5s"],
             "quiesce": ["SUSPEND"], "metadata": ["metadata.offset: I64 OPTIONAL"],
-            "rate_limit": {"class": "pause_and_skip", "pause": ["NO ACK", "ACK SEQUENTIAL"],
-                           "skip": ["NO ACK", "ACK SEQUENTIAL"], "refused": [], "pause_refusal": None},
+            "rate_limit": {"class": "pause_and_skip_return", "pause": ["NO ACK", "ACK SEQUENTIAL"],
+                           "skip": ["NO ACK", "ACK SEQUENTIAL"], "refused": [], "pause_refusal": None,
+                           "return_guarantee": "seeks each partition back to its earliest returned record"},
             "payload": ["payload.bytes: U64"],
             "headers": {"layout": "ordered_repeats", "names": "exact",
                         "layout_meaning": "every header in the order it was written",
@@ -470,7 +471,7 @@ class ConnectorMatrixTests(unittest.TestCase):
         surface = declarations()
         policy = {"position": {"replayable": "Positions can be replayed."},
                   "confirmation": {"answered": "The transport answered."},
-                  "rate_limit": {"pause_and_skip": "The transport keeps what the host has not taken."}}
+                  "rate_limit": {"pause_and_skip_return": "The transport keeps what the host returns."}}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "docs/src").mkdir(parents=True)
@@ -494,7 +495,7 @@ class ConnectorMatrixTests(unittest.TestCase):
                           "order it was written; a name matches only itself |",
                           output["docs/src/emitters.md"])
             self.assertIn("| `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL` | `NO ACK`, `ACK SEQUENTIAL` | None | The transport keeps "
-                          "what the host has not taken. |", output["docs/src/ingestors.md"])
+                          "what the host returns. |", output["docs/src/ingestors.md"])
             policy["rate_limit"]["unheld"] = "Not declared by this export."
             with self.assertRaisesRegex(ValueError, "rate_limit"):
                 matrix.documents(root, surface, reasons(), policy)
@@ -514,17 +515,13 @@ class ConnectorMatrixTests(unittest.TestCase):
             "Returns read messages on `PAUSE`: seeks each partition back to its earliest returned record.")
         self.assertEqual(
             matrix.rate_limit_text({
-                "class": "pause_and_skip", "pause": ["NO ACK"], "skip": ["NO ACK"],
-                "refused": [], "pause_refusal": None,
-            }),
-            "Accepts `PAUSE` in `NO ACK`; accepts `SKIP` in `NO ACK`.")
-        self.assertEqual(
-            matrix.rate_limit_text({
-                "class": "pause_in", "pause": ["ACK SEQUENTIAL"],
+                "class": "pause_in_return", "pause": ["ACK SEQUENTIAL"],
                 "skip": ["ACK SEQUENTIAL", "NO ACK"], "refused": [],
                 "pause_refusal": "In NO ACK the broker deletes a delivery when it sends it",
+                "return_guarantee": "cancels the consumer and requeues returned deliveries",
             }),
             "Accepts `PAUSE` in `ACK SEQUENTIAL`; accepts `SKIP` in `ACK SEQUENTIAL`, `NO ACK`. "
+            "Returns read messages on `PAUSE`: cancels the consumer and requeues returned deliveries. "
             "Refuses `PAUSE` elsewhere: In NO ACK the broker deletes a delivery when it sends it.")
         self.assertEqual(
             matrix.rate_limit_text({

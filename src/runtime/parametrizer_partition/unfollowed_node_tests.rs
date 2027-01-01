@@ -26,7 +26,7 @@ use super::{
         GrowingCount, ScheduledPartition, assert_counts_in, by_tenant, hear, hear_table, node,
         restored,
     },
-    test_fixtures::test_table,
+    test_fixtures::owners_test_table,
     tests::tenant,
     *,
 };
@@ -308,9 +308,9 @@ async fn a_table_that_was_read_before_a_question_is_not_taken_in() {
     let service = &node.partition.service;
     let former = FormerViews::default();
     let acme = node.partition.count_ahead(&tenant("acme"), 4);
-    let read = |version, name: &str| OwnersTable {
-        owner: service.scheduled_owner.clone(),
-        table: test_table(version, [(tenant(name), 4)]),
+    let read = |version, name: &str| {
+        let owner = service.scheduled_owner.clone();
+        owners_test_table(owner, version, [(tenant(name), 4)])
     };
 
     let heard = service.view.load().heard;

@@ -26,7 +26,7 @@ use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
 use nervix_models::CheckpointRevision;
 use nervix_primitives::{
     publication::ArcSwap,
-    sync::{Arc, Notify, StdArc},
+    sync::{Arc, Notify, StdArc, watch},
 };
 
 use super::{BranchKey, ClaimedCopy, branch_key::BranchKeyPageBudget};
@@ -62,6 +62,10 @@ struct CatalogShared {
     /// these changes, to the task that makes these offers. A signal that arrives while that task is
     /// busy is kept as its permit.
     changed: Notify,
+    /// Advances each time a branch entry is removed from this catalog. Multi-subscriber waits for
+    /// a missing branch subscribe here rather than sharing [`Self::changed`], which uses
+    /// `notify_one` exclusively for the branch-offer task.
+    removals: watch::Sender<u64>,
 }
 
 /// One branch state's entry in the catalog of the entity it belongs to.
@@ -225,6 +229,7 @@ impl BranchCheckpointCatalog {
                     removals: ChangeOrder::default(),
                 }),
                 changed: Notify::new(),
+                removals: watch::channel(0).0,
             }),
         }
     }
@@ -357,12 +362,12 @@ impl BranchCheckpointCatalog {
         &self,
         registration: &CatalogRegistration,
         change: impl FnMut(&mut CatalogState, CatalogEntry) -> EntryChange,
-    ) {
+    ) -> EntryChange {
         self.change_entry(
             &registration.branch,
             Some(registration.registration),
             change,
-        );
+        )
     }
 
     /// Change the entry of `branch` through `change`, when it has one, and `registration` holds it
@@ -378,7 +383,7 @@ impl BranchCheckpointCatalog {
         branch: &Option<BranchKey>,
         registration: Option<NonZeroU64>,
         mut change: impl FnMut(&mut CatalogState, CatalogEntry) -> EntryChange,
-    ) {
+    ) -> EntryChange {
         let mut changed = EntryChange::Unchanged;
         self.shared.published.rcu(|current| {
             changed = EntryChange::Unchanged;
@@ -401,6 +406,7 @@ impl BranchCheckpointCatalog {
         if changed == EntryChange::Listed {
             self.shared.changed.notify_one();
         }
+        changed
     }
 
     /// The copy that the state `branch` has here started from, or nothing while it has none. It
@@ -485,6 +491,12 @@ impl BranchCheckpointCatalog {
     pub(super) fn signal_news(&self) {
         self.shared.changed.notify_one();
     }
+
+    /// Subscribes to removals of branch entries from this catalog. Callers mark it seen before
+    /// reading the catalog so a removal between the read and awaiting is not missed.
+    pub(super) fn subscribe_removals(&self) -> watch::Receiver<u64> {
+        self.shared.removals.subscribe()
+    }
 }
 
 impl Default for BranchCheckpointCatalog {
@@ -522,7 +534,7 @@ impl CatalogRegistration {
 impl Drop for CatalogRegistration {
     fn drop(&mut self) {
         let registration: &Self = self;
-        registration
+        let changed = registration
             .catalog
             .update_entry(registration, |next, entry| {
                 next.entries.remove(&registration.branch);
@@ -533,6 +545,13 @@ impl Drop for CatalogRegistration {
                 next.discard_old_removals();
                 EntryChange::Listed
             });
+        if changed == EntryChange::Listed {
+            registration.catalog.shared.removals.send_modify(|count| {
+                *count = count
+                    .checked_add(1)
+                    .assured("a catalog records one removal per branch drop, far fewer than 2^64");
+            });
+        }
     }
 }
 

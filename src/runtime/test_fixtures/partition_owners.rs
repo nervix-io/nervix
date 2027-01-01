@@ -130,6 +130,7 @@ impl SilentOwner {
         }
         let total = u64::try_from(entries.len()).expect("a test table has few branches");
         self.table.send_replace(Some(BranchOwnershipAnswer::Table {
+            start: parametrizer_partition::test_table_start(),
             version,
             total,
             entries,

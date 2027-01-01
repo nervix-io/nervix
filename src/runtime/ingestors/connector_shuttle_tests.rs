@@ -627,12 +627,13 @@ enum HoldMeets {
 struct AllowanceDeadline;
 
 /// A broker ingestor whose transport holds a message from the start, read for a host whose
-/// allowance is spent, and a quiesce change or a stop that meets the loop's hold at any point.
+/// allowance is spent, and a quiesce change or a stop that meets the loop's post-return hold at
+/// any point.
 ///
-/// The loop only services its transport while the allowance is spent. A quiesce change cancels
-/// the service and brings the loop back for a new turn. Once the allowance returns, the service
-/// ends before the loop reads the waiting message. A stop ends the service and closes the
-/// transport without waiting for the allowance's deadline.
+/// The loop reads the message, returns it unconsumed, and services its transport while holding. A
+/// quiesce change cancels the service and brings the loop back for a new turn. Once the allowance
+/// returns, the service ends before the loop reads the returned message again and takes it in. A
+/// stop ends the service and closes the transport without waiting for the allowance's deadline.
 fn spent_allowance_hold(meets: HoldMeets) {
     // Timeout triggers are thread-local rather than per execution, so every execution starts
     // without the trigger an earlier one registered.
@@ -652,7 +653,6 @@ fn spent_allowance_hold(meets: HoldMeets) {
         let allowance = Arc::new(ScriptedAllowance::spent(Duration::from_secs(3600)));
         let (shutdown, shutdown_rx) = watch::channel(false);
         let check = nervix_primitives::task::spawn({
-            let signals = signals.clone();
             let control = control.clone();
             let allowance = allowance.clone();
             let maintenance_started = maintenance_started.clone();
@@ -661,12 +661,12 @@ fn spent_allowance_hold(meets: HoldMeets) {
                 maintenance_started.notified().await;
                 if let HoldMeets::QuiesceChange = meets {
                     control.change_quiesce();
-                    // The new turn asks its budget again and holds again.
+                    // The new turn reads the returned message, returns it again, and holds again.
                     allowance.held_back.notified().await;
                     maintenance_started.notified().await;
                     allowance.return_room();
                     trigger_timeouts(|labels| labels.get::<AllowanceDeadline>().is_some());
-                    signals.took.notified().await;
+                    control.took_in.notified().await;
                 }
                 shutdown.send_replace(true);
                 // The transport stays open until the loop stops, so only the stop ends a read.
@@ -679,7 +679,7 @@ fn spent_allowance_hold(meets: HoldMeets) {
             IngestorLoopHost::new(
                 RecordingHost::new(events.clone(), control.clone()).with_allowance(allowance),
             ),
-            gathering_policy(1),
+            gathering_policy(1).with_rate_limit_return(true),
             shutdown_rx,
             nervix_connector::RetryBackoffSettings::default(),
         )
@@ -689,9 +689,6 @@ fn spent_allowance_hold(meets: HoldMeets) {
             .assured("the check task ends once it stopped the ingestor");
 
         let events = events.events();
-        let first_read = events
-            .iter()
-            .position(|event| matches!(event, ReadEvent::Took(_)));
         let holds = events
             .iter()
             .filter(|event| matches!(event, ReadEvent::HoldEnded))
@@ -704,14 +701,18 @@ fn spent_allowance_hold(meets: HoldMeets) {
                     ReadEvent::MaintenanceStarted
                         | ReadEvent::MaintenanceEnded
                         | ReadEvent::Took(_)
+                        | ReadEvent::Returned(_)
                         | ReadEvent::Closed
                 )
             })
             .collect();
         match meets {
             HoldMeets::QuiesceChange => {
-                let first_read = first_read.assured("the loop reads once the allowance returns");
-                let held_back = events[..first_read]
+                let took_in = events
+                    .iter()
+                    .position(|event| *event == ReadEvent::TookIn(vec![1]))
+                    .assured("the loop takes the returned message in once the allowance returns");
+                let held_back = events[..took_in]
                     .iter()
                     .filter(|event| matches!(event, ReadEvent::HeldBack))
                     .count();
@@ -720,7 +721,7 @@ fn spent_allowance_hold(meets: HoldMeets) {
                     "the loop held back before the quiesce change and again after it: {events:?}"
                 );
                 assert!(
-                    events[first_read..]
+                    events[took_in..]
                         .iter()
                         .all(|event| !matches!(event, ReadEvent::HeldBack)),
                     "the returned allowance holds nothing back: {events:?}"
@@ -729,30 +730,39 @@ fn spent_allowance_hold(meets: HoldMeets) {
                 assert_eq!(
                     transport_activity,
                     [
+                        &ReadEvent::Took(1),
+                        &ReadEvent::Returned(vec![1]),
                         &ReadEvent::MaintenanceStarted,
                         &ReadEvent::MaintenanceEnded,
+                        &ReadEvent::Took(1),
+                        &ReadEvent::Returned(vec![1]),
                         &ReadEvent::MaintenanceStarted,
                         &ReadEvent::MaintenanceEnded,
                         &ReadEvent::Took(1),
                         &ReadEvent::Closed,
                     ]
                 );
-                assert!(
-                    events.contains(&ReadEvent::TookIn(vec![1])),
-                    "the waiting message reached the host: {events:?}"
-                );
+                assert_every_taken_position_taken_in_first(&events);
             }
             HoldMeets::Stop => {
-                assert_eq!(first_read, None, "a stopped loop read nothing: {events:?}");
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| !matches!(event, ReadEvent::TookIn(_))),
+                    "a stopped loop took nothing in while held: {events:?}"
+                );
                 assert_eq!(holds, 1, "the stop ended the one hold: {events:?}");
                 assert_eq!(
                     transport_activity,
                     [
+                        &ReadEvent::Took(1),
+                        &ReadEvent::Returned(vec![1]),
                         &ReadEvent::MaintenanceStarted,
                         &ReadEvent::MaintenanceEnded,
                         &ReadEvent::Closed,
                     ]
                 );
+                assert_every_taken_position_taken_in_first(&events);
             }
         }
     });

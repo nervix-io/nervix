@@ -314,11 +314,10 @@ impl IngestorDeclaration for SqsQueueIngestor {
         // ChangeMessageVisibilityBatch (up to ten per request), without failure reporting or
         // RETRY POLICY pacing.
         rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
-            returns: crate::RateLimitReturn::Return {
-                guarantee: "every returned message has been made visible again at once via \
-                            ChangeMessageVisibilityBatch (up to ten per request) once the queue \
-                            service answered, with no receive outstanding during the pause",
-            },
+            return_guarantee: "every returned message has been made visible again at once via \
+                               ChangeMessageVisibilityBatch (up to ten per request) once the \
+                               queue service answered, with no receive outstanding during the \
+                               pause",
         },
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",

@@ -197,6 +197,7 @@ fn recorded(key: &BranchKey) -> ClaimProgress {
     ClaimProgress::Recorded {
         key: key.clone(),
         since: 1,
+        incarnation: None,
         copies: crate::runtime::partition_claims::LocatedKey::only_in(Unit::partition(1)),
     }
 }

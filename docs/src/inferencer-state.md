@@ -349,6 +349,11 @@ A promoted replica holds at least the generation it last fetched. A former owner
 fenced by the committed schedule and runs none of the recovered branches. See [When The Former Owner
 Is Gone](./shutdown.md#when-the-former-owner-is-gone).
 
+The list of the parametrizer partition's branches comes back apart from the snapshots, and can be
+older than they are. A branch it does not name ends with its tensors, also on a node that was never
+down. A key that returns then starts from `INITIALIZE`. The inferencer [reports these
+branches](./processors.md#branches-lost-with-their-list) once at `info` and counts them.
+
 A restarted node reopens each branch at the newest snapshot on its own storage under the identity
 the committed schedule publishes, subject to the incarnation rule above. `STOP` followed by `START`
 retains the final generation the graceful stop persisted.
@@ -427,9 +432,9 @@ effects need an emitter whose writes are idempotent.
 | `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the static state bytes per branch, the state schema and each state field's type, `INITIALIZE` value, reading input and `SAVE` output, the complete declaration, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their native tensor bytes (also shown as `private state bytes`), the loaded model sessions its branches run, each once, and the native memory those hold, and the working memory of their runs in progress, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
 | `SHOW INFERENCER <name> STATE <table>` | Through the shared state-table envelope: the `header` table, one row per selected branch with its fingerprint, incarnation, publication and persisted revisions, tensor bytes, replica counts and persistence stage; the `state` table, one row per branch with one typed column per state field, which `WHERE state.<field>` filters |
 | `DELETE INFERENCER <name> STATE state` and `UPDATE INFERENCER <name> STATE state SET ...` | Through the [shared state-change path](./state-inspection.md#changing-state): `DELETE` removes each selected branch's carried record and publishes empty state so the branch's next accepted message starts from `INITIALIZE`; `UPDATE` replaces named fields with exact `F32` bits between two model calls and publishes the next generation for snapshots, replicas, restarts and planned moves; `header` stays read-only and stateless inferencers are refused |
-| Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_sessions`, `nervix_inferencer_session_bytes`, `nervix_inferencer_run_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit |
+| Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_sessions`, `nervix_inferencer_session_bytes`, `nervix_inferencer_run_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit, and [`nervix_graph_node_lost_branches_total`](./metrics-and-observability.md#lost-branches) for the branches lost with their list |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `inferencer` component it reset, with the cause |
-| Server log | A failed snapshot publication or persistence at `warn`, at most once per unit per snapshot interval |
+| Server log | A failed snapshot publication or persistence at `warn`, at most once per unit per snapshot interval; the branches lost with their list at `info`, once per unit each time the list came back older |
 
 Both reads are read-only. A description reads published generations and owner observations; a
 state read pages the immutable generation each selected branch published. Neither takes a branch's

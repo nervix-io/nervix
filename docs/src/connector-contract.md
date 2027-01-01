@@ -2800,7 +2800,7 @@ for its ingestor to present again because every data-path permit is held. Only a
 body its sender still holds with a retryable refusal. A waiting payload holds the ingestor's loop,
 so the ingestor takes nothing further from its transport, and the loop keeps driving the
 transport's `IngestorReadHold` session control, without a deadline, for as long as the payload
-waits; see [Read budgets, returning excess reads, and rate-limit holds](#read-budgets-returning-excess-reads-and-rate-limit-holds). It does the same while the
+waits; see [Returning excess reads and rate-limit holds](#returning-excess-reads-and-rate-limit-holds). It does the same while the
 rows of a batch wait for a relay whose readers are behind. The waiting payload counts
 as work its execution unit admitted, so a drain, an ownership handoff and a graceful stop wait for
 it. Once dispatched, an acknowledged batch stays outstanding through its ACK roots, while the rows
@@ -2983,23 +2983,22 @@ group only when a hold comes close to the bound. The sending node reports the he
 long as their delivery waits, so a hold does not use up the ingestor's `ACK TIMEOUT`. Only a hold
 that outlasts the five-minute bound fails the rows, and the ingestor delivers them again.
 
-### Read budgets, returning excess reads, and rate-limit holds
+### Returning excess reads and rate-limit holds
 
 An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. Each entity declares
-whether its delivery modes accept `PAUSE` and, when they do, whether the connector returns excess
-read messages (`RateLimitReturn::Return`) or still relies on a pre-read counting budget
-(`RateLimitReturn::BudgetedRead`). The host owns the allowance of each execution unit, splits read
-batches through the proved `nervix_rate_limit::split_read` decision, and consumes `SKIP` or
-never-admissible payloads as `THROTTLED` / `LIMIT` / `EVALUATION` errors without holding them. A
-connector learns of `PAUSE` through `BrokerIngestorConnector::return_positions` (when it declares
-return support), through `IngestorBatchRequest::max_messages` (while it still uses pre-read
-budgets), and through the optional `IngestorReadHold` session-control hook, which the loop also
-drives while it waits for a step of its host.
+whether its delivery modes accept `PAUSE` and the return guarantee its connector upholds when
+returning excess messages. Every ingestor reads strictly according to its delivery mode; no
+ingestor asks its rate limit before reading, and the connector contract offers no pre-read
+allowance budget. The host owns the allowance of each execution unit, splits read batches through
+the proved `nervix_rate_limit::split_read` decision, and consumes `SKIP` or never-admissible
+payloads as `THROTTLED` / `LIMIT` / `EVALUATION` errors without holding them. A connector learns
+of `PAUSE` through `BrokerIngestorConnector::return_positions` and through the optional
+`IngestorReadHold` session-control hook, which the loop also drives while it waits for a step of
+its host.
 
-**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `RABBITMQ QUEUE`, `SQS QUEUE`).** For a broker
-entity that declares `RateLimitReturn::Return`,
-the host does not ask for a pre-read `read_budget`: every read asks for the delivery mode's full
-window (one message under `NO ACK` and `ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
+**Stop-and-return path (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `RABBITMQ QUEUE`, `SQS QUEUE`).**
+Every read asks for the delivery mode's full window (one message under `NO ACK` and
+`ACK SEQUENTIAL`, `MAX` under `ACK PARALLEL`). At intake,
 the host costs the batch once, walks the messages in read order through `split_read`, accepts or
 skips the leading messages, and stops at the first message refused by a `PAUSE` clause. Nothing at
 or after the stop is judged, charged, decoded, accepted, or skipped. The host drops the returned
@@ -3018,33 +3017,28 @@ after intake and settles each consumed prefix delivery independently through `In
 one failed delivery never rejects a healthy sibling and only deliveries still in the graph remain
 pending on the broker. Once the return succeeds, the host waits on the refusing clause's declared
 pacing timer (`hold_for_allowance`), flushing its open ingest group on cadence and servicing
-`IngestorReadHold` maintenance; a quiesce change, `STOP`, move, or `ALTER` ends the wait
-immediately with no read underway. A failed `return_positions` call suspends the transport (for
-replayable transports) or invalidates the connector's pull or consumer so the loop resumes cleanly,
-and retries on the declared retry cadence before reading again, still without rejecting or charging
-redeliveries.
+`IngestorReadHold` maintenance; `IngestorLoopServices::record_rate_limit_hold_started` counts each
+pause as it starts and `record_rate_limit_hold_ended` adds its length once it ends. A quiesce
+change, `STOP`, move, or `ALTER` ends the wait immediately with no read underway. A failed
+`return_positions` call suspends the transport (for replayable transports) or invalidates the
+connector's pull or consumer so the loop resumes cleanly, and retries on the declared retry cadence
+before reading again, still without rejecting or charging redeliveries.
 
-**Pre-read budget path (transitional; no entity currently uses it).** Every pausing entity now
-declares `RateLimitReturn::Return`. The transitional `IngestorLoopServices::read_budget` path
-remains in the host until its dedicated removal task cleans it out. In both paths,
-`IngestorLoopServices::record_rate_limit_hold_started` counts each pause as it starts and
-`record_rate_limit_hold_ended` adds its length once it ends.
-
-The broker loop drives `IngestorReadHold` during any rate-limit wait (pre-read or post-return), and
-beside every step of its host that waits: the intake of a batch, the replay of what a pause
-retained, and each flush of the open ingest group, the ones before a suspension, a retry wait and
-the end of the instance included. Such a step waits for a data-path permit, for memory, or for a
-relay whose readers are behind, and that wait has no bound of its own. A rate-limit wait passes its
-allowance deadline to the hook. A step passes none, and the loop stops polling the hook once the
-step is done. The loop drives the hook only for a transport it has resumed and that needs no resume
-since. A wait for a batch's acknowledgements is not such a step, and services nothing.
+The broker loop drives `IngestorReadHold` during a rate-limit pause wait, and beside every step of
+its host that waits: the intake of a batch, the replay of what a pause retained, and each flush of
+the open ingest group, the ones before a suspension, a retry wait and the end of the instance
+included. Such a step waits for a data-path permit, for memory, or for a relay whose readers are
+behind, and that wait has no bound of its own. A rate-limit wait passes its allowance deadline to
+the hook. A step passes none, and the loop stops polling the hook once the step is done. The loop
+drives the hook only for a transport it has resumed and that needs no resume since. A wait for a
+batch's acknowledgements is not such a step, and services nothing.
 
 The hook services transport control. A transport that must read to keep its session, such as a
 WebSocket client that answers pings, parks what it reads in a declared read-ahead that its next read
-hands over first. It reads nothing further once that read-ahead is full. A transport error before a
-read follows the broker loop's [retry cadence](#retry-cadence). A transport error beside a step
-judges nothing of the step, which goes on to its end: the loop reports the error and services the
-transport again on the same cadence.
+hands over first. It reads nothing further once that read-ahead is full. A transport error during a
+pause wait follows the broker loop's [retry cadence](#retry-cadence). A transport error beside a
+step judges nothing of the step, which goes on to its end: the loop reports the error and services
+the transport again on the same cadence.
 
 On RabbitMQ (`RABBITMQ QUEUE` in `ACK SEQUENTIAL` and `ACK PARALLEL`), `return_positions` first
 cancels the active AMQP consumer (`basic.cancel` with `nowait = false`, bounded by

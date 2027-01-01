@@ -666,14 +666,12 @@ impl IngestorDeclaration for PulsarTopicIngestor {
         // returned unacknowledged messages, advancing the consumer epoch on FAILOVER and EXCLUSIVE
         // subscriptions so accepted messages acknowledged before the request are not repeated.
         rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
-            returns: crate::RateLimitReturn::Return {
-                guarantee: "the consumer pauses flow permits so the broker sends no more messages \
-                            while waiting, asks the broker to redeliver the returned \
-                            unacknowledged message ids in one request per topic, and on FAILOVER \
-                            or EXCLUSIVE subscriptions advances the consumer epoch and discards \
-                            stale prefetched deliveries so accepted messages acknowledged before \
-                            the request are not repeated",
-            },
+            return_guarantee: "the consumer pauses flow permits so the broker sends no more \
+                               messages while waiting, asks the broker to redeliver the returned \
+                               unacknowledged message ids in one request per topic, and on \
+                               FAILOVER or EXCLUSIVE subscriptions advances the consumer epoch \
+                               and discards stale prefetched deliveries so accepted messages \
+                               acknowledged before the request are not repeated",
         },
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",

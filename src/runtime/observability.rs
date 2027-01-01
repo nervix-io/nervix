@@ -220,25 +220,25 @@ impl Runtime {
         );
     }
 
-    /// Count `branches` branches of `window` that ended after a restore brought them back, because
-    /// their parametrizer partition's list of branches does not name them.
+    /// Count `branches` branches of the graph node `node` that its partition lost, with what the
+    /// graph node kept of them here.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one processor restore compares its branches with their partition's list once"
+            reason = "a unit reports the branches it lost once for each list that came back older"
         )
     )]
-    pub(super) fn observe_lost_window_branches(
+    pub(super) fn observe_lost_branches(
         &self,
         domain: &DomainName,
-        window: &ModelName,
+        node: &NodeRef,
         branches: usize,
     ) {
         let dispatcher = self.inner.remote_dispatcher.load();
-        self.inner.metrics.record_lost_window_branches(
+        self.inner.metrics.record_lost_branches(
             domain,
-            window,
+            node,
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             branches,
         );

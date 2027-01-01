@@ -2238,9 +2238,17 @@ since its last periodic save, or a running copy with the domain time it was publ
 that continues from a running copy is reported at `info` with the copy's age and counted in
 `nervix_window_state_recoveries_total`. The list of branches of the parametrizer's partition survives
 apart from those copies and can be older than they are. A branch it does not name ends with every
-row its copy held, which is reported at `info` and counted in `nervix_window_lost_branches_total`;
-see [Window Acknowledgements And
+row its copy held; see [Window Acknowledgements And
 Recovery](processors.md#window-acknowledgements-and-recovery).
+
+That list can also come back older while the window's own node was never down. One node keeps the
+list of each parametrizer partition. When that node is lost, the copy of the list on the node that
+takes over decides which branches go on. A branch that began after that copy ends on every node,
+with all that the graph nodes kept of it: a window's rows, a deduplicator's keys, the state of an
+inferencer or of a WASM guest, the rows a reorderer holds and the records a correlator holds. The
+nodes that kept it [report the loss at `info`](processors.md#branches-lost-with-their-list) and
+count it in `nervix_graph_node_lost_branches_total`. An orderly shutdown and a planned move lose no
+branch this way, because the list is saved as they end.
 
 A correlator's branch publishes the records it holds when one arrived or left since its last
 publication. After a crash, a forced ending, a forced recovery or a host power loss, the branch
@@ -2639,10 +2647,11 @@ until its unit has found the branch in the list of the parametrizer partition th
 are recovered apart, so a copy can belong to a branch the partition has since evicted. This node can
 also have missed that the branch began. So the unit first has the partition's owner
 [confirm](branch-owned-runtime.md) the list that this node holds. It then compares its branches with
-that list, and does so again whenever the list changes. A branch the list names releases what is due,
-and a branch it does not name ends with what it held. Input that reaches the branch also proves that
-the partition has it. An unparametrized processor has one branch, which nothing removes, and waits
-for nothing.
+that list, and does so again whenever the list changes. A branch the list names releases what is
+due, and a branch it does not name ends with what it held. The unit [reports
+it](processors.md#branches-lost-with-their-list) if the partition lost it rather than ended it.
+Input that reaches the branch also proves that the partition has it. An unparametrized processor has
+one branch, which nothing removes, and waits for nothing.
 
 A window reopens in the node's state-read memory, which it takes whole before it opens anything and
 gives back once its rows are the running window's. The held rows of a reorderer branch and the

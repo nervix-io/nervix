@@ -3,10 +3,9 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The compiled form of an ingestor's rate-limit plan; one execution unit's allowance;
-//!   the read budget an on-demand source is asked for; what each payload costs in each clause,
-//!   measured once per read before its codec decodes it; admission; and the rejection of a payload
-//!   whose cost exceeds its burst or current allowance, or whose measure fails. The rejection is
-//!   counted and offered to the ingestor's own error arms.
+//!   what each payload costs in each clause, measured once per read before its codec decodes it;
+//!   admission; and the rejection of a payload whose cost exceeds its burst or current allowance,
+//!   or whose measure fails. The rejection is counted and offered to the ingestor's own error arms.
 //! - **Depends on.** The typed rate-limit plan, the allowance engine, compiled measure programs,
 //!   the ingest metadata projection, and the node's executor, metrics and runtime events.
 //! - **Must not know.** A connector driver, the codec, how a payload's position is settled, or how
@@ -20,19 +19,15 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{
-    fmt,
-    num::{NonZeroU32, NonZeroUsize},
-};
+use std::{fmt, num::NonZeroU32};
 
 use arrow_array::RecordBatchOptions;
 use error_stack::ResultExt as _;
-use nervix_connector::{IngestMetadataRow, IngestorReadBudget};
+use nervix_connector::IngestMetadataRow;
 use nervix_models::{DurationValue, IngestorPayloadField, RateLimitBehavior};
 use nervix_primitives::time::uuid_v7;
 use nervix_rate_limit::{
-    Admission, Charge, Clause, Limiter, Quota, ReadMessageVerdict, SplitRead, UnitCapacity,
-    split_read,
+    Admission, Charge, Clause, Limiter, Quota, ReadMessageVerdict, SplitRead, split_read,
 };
 use uuid::Uuid;
 
@@ -51,9 +46,6 @@ use crate::{metrics::IngestorRateLimitCounters, registry::RateLimitCharge};
 #[derive(Debug)]
 pub(crate) struct BoundRateLimit {
     clauses: Vec<BoundClause>,
-    /// The positions of the `PAUSE` clauses, which alone take part in sizing and pausing reads
-    /// before taking messages from the source.
-    pause_clauses: Vec<usize>,
     /// What the clauses' measure programs read of each payload. Absent where no clause runs one.
     measured: Option<Arc<IngestMetadataProjection>>,
 }
@@ -86,11 +78,7 @@ impl BoundRateLimit {
         ) -> Result<CompiledProgramWithMaterializedInterest, E>,
     ) -> Result<Self, E> {
         let mut bound = Vec::with_capacity(clauses.len());
-        let mut pause_clauses = Vec::new();
-        for (position, clause) in clauses.iter().enumerate() {
-            if clause.behavior == RateLimitBehavior::Pause {
-                pause_clauses.push(position);
-            }
+        for clause in clauses {
             let charge = match &clause.charge {
                 RateLimitCharge::Payload => BoundCharge::Payload,
                 RateLimitCharge::PayloadFact(fact) => BoundCharge::PayloadFact(*fact),
@@ -104,7 +92,6 @@ impl BoundRateLimit {
         }
         Ok(Self {
             clauses: bound,
-            pause_clauses,
             measured,
         })
     }
@@ -192,46 +179,6 @@ impl UnitAllowance {
             bound,
             reporting,
         }
-    }
-
-    /// How many messages the next read may take: the `window` its delivery mode leaves room for,
-    /// lowered to how many payloads the `PAUSE` clauses admit now. `SKIP` clauses never size or
-    /// delay a read; they judge each payload after it is read.
-    pub(super) fn read_budget(&self, window: NonZeroUsize) -> IngestorReadBudget {
-        if self.bound.pause_clauses.is_empty() {
-            return IngestorReadBudget::Take(window);
-        }
-        let now = Instant::now();
-        match self
-            .limiter
-            .unit_capacity_at(&self.bound.pause_clauses, now)
-        {
-            Ok(UnitCapacity::Available(units)) => {
-                let units: usize = units.get().arch_into();
-                let units = NonZeroUsize::new(units)
-                    .verified("an available capacity admits at least one payload");
-                IngestorReadBudget::Take(window.min(units))
-            }
-            Ok(UnitCapacity::ExhaustedUntil(until)) => IngestorReadBudget::WaitUntil(until),
-            Err(error) => self.unsized_read(window, &error),
-        }
-    }
-
-    /// The budget of a read the allowance could not size. Every clause is direct and read at the
-    /// node's monotonic clock, so this is a defect of the allowance; the read takes its window and
-    /// admission, which charges every payload it took, reports the same failure as the intake's.
-    fn unsized_read(
-        &self,
-        window: NonZeroUsize,
-        error: &Report<nervix_rate_limit::AdmissionError>,
-    ) -> IngestorReadBudget {
-        debug!(
-            domain = self.reporting.domain.as_str(),
-            ingestor = self.reporting.ingestor.as_str(),
-            error = %format_args!("{error:#}"),
-            "a RATE LIMIT allowance could not size a read; the read takes its window"
-        );
-        IngestorReadBudget::Take(window)
     }
 
     /// What each payload costs in each clause, in the order given: `payloads` names each payload's
@@ -518,11 +465,9 @@ impl UnitAllowance {
 
     /// Judges one row of a client producer batch against every clause in written order.
     ///
-    /// Unlike [`Self::admit`], which assumes `PAUSE` clauses were pre-budgeted before reading,
-    /// this judges both `PAUSE` and `SKIP` clauses per row: a `PAUSE` refusal returns
-    /// [`RowAllowanceDecision::Paused`] with the instant the limiter gives for this row, without
-    /// charging any clause; a `SKIP` refusal returns [`RowAllowanceDecision::Rejected`] with
-    /// [`RateLimitRejectionCause::Throttled`].
+    /// A `PAUSE` refusal returns [`RowAllowanceDecision::Paused`] with the instant the limiter
+    /// gives for this row, without charging any clause; a `SKIP` refusal returns
+    /// [`RowAllowanceDecision::Rejected`] with [`RateLimitRejectionCause::Throttled`].
     pub(super) fn admit_row(
         &mut self,
         charges: &[Charge],

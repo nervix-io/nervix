@@ -168,11 +168,9 @@ impl IngestorDeclaration for ClientProducerIngestor {
         // Per-row judgement: PAUSE stops at the first row over the limit, answers it and the
         // remaining suffix "not taken", and suspends admission until the allowance refills.
         rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
-            returns: crate::RateLimitReturn::Return {
-                guarantee: "the server answers every unaccepted row as not taken and releases its \
-                            credit immediately, leaving those rows with the client library to \
-                            resend once admission opens",
-            },
+            return_guarantee: "the server answers every unaccepted row as not taken and releases \
+                               its credit immediately, leaving those rows with the client library \
+                               to resend once admission opens",
         },
         locator: None,
         options: &[],

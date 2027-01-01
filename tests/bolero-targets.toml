@@ -2172,10 +2172,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_branch_ownership_messages_round_trip/corpus"
-domain_version = 10
+domain_version = 11
 features = []
 id = "branch-ownership-wire"
-invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, a follower's question whether the revision it holds, or none, is still the owner's and the owner's word that it is, follower progress, a table publication with the revision it follows and a replacement, with each lifetime's WASM record, the revision a follower holds or none, a page query on a reserved Commands stream, the WASM generation and recovery requests with every admission and settlement answer, the refusal of an operation, one whose partition is moving to another node, and the refusal of a node that runs no graph."
+invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, a follower's question whether the revision it holds, or none, is still the owner's and the owner's word that it is, follower progress, a table publication with the revision it follows and a replacement, with each lifetime's WASM record, the revision a follower holds or none, a page query on a reserved Commands stream, a page of the table with what its owner began with, the WASM generation and recovery requests with every admission and settlement answer, the refusal of an operation, one whose partition is moving to another node, and the refusal of a node that runs no graph."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -2187,7 +2187,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_damaged_branch_table_records_fail_typed/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "branch-table-records-malformed"
 invariant = "A change of a partition's table or a page of it whose encoded bytes were cut short or altered is refused with a typed error, or is read as a message the production codec then keeps bit for bit. It never panics, and a refused one gives back the memory it was read into."
@@ -7297,21 +7297,6 @@ package = "nervix-rate-limit"
 random_iterations = 256
 source = "crates/rate-limit/src/tests.rs"
 test = "tests::bolero_quota_bounds_match_wide_integer_arithmetic"
-test_target = "lib"
-
-[[target]]
-case_timeout_seconds = 10
-corpus = "crates/rate-limit/src/__fuzz__/tests__bolero_unit_capacity_is_exactly_what_admission_takes_before_it_waits/corpus"
-domain_version = 1
-features = []
-id = "rate-limit-capacity"
-invariant = "For up to three direct clauses and a forward clock, the unit capacity the read budget asks for is exactly how many one-unit payloads admission takes at that instant before one waits, an exhausted capacity returns at the instant admission names, and admission succeeds at that instant."
-manifest = "Cargo.toml"
-max_input_bytes = 64
-package = "nervix-rate-limit"
-random_iterations = 256
-source = "crates/rate-limit/src/tests.rs"
-test = "tests::bolero_unit_capacity_is_exactly_what_admission_takes_before_it_waits"
 test_target = "lib"
 
 [[target]]

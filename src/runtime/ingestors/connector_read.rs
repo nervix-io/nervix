@@ -254,13 +254,13 @@ where
     }
 }
 
-/// How a hold before a read ended.
+/// How a `RATE LIMIT … PAUSE` hold ended.
 pub(super) enum AllowanceHoldEnd {
-    /// The allowance returns now. The loop starts its next turn, which asks for its budget again.
+    /// The allowance deadline elapsed. The loop starts its next turn and reads its delivery mode's
+    /// window again.
     Returned,
     /// The ingestor's quiesce state changed, or its stop signal changed without stopping it. The
-    /// loop starts its next turn at once, which observes the new state and holds again while the
-    /// allowance still has no room.
+    /// loop starts its next turn at once, which observes the new state.
     Restarting,
     /// The ingestor stops.
     Stopping,
@@ -276,14 +276,14 @@ enum HoldInterruption {
     Failed(Report<IngestorError>),
 }
 
-/// Holds the loop back before its next read until `until`, when the unit's `RATE LIMIT` allowance
-/// has room for a payload again, so the transport keeps what the allowance cannot admit yet.
+/// Holds the broker loop until `until`, after a `RATE LIMIT … PAUSE` clause returned excess
+/// messages, so the loop waits for the refusing clause's allowance before reading again.
 ///
-/// The hold is a deadline on the boundary's timer, after which the loop asks its budget again. A
-/// flush that falls due meanwhile needs nothing from the ingestor, so the host flushes and keeps
-/// holding. The connector services its `transport` without taking a record meanwhile, during a
-/// flush too. A quiesce change or a stop needs the loop back and ends the hold. The host counts
-/// every hold and how long it lasted.
+/// The hold is a deadline on the boundary's timer, after which the loop reads again. A flush that
+/// falls due meanwhile needs nothing from the ingestor, so the host flushes and keeps holding. The
+/// connector services its `transport` without taking a record meanwhile, during a flush too. A
+/// quiesce change or a stop needs the loop back and ends the hold. The host counts every hold and
+/// how long it lasted.
 pub(super) async fn hold_for_allowance(
     mut transport: HeldTransport<'_>,
     host: &mut IngestorLoopHost,
@@ -311,7 +311,7 @@ pub(super) async fn hold_for_allowance(
         };
         match nervix_primitives::declare_timer!(
             pacing,
-            "Hold the broker loop before a read",
+            "Hold the broker loop during a RATE LIMIT PAUSE wait",
             timeout_at(until, interrupted)
         )
         .await

@@ -11,9 +11,9 @@
 )]
 
 use nervix_models::{
-    BranchWasmStates, ClusterNodeName, CommandExecutionReference, DomainName, ModelName,
-    NodeUnitRef, ParametrizerName, PartitionEpochNumber, RemoteBranchKey, Timestamp, Unit,
-    WasmSavedStateRejection, WasmStateGeneration, WasmStateRecoveryAdmission,
+    BranchWasmStates, CheckpointLineage, ClusterNodeName, CommandExecutionReference, DomainName,
+    ModelName, NodeUnitRef, ParametrizerName, PartitionEpochNumber, RemoteBranchKey, Timestamp,
+    Unit, WasmSavedStateRejection, WasmStateGeneration, WasmStateRecoveryAdmission,
     WasmStateRecoveryOutcome,
 };
 use rkyv::{Archive, Deserialize, Serialize};
@@ -116,6 +116,25 @@ pub struct BranchTablePublication {
     pub follows: u64,
     pub version: u64,
     pub changes: Vec<BranchDecisionChange>,
+}
+
+/// What the owner of a partition began with, which every complete table it sends says.
+///
+/// An owner that takes a partition over goes on from a copy of the registry, and that copy can be
+/// older than the registry that was lost. A node that has gone by an earlier table can then hold a
+/// branch that the new one does not name, and this tells why. The registry numbers a lifetime by
+/// the revision that creates it, so the copy knew of every lifetime numbered up to `revision`, and
+/// the partition itself has ended the missing one. One with a higher number began after the copy
+/// was made, and was lost with the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub struct BranchTableStart {
+    /// The committed history in which the owner forms its table. A new owner has another one, and
+    /// so has one that restarted.
+    pub lineage: CheckpointLineage,
+    /// The revision of the registry the owner went on from, or zero, which an empty one has.
+    pub revision: u64,
+    /// The domain's time as the owner began, absent when its clock could not tell.
+    pub at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
@@ -303,7 +322,9 @@ pub enum BranchOwnershipAnswer {
     },
     /// The follower that asked holds the table the owner had when it answered.
     TableConfirmed,
+    /// One page of the owner's complete table. Every page says what the owner began with.
     Table {
+        start: BranchTableStart,
         version: u64,
         total: u64,
         entries: Vec<BranchTableEntryWire>,
@@ -380,6 +401,9 @@ mod properties {
         rejection: bool,
         outcome: u8,
         change_count: u8,
+        start_lineage: u64,
+        start_revision: u64,
+        start_at: Option<i64>,
     }
 
     impl OwnershipWireCase {
@@ -509,6 +533,14 @@ mod properties {
                     .take(usize::from(self.change_count % 7))
                     .map(|kind| self.change(kind))
                     .collect(),
+            }
+        }
+
+        fn start(&self) -> BranchTableStart {
+            BranchTableStart {
+                lineage: CheckpointLineage::new(self.start_lineage),
+                revision: self.start_revision,
+                at: self.start_at.map(Timestamp::from_unix_nanos),
             }
         }
 
@@ -684,6 +716,7 @@ mod properties {
                 },
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Table {
+                        start: self.start(),
                         version: self.revision,
                         total: self
                             .entries()
@@ -846,8 +879,17 @@ mod properties {
                 wasm: arbitrary.branch_wasm_states(),
             });
         }
+        let started_at = match arbitrary.entropy().flag() {
+            true => Some(Timestamp::from_unix_nanos(arbitrary.entropy().any_i64())),
+            false => None,
+        };
         BranchOwnershipResponse {
             result: Ok(BranchOwnershipAnswer::Table {
+                start: BranchTableStart {
+                    lineage: CheckpointLineage::new(arbitrary.entropy().any_u64()),
+                    revision: arbitrary.entropy().any_u64(),
+                    at: started_at,
+                },
                 version: arbitrary.entropy().any_u64(),
                 total: arbitrary.entropy().any_u64(),
                 entries,

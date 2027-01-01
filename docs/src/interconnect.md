@@ -823,7 +823,7 @@ The fingerprint also covers how the nodes tell the owner of a parametrizer parti
 rows have to be back and with what the owner says of the branches, the `Finished` request, the
 answers to both, the `Ending` request to a node with sessions, the drain decision and the draining
 standing of a branch in the owner's table, and the branch incarnation and origin that a relay
-payload carries.
+payload carries. It covers the pages of that table as well, each with the start of the owner's run.
 Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
 acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
 revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
@@ -3046,7 +3046,7 @@ complete table then, unless it has read that table by itself and lacks only the 
 The owner stores its registry before it sends a complete table, because a follower gives up the state
 of every branch the table no longer names. The follower then reads bounded pages from the owner's
 immutable published view and installs a complete replacement only after every page names the same
-revision and total. The replacement supersedes a higher revision too: an owner that restarted
+start, revision and total. The replacement supersedes a higher revision too: an owner that restarted
 continues from its stored registry, which can be behind what a follower last saw. A replacement never
 takes back news that reached the follower while it was reading. The follower then reads again, and
 fails if the owner has moved past the revision it had announced. Each page uses at most half of the
@@ -3055,6 +3055,13 @@ owner serves these pages without taking its placement lock, so it can answer whi
 node to finish. A follower also reads them without any news. A page of a [state
 read](./state-inspection.md#when-the-schedule-changes-during-a-reply) asks for the table it waits
 for, because the owner of a quiet partition would send it only with its next scan or snapshot.
+
+The start of a table says where the owner's present run went on: from which revision of the
+registry, at which domain time, and in which stored history. A follower that held the table of
+another run learns from it [how a branch
+ended](data-plane-concurrency.md#what-a-branch-has-in-motion) that the new table does not name: the
+partition had removed it, or lost it with the former owner. A single change carries no start,
+because it belongs to the run whose table the follower holds.
 
 An entry point reports each accepted batch with its key, the incarnation of the branch it counted the
 batch in and the domain time of its acceptance. That is the only report that refreshes a branch. An

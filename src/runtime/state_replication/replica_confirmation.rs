@@ -8,7 +8,8 @@
 //!   over, the wait until each has, which copies the replicas are asked to report for it, and
 //!   whether a changed schedule leaves that true.
 //! - **Depends on.** Published state assignments, the routes of replicated states, the catalog of a
-//!   unit's branch checkpoints and what replicas confirmed.
+//!   unit's branch checkpoints, published parametrizer partition views and their branch-change
+//!   feed, and what replicas confirmed.
 //! - **Must not know.** Who held a key before, how a holder is asked to forget one, how a copy
 //!   reaches a replica, or Plexus.
 
@@ -27,13 +28,15 @@
 use std::collections::BTreeSet;
 
 use nervix_checkpoint_replication::ReplicaConfirmations;
-use nervix_models::ClusterNodeName;
+use nervix_models::{ClusterNodeName, DomainName};
 use nervix_primitives::sync::{Arc, CancellationToken, futures::Notified, watch};
 
 use super::{
     super::{
         BranchKey, Runtime, RuntimeStatePlacement, branch_checkpoint_catalog::StartingCopy,
         branch_lifecycle_state::ReplicatedBranchLifecycle,
+        parametrizer_partition::ParametrizerBranchChangesReceiver,
+        partition_claims::UnitPartitionTransition,
     },
     routing::{ReplicatedState, StateReplicationRouting},
 };
@@ -120,11 +123,105 @@ impl HeldBy {
 /// branch it took over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum WhileMissing {
-    /// It goes on. A step of the unit can bring the branch back, and when none does, nobody has to
-    /// be asked for anything: the holder drops its copy of a branch that ended by itself.
+    /// It goes on. A step of the unit (such as a WASM state reset) can bring the branch back, and
+    /// when a holder still keeps its local copy, nobody has to ask it to forget an ended branch:
+    /// the holder drops it by itself once no partition names the branch any more.
+    ///
+    /// A holder that already dropped its local copy on a `Stored` forget cannot rely on that,
+    /// because only its published pending removal remains until a follow-up `Replicated` forget
+    /// confirms it. That follow-up wait uses [`Runtime::until_replicas_hold_or_branch_ended`] so
+    /// the wait ends once the branch is missing from this unit's catalog and no partition table
+    /// names it any more, while a temporary absence during a state replacement still waits for
+    /// the replacement state.
     Wait,
     /// It ends, because something else waits behind it.
     GiveUp,
+}
+
+/// Tells a replica-confirmation wait when a branch missing from this unit's catalog has ended
+/// everywhere, as distinct from a step (such as a WASM state reset) that only replaces its state
+/// while its partition still names it.
+enum BranchEndSource<'a> {
+    /// Never ends early when a branch is missing.
+    None,
+    /// Checks published parametrizer partition views for the moved branch's incarnation (or key
+    /// when no incarnation is known) and wakes on any parametrizer branch removal or view rescan.
+    Parametrizer {
+        runtime: &'a Runtime,
+        domain: &'a DomainName,
+        transition: &'a UnitPartitionTransition,
+        key: &'a BranchKey,
+        incarnation: Option<u64>,
+        changes: ParametrizerBranchChangesReceiver,
+    },
+    /// Model and unit-test source: `true` once no partition table names the branch any more.
+    #[cfg(test)]
+    Flag(watch::Receiver<bool>),
+}
+
+impl BranchEndSource<'_> {
+    fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn mark_seen(&mut self) {
+        match self {
+            Self::None => {}
+            Self::Parametrizer { changes, .. } => changes.mark_seen(),
+            #[cfg(test)]
+            Self::Flag(ended) => {
+                ended.borrow_and_update();
+            }
+        }
+    }
+
+    fn is_ended(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Parametrizer {
+                runtime,
+                domain,
+                transition,
+                key,
+                incarnation,
+                ..
+            } => {
+                let held = match incarnation {
+                    Some(incarnation) => runtime.branch_partition_views_hold_incarnation(
+                        domain,
+                        &transition.parametrizer,
+                        transition,
+                        key,
+                        *incarnation,
+                    ),
+                    None => runtime.branch_partition_views_hold_key(
+                        domain,
+                        &transition.parametrizer,
+                        transition,
+                        key,
+                    ),
+                };
+                held == Some(false)
+            }
+            #[cfg(test)]
+            Self::Flag(ended) => *ended.borrow(),
+        }
+    }
+
+    async fn changed(&mut self) {
+        match self {
+            Self::None => std::future::pending().await,
+            Self::Parametrizer { changes, .. } => {
+                let _ = changes.next_change().await;
+            }
+            #[cfg(test)]
+            Self::Flag(ended) => {
+                if ended.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
 }
 
 impl Runtime {
@@ -168,8 +265,87 @@ impl Runtime {
             return Some(HeldBy::Nobody);
         };
         replicas
-            .until_they_hold(taken, missing, self.state_assignment_publications(), ended)
+            .until_they_hold_with_end(
+                taken,
+                missing,
+                self.state_assignment_publications(),
+                BranchEndSource::None,
+                ended,
+            )
             .await
+    }
+
+    /// Waits like [`Self::until_replicas_hold`] with [`WhileMissing::Wait`], and also ends with
+    /// [`HeldBy::Nobody`] once the branch is missing from this unit's catalog and every partition
+    /// view in `transition` confirms that the branch's incarnation (or key when none is recorded)
+    /// is gone everywhere.
+    ///
+    /// Used for the follow-up replica forget after a holder already dropped its local copy on a
+    /// `Stored` forget: if the moved branch ends before the claimant's replicas save it, nothing
+    /// of that branch can be lost any more, while a temporary absence during a state replacement
+    /// such as a WASM reset still sees the branch named by its partition and keeps waiting.
+    pub(in crate::runtime) async fn until_replicas_hold_or_branch_ended(
+        &self,
+        taken: &TakenOver,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        incarnation: Option<u64>,
+        ended: &CancellationToken,
+    ) -> Option<HeldBy> {
+        let Some(replicas) = self.unit_replicas() else {
+            return Some(HeldBy::Nobody);
+        };
+        let changes = self.subscribe_parametrizer_branch_changes(domain, &transition.parametrizer);
+        replicas
+            .until_they_hold_with_end(
+                taken,
+                WhileMissing::Wait,
+                self.state_assignment_publications(),
+                BranchEndSource::Parametrizer {
+                    runtime: self,
+                    domain,
+                    transition,
+                    key,
+                    incarnation,
+                    changes,
+                },
+                ended,
+            )
+            .await
+    }
+
+    /// Whether every assigned replica of the branch lifecycle placed by `lifecycle` has already
+    /// confirmed an offered lifecycle at or above `revision` (for example, a regular snapshot that
+    /// already told the replicas of every removal up to `revision`).
+    pub(in crate::runtime) fn offered_lifecycle_held_by_replicas(
+        &self,
+        lifecycle: &RuntimeStatePlacement,
+        revision: u64,
+    ) -> bool {
+        let Some(replicas) = self.unit_replicas() else {
+            return false;
+        };
+        let Some(state) = replicas
+            .routing
+            .resolve(lifecycle)
+            .and_then(|resolved| resolved.state())
+        else {
+            return false;
+        };
+        let ReplicatedState::BranchLru(branch_lru) = state.as_ref() else {
+            return false;
+        };
+        if !branch_lru
+            .offered()
+            .is_some_and(|offered| offered.lsm() >= revision)
+        {
+            return false;
+        }
+        matches!(
+            replicas.look_for(&TakenOver::within(lifecycle.clone(), revision)),
+            Some(HeldBy::Replicas(_))
+        )
     }
 
     /// Whether the replicas in `held` still are all the replicas the committed schedule gives their
@@ -269,6 +445,7 @@ impl UnitReplicas<'_> {
     /// this node publishes.
     ///
     /// A wait that ends without an answer leaves the question to whoever else waits for the branch.
+    #[cfg(test)]
     async fn until_they_hold(
         &self,
         taken: &TakenOver,
@@ -276,8 +453,24 @@ impl UnitReplicas<'_> {
         assignments: watch::Receiver<u64>,
         ended: &CancellationToken,
     ) -> Option<HeldBy> {
-        let held = self.next_answer(taken, missing, assignments, ended).await?;
-        self.end_question(taken);
+        self.until_they_hold_with_end(taken, missing, assignments, BranchEndSource::None, ended)
+            .await
+    }
+
+    async fn until_they_hold_with_end(
+        &self,
+        taken: &TakenOver,
+        missing: WhileMissing,
+        assignments: watch::Receiver<u64>,
+        end_watch: BranchEndSource<'_>,
+        ended: &CancellationToken,
+    ) -> Option<HeldBy> {
+        let held = self
+            .next_answer(taken, missing, assignments, end_watch, ended)
+            .await?;
+        if matches!(held, HeldBy::Replicas(_)) {
+            self.end_question(taken);
+        }
         Some(held)
     }
 
@@ -286,17 +479,29 @@ impl UnitReplicas<'_> {
         taken: &TakenOver,
         missing: WhileMissing,
         mut assignments: watch::Receiver<u64>,
+        mut end_watch: BranchEndSource<'_>,
         ended: &CancellationToken,
     ) -> Option<HeldBy> {
         loop {
             nervix_primitives::task::consume_budget().await;
             // The wait registers for whatever can change the answer before it reads the answer: it
-            // marks the assignments announced so far as seen, and a wait for a report is registered
-            // as soon as it is made. It looks at the branch after it registered for reports about
-            // the checkpoint, because one of those follows every change of the branch's state.
+            // marks the assignments and branch-table changes announced so far as seen, subscribes
+            // to catalog removals before reading the branch, and registers report waits as soon as
+            // they are made. It looks at the branch after it registered for reports about the
+            // checkpoint, because one of those follows every change of the branch's state.
             assignments.borrow_and_update();
+            end_watch.mark_seen();
             let checkpoint = self.confirmations(&taken.checkpoint);
             let checkpoint_report = checkpoint.as_ref().map(next_report);
+            let mut catalog_removals = if end_watch.is_active() {
+                self.lifecycle_beside(taken)
+                    .map(|beside| beside.lifecycle.catalog().subscribe_removals())
+            } else {
+                None
+            };
+            if let Some(removals) = catalog_removals.as_mut() {
+                removals.borrow_and_update();
+            }
             let branch = self.branch_copy(taken);
             let branch_report = match &branch {
                 BranchCopy::Published { confirmations, .. } => Some(next_report(confirmations)),
@@ -310,8 +515,13 @@ impl UnitReplicas<'_> {
             if held.is_some() {
                 return held;
             }
-            if let (BranchCopy::Missing, WhileMissing::GiveUp) = (&branch, missing) {
-                return None;
+            if let BranchCopy::Missing = &branch {
+                if missing == WhileMissing::GiveUp {
+                    return None;
+                }
+                if end_watch.is_ended() {
+                    return Some(HeldBy::Nobody);
+                }
             }
             // The wait for the reports that this brings is registered above.
             self.expect_reports(taken);
@@ -327,6 +537,8 @@ impl UnitReplicas<'_> {
                 }
                 () = made(checkpoint_report) => {}
                 () = made(branch_report) => {}
+                () = watch_changed(catalog_removals.as_mut()) => {}
+                () = end_watch.changed() => {}
             }
         }
     }
@@ -464,6 +676,18 @@ fn next_report(confirmations: &ReplicaConfirmations) -> Notified<'_> {
 async fn made(report: Option<Notified<'_>>) {
     match report {
         Some(report) => report.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Waits for the next value on `rx`, and for ever when none is watched or its sender ended.
+async fn watch_changed(rx: Option<&mut watch::Receiver<u64>>) {
+    match rx {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
         None => std::future::pending().await,
     }
 }

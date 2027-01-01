@@ -34,7 +34,7 @@ use super::{
         counted_view::FormerViews,
         follower_tests::{HANG_GUARD, NO_MAINTENANCE_TICK, OwnerAndFollower, by_tenant},
         tenant_order,
-        test_fixtures::owners_test_table,
+        test_fixtures::{owners_test_table, test_table_start},
         transition_tests::{
             TestNode, changed_epoch, direct, elsewhere, first_epoch, local, scheduled,
             with_partition_on,
@@ -85,6 +85,7 @@ impl TestBranchPartition {
         };
         let table = OwnersTable {
             owner: self.service.scheduled_owner.clone(),
+            start: test_table_start(),
             table: BranchTable::from_wire(tenant_order(), version, vec![leaving])
                 .assured("the key of a test branch is valid"),
         };
