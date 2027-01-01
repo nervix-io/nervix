@@ -1211,7 +1211,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   STRING expression>`, `MODE ACK RETRY POLICY` with a loss action, and literal field names in
   `VALUES`. Keep `_id` out of `VALUES`. Each emitter needs `BATCH` and `FLUSH`.
   A named `ELASTICSEARCH CLIENT` requires `MAX REQUESTS`, a pinned `MOUNT`, a verified HTTPS
-  `endpoint`, mounted `api_key_file`, `connect_timeout_ms`, and `EMITTER { timeout_ms = ... }`.
+  `endpoint`, `connect_timeout_ms`, and `EMITTER { timeout_ms = ... }`. In `CONFIG`, choose
+  either mounted `api_key_file`, `username` with mounted `password_file`, or
+  mounted `bearer_token_file` for a token issued outside Nervix. Upload a new resource version
+  and use `REBIND RESOURCE ... FOR CLIENT ...` to rotate it.
   See [Elasticsearch emission](../../../docs/src/emitters.md#elasticsearch) for field types and
   delivery behavior.
 - Append to a standard Elasticsearch data stream with `CREATE ELASTICSEARCH DATA STREAM EMITTER`

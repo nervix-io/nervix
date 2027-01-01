@@ -1,7 +1,7 @@
 //! Outside the layer order: the Elasticsearch test dependency.
 //!
 //! - **Owns.** Local service startup, verified HTTPS origin, synthetic credentials, readiness
-//!   checks, and the lifetime of scoped test indices, data streams, templates and API keys.
+//!   checks, and the lifetime of scoped test indices, data streams, templates and credentials.
 //! - **Depends on.** Testcontainers, the shared fixture lifecycle, AWS-LC randomness and the
 //!   public Elasticsearch HTTP APIs.
 //! - **Must not know.** Nervix connector plans, graph construction or runtime behavior.
@@ -91,6 +91,10 @@ impl SecretValue {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn write_to(&self, mut destination: impl io::Write) -> io::Result<()> {
+        destination.write_all(self.as_str().as_bytes())
+    }
 }
 
 impl fmt::Debug for SecretValue {
@@ -131,6 +135,37 @@ impl fmt::Debug for ApiKey {
             .field("id", &self.id)
             .field("encoded", &self.encoded)
             .finish()
+    }
+}
+
+/// A native user limited to the targets and operations of one test role.
+#[derive(Debug)]
+pub struct ScopedUser {
+    username: String,
+    password: SecretValue,
+}
+
+impl ScopedUser {
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn password(&self) -> &SecretValue {
+        &self.password
+    }
+
+    pub fn to_auth(&self) -> Auth {
+        Auth::Basic {
+            username: self.username.clone(),
+            password: self.password.clone(),
+        }
+    }
+
+    fn fresh_password() -> SecretValue {
+        SecretValue::new(format!(
+            " value:{} for local tests ",
+            uuid::Uuid::now_v7().simple()
+        ))
     }
 }
 
@@ -556,6 +591,9 @@ impl OpenScope {
 #[derive(Default)]
 struct ScopeResources {
     api_key_ids: Vec<String>,
+    access_tokens: Vec<SecretValue>,
+    users: Vec<String>,
+    roles: Vec<String>,
     data_streams: Vec<String>,
     index_templates: Vec<String>,
     indices: Vec<String>,
@@ -747,6 +785,107 @@ impl Scope {
             .await
     }
 
+    /// Provision a native user with the same index grants as a fixture writer API key.
+    pub async fn create_writer_user(&self, targets: &[&str]) -> io::Result<ScopedUser> {
+        self.create_scoped_user("writer", targets, &["create_doc", "view_index_metadata"])
+            .await
+    }
+
+    /// Provision a native user that can read its targets and their metadata.
+    pub async fn create_reader_user(&self, targets: &[&str]) -> io::Result<ScopedUser> {
+        self.create_scoped_user("reader", targets, &["read", "view_index_metadata"])
+            .await
+    }
+
+    async fn create_scoped_user(
+        &self,
+        use_name: &str,
+        targets: &[&str],
+        privileges: &[&str],
+    ) -> io::Result<ScopedUser> {
+        let username = format!(
+            "{}-{use_name}-{}",
+            self.prefix,
+            uuid::Uuid::now_v7().simple()
+        );
+        let password = ScopedUser::fresh_password();
+        {
+            let mut resources = self.resources.lock().await;
+            resources.roles.push(username.clone());
+            resources.users.push(username.clone());
+        }
+        let role = self
+            .admin
+            .request(Method::PUT, &["_security", "role", &username])
+            .json(&json!({"indices": [{"names": targets, "privileges": privileges}]}))
+            .send()
+            .await
+            .map_err(sanitize_transport_error)?;
+        ensure_success(role, "create scoped Elasticsearch role").await?;
+        let user = self
+            .admin
+            .request(Method::PUT, &["_security", "user", &username])
+            .json(&json!({"password": password.as_str(), "roles": [&username]}))
+            .send()
+            .await
+            .map_err(sanitize_transport_error)?;
+        ensure_success(user, "create scoped Elasticsearch user").await?;
+        Ok(ScopedUser { username, password })
+    }
+
+    /// Replace the password on the same test user.
+    pub async fn rotate_password(&self, user: &mut ScopedUser) -> io::Result<()> {
+        let replacement = ScopedUser::fresh_password();
+        let response = self
+            .admin
+            .request(
+                Method::POST,
+                &["_security", "user", user.username(), "_password"],
+            )
+            .json(&json!({"password": replacement.as_str()}))
+            .send()
+            .await
+            .map_err(sanitize_transport_error)?;
+        ensure_success(response, "change scoped Elasticsearch password").await?;
+        user.password = replacement;
+        Ok(())
+    }
+
+    /// Issue an access token as the fixture operator for a restricted native user.
+    pub async fn issue_bearer_token(&self, user: &ScopedUser) -> io::Result<SecretValue> {
+        let response = self
+            .admin
+            .request(Method::POST, &["_security", "oauth2", "token"])
+            .json(&json!({
+                "grant_type": "password",
+                "username": user.username(),
+                "password": user.password().as_str(),
+            }))
+            .send()
+            .await
+            .map_err(sanitize_transport_error)?;
+        let payload = ensure_json_success(response, "issue scoped Elasticsearch token").await?;
+        let token = match payload["access_token"].as_str() {
+            Some(token) if !token.is_empty() => SecretValue::new(token.to_owned()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing access token",
+                ));
+            }
+        };
+        self.resources
+            .lock()
+            .await
+            .access_tokens
+            .push(token.clone());
+        Ok(token)
+    }
+
+    pub async fn invalidate_bearer_token(&self, token: &SecretValue) -> io::Result<()> {
+        invalidate_token(&self.admin, token).await
+    }
+
     async fn create_scoped_api_key(
         &self,
         role_label: &str,
@@ -810,6 +949,21 @@ async fn cleanup_scope(
         std::mem::take(&mut *guard)
     };
     let mut errors = Vec::new();
+    for token in snapshot.access_tokens {
+        if let Err(error) = invalidate_token(admin, &token).await {
+            errors.push(error.to_string());
+        }
+    }
+    for user in snapshot.users {
+        if let Err(error) = delete_if_present(admin, &["_security", "user", &user]).await {
+            errors.push(format!("delete scoped Elasticsearch user {user}: {error}"));
+        }
+    }
+    for role in snapshot.roles {
+        if let Err(error) = delete_if_present(admin, &["_security", "role", &role]).await {
+            errors.push(format!("delete scoped Elasticsearch role {role}: {error}"));
+        }
+    }
     if !snapshot.api_key_ids.is_empty() {
         let response = admin
             .request(Method::DELETE, &["_security", "api_key"])
@@ -845,6 +999,23 @@ async fn cleanup_scope(
         Ok(())
     } else {
         Err(io::Error::other(errors.join("; ")))
+    }
+}
+
+async fn invalidate_token(admin: &RestClient, token: &SecretValue) -> io::Result<()> {
+    let response = admin
+        .request(Method::DELETE, &["_security", "oauth2", "token"])
+        .json(&json!({"token": token.as_str()}))
+        .send()
+        .await
+        .map_err(sanitize_transport_error)?;
+    let payload = ensure_json_success(response, "invalidate scoped Elasticsearch token").await?;
+    if payload["error_count"].as_u64() == Some(0) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "Elasticsearch did not confirm token invalidation",
+        ))
     }
 }
 

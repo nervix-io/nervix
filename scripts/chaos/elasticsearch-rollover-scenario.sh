@@ -38,7 +38,7 @@ elasticsearch_rollover_fixture() {
     port="$(compose port elasticsearch 9200)" || recovery_fail setup 'Elasticsearch exposes no loopback HTTPS port'
     elasticsearch_port="${port##*:}"
     local secret_dir="${CHAOS_ELASTICSEARCH_TLS_DIR}"
-    (umask 077; printf 'machine localhost login elastic password %s\n' "${CHAOS_ELASTICSEARCH_PASSWORD}" >"${secret_dir}/operator.netrc")
+    (umask 077; printf 'machine localhost login elastic password %s\n' "$(<"${secret_dir}/bootstrap-password")" >"${secret_dir}/operator.netrc")
     local elasticsearch_path='_cluster/health?wait_for_status=yellow&timeout=5s'
     wait_for 'the secured Elasticsearch service answers' 120 elasticsearch_operator \
         >"${case_dir}/health.txt" 2>&1 || recovery_fail setup 'the secured Elasticsearch service did not answer'

@@ -234,8 +234,12 @@ fn ClientConfigEditor(signals: CreateSignals) -> impl IntoView {
                         </label>
                         <label class="create-field"><span>"Value"</span>
                             <input class="create-client-config-value"
-                                type=move || if signals.client.get().config.get(index)
-                                    .is_some_and(ClientConfigDraft::is_secret) { "password" } else { "text" }
+                                type=move || {
+                                    let draft = signals.client.get();
+                                    let secret = draft.config.get(index)
+                                        .is_some_and(|entry| entry.is_secret(draft.config_schema()));
+                                    if secret { "password" } else { "text" }
+                                }
                                 autocomplete="off"
                                 prop:value=move || match signals.client.get().config.get(index) {
                                     Some(entry) => entry.value.clone(), None => String::new(),

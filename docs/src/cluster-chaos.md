@@ -120,7 +120,7 @@ Bolero obligation, and none of those discharges a suite.
 | `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml`, `compose.hourly-scan.yaml`, `compose.claimant-loss.yaml`, `compose.restarted-replica.yaml`, `compose.stopped-owner.yaml`, `compose.bound-group-stop.yaml`, `compose.full-staging.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, which also gives a lifetimes run its [full node](#a-full-node) and sizes the small-Data nodes of [crowded-relays](#crowded-relays), [many-rows](#many-rows), [crowded-sender](#crowded-sender) and [crowded-links](#crowded-links), the two [database-failure](#database-failure) overlays, the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination, the overlay of [replaced-owner](#replaced-owner), [returned-replica](#returned-replica), [missed-move](#missed-move) and [lost-list-owner](#lost-list-owner), which spaces the branch expiration scans of every node an hour apart, the overlay of [moved-branch](#moved-branch) runs with `--fault claimant-loss`, whose new partitions tell their replicas of new branches at most once every ten minutes, the [restarted-replica](#restarted-replica) overlay, which has every node log what the replicas of its states answer to its offers, the [stopped-owner](#stopped-owner) overlay, which gives every stopping node 30 seconds to move its units and keeps the schedule revisions it publishes out of its log, the [bound-group-stop](#bound-group-stop) overlay, which tags each node with its own zone (`zone-1`, `zone-2`, `zone-3`) and gives every stopping node 30 seconds to move its units, and the [full-staging](#full-staging) overlay, which gives each node a small snapshot staging area |
 | `compose.kept-records.yaml` | The overlay that starts the [kept-records](#kept-records) scenario's MQTT broker, its load and its observer |
 | `compose.snowflake-appends.yaml` | The overlay that starts the [snowflake-appends](#snowflake-appends) scenario's Snowflake service, the HTTPS front before it, the client of its tables and its posts |
-| `compose.elasticsearch.yaml` | The secured Elasticsearch fixture and the [elasticsearch-rollover](#elasticsearch-rollover) scenario's HTTP producer |
+| `compose.elasticsearch.yaml` | The secured Elasticsearch fixture for [credential rotation](#elasticsearch-credential-rotation) and [data stream rollover](#elasticsearch-rollover), and the rollover scenario's HTTP producer |
 | `compose.capability-roll.yaml` | The [capability-roll](#capability-roll) overlay, which limits the memory of every node's container |
 | `compose.acknowledgements.yaml` | The overlay that gives node-2 1 GiB of node memory for [acknowledgements](#acknowledgements) |
 | `compose.crowded-links.yaml` | The [crowded-links](#crowded-links) overlay, which starts the scenario's client container |
@@ -521,8 +521,8 @@ Packaged-image runs that need an Elasticsearch service can source
 artifact directory, and add `scripts/chaos/compose.elasticsearch.yaml` with the `elasticsearch`
 profile. The helper reads the same image pin as the
 [Rust test dependency](./integration-test-lifecycle.md#elasticsearch), generates a synthetic
-per-run `ELASTIC_PASSWORD`, and creates a disposable certificate authority and server certificate
-valid for `elasticsearch`, `localhost`, and `127.0.0.1`. The container runs single-node
+bootstrap password in a mounted file, and creates a disposable certificate authority and server
+certificate valid for `elasticsearch`, `localhost`, and `127.0.0.1`. The container runs single-node
 Elasticsearch `9.6.0` with its built-in Basic license, a 1 GiB memory limit (`-Xms512m -Xmx512m`),
 machine learning and GeoIP downloading disabled, and HTTP TLS and security enabled. Nodes on the
 run network use `https://elasticsearch:9200` and trust `elasticsearch-tls/ca.pem`. Host probes get
@@ -530,6 +530,26 @@ the dynamic `127.0.0.1` loopback port for `9200` from Compose; transport port `9
 published. The fixture self-test validates the rendered image, settings, memory limit, network and
 port bindings, and certificate names with
 `bash scripts/chaos/tests/elasticsearch-fixture-self-test.sh`.
+
+### Elasticsearch credential rotation
+
+```bash
+just chaos run elasticsearch-rotation --image IMAGE
+```
+
+On three nodes, this scenario posts readings once through a Nervix HTTP endpoint. The caller
+receives its acknowledgement when Elasticsearch confirms the corresponding write. While the
+caller keeps posting, the run binds the writer to a new bearer token, revokes the first one,
+moves the emitter to another node, and drains that node. It checks that the emitter is ready
+and that deliveries advance after each change.
+
+An independent read-only key reads the index after the graph stops. Elasticsearch assigns the
+document IDs, so a replay leaves an extra copy. The verdict compares every stored reading to
+the acknowledged posts, including values and count. The `elasticsearch-rotation/` directory
+holds the command answers, post ledger, readback and verdict. The run removes the issuer's
+bootstrap password, both tokens, the reader key and the fixture's private TLS key. It checks
+the retained evidence for generated credentials. The fixture self-test exercises the verdict
+with a duplicate and a missing reading and confirms that the evidence check catches a leaked token.
 
 ### Node Settings
 

@@ -3,7 +3,7 @@
 use std::io;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use nervix_test_environment::elasticsearch::{Fixture, RestClient, encode_ndjson};
+use nervix_test_environment::elasticsearch::{Auth, Fixture, RestClient, Scope, encode_ndjson};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -38,12 +38,56 @@ pub async fn verify_roles_and_bulk_contract(fixture: &Fixture) -> io::Result<()>
             let reader = fixture.client_with_api_key(&reader_key)?;
 
             verify_limited_roles(&writer, &reader, &index).await?;
+            verify_password_and_token_roles(fixture, &scope, &index).await?;
             verify_mixed_bulk_create(&writer, &reader, &scope, &index).await?;
             verify_distinct_generated_ids(&writer, &reader, &scope, &index).await?;
             verify_denied_requests_have_no_effect(&writer, &reader, &scope, &index).await?;
             Ok(())
         })
         .await
+}
+
+async fn verify_password_and_token_roles(
+    fixture: &Fixture,
+    scope: &Scope,
+    index: &str,
+) -> io::Result<()> {
+    let writer = scope.create_writer_user(&[index]).await?;
+    let reader = scope.create_reader_user(&[index]).await?;
+    let client = |auth| {
+        Fixture::client_for_origin(
+            fixture.origin().clone(),
+            fixture.port(),
+            fixture.authority(),
+            auth,
+        )
+    };
+    verify_limited_roles(
+        &client(writer.to_auth())?,
+        &client(reader.to_auth())?,
+        index,
+    )
+    .await?;
+
+    let writer_token = scope.issue_bearer_token(&writer).await?;
+    let reader_token = scope.issue_bearer_token(&reader).await?;
+    let writer_client = client(Auth::Bearer(writer_token.clone()))?;
+    let reader_client = client(Auth::Bearer(reader_token))?;
+    verify_limited_roles(&writer_client, &reader_client, index).await?;
+    scope.invalidate_bearer_token(&writer_token).await?;
+    let refused = writer_client
+        .request(Method::GET, &[index, "_mapping"])
+        .send()
+        .await
+        .map_err(io::Error::other)?;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let reader_metadata = reader_client
+        .request(Method::GET, &[index, "_mapping"])
+        .send()
+        .await
+        .map_err(io::Error::other)?;
+    assert_eq!(reader_metadata.status(), StatusCode::OK);
+    Ok(())
 }
 
 async fn verify_limited_roles(

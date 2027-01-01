@@ -6,6 +6,7 @@ x-elasticsearch-labels: &elasticsearch-labels
 services:
   elasticsearch:
     image: ${CHAOS_ELASTICSEARCH_IMAGE:?load the Elasticsearch image pin first}
+    user: "${CHAOS_ELASTICSEARCH_UID:?prepare the Elasticsearch fixture first}:0"
     profiles: [elasticsearch]
     mem_limit: 1073741824
     environment:
@@ -20,7 +21,7 @@ services:
       xpack.security.transport.ssl.enabled: "false"
       xpack.ml.enabled: "false"
       ingest.geoip.downloader.enabled: "false"
-      ELASTIC_PASSWORD: ${CHAOS_ELASTICSEARCH_PASSWORD:?prepare the Elasticsearch fixture first}
+      ELASTIC_PASSWORD_FILE: /usr/share/elasticsearch/config/certs/bootstrap-password
       ES_JAVA_OPTS: -Xms512m -Xmx512m
     labels: *elasticsearch-labels
     ports:
@@ -31,6 +32,7 @@ services:
       - ${CHAOS_ELASTICSEARCH_TLS_DIR:?issue the Elasticsearch fixture certificate first}/ca.pem:/usr/share/elasticsearch/config/certs/ca.pem:ro
       - ${CHAOS_ELASTICSEARCH_TLS_DIR:?issue the Elasticsearch fixture certificate first}/node.pem:/usr/share/elasticsearch/config/certs/node.pem:ro
       - ${CHAOS_ELASTICSEARCH_TLS_DIR:?issue the Elasticsearch fixture certificate first}/node-key.pem:/usr/share/elasticsearch/config/certs/node-key.pem:ro
+      - ${CHAOS_ELASTICSEARCH_TLS_DIR:?issue the Elasticsearch fixture certificate first}/bootstrap-password:/usr/share/elasticsearch/config/certs/bootstrap-password:ro
     networks:
       - elasticsearch-private
       - chaos

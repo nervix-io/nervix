@@ -7530,6 +7530,7 @@ dependencies = [
  "chrono",
  "error-stack",
  "futures-util",
+ "headers",
  "http",
  "meticulous",
  "nervix-connector",
@@ -7545,6 +7546,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "url",
+ "zeroize",
 ]
 
 [[package]]

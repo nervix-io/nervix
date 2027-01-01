@@ -883,7 +883,7 @@ case "${scenario}" in
     crowded-links | binding-rate-limit-pause) ;;
     held-rows | resumed-owner | lost-relay-owner | moved-relay-order | backup-moving-keys | missed-move | missed-inherited-move | missed-rows | lost-list-owner) ;;
     interrupted-copy | stale-claim | interrupted-takeover | long-catalog) ;;
-    snowflake-appends | elasticsearch-rollover) ;;
+    snowflake-appends | elasticsearch-rollover | elasticsearch-rotation) ;;
     kept-connections | kept-records | altered-instances | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -996,7 +996,7 @@ case "${scenario}" in
     crowded-links | binding-rate-limit-pause) recovery_scenario=true ;;
     held-rows | resumed-owner | lost-relay-owner | moved-relay-order | missed-move | missed-inherited-move | missed-rows | lost-list-owner) recovery_scenario=true ;;
     interrupted-copy | stale-claim | interrupted-takeover | long-catalog) recovery_scenario=true ;;
-    snowflake-appends | elasticsearch-rollover) recovery_scenario=true ;;
+    snowflake-appends | elasticsearch-rollover | elasticsearch-rotation) recovery_scenario=true ;;
     kept-connections | kept-records | altered-instances) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -1036,7 +1036,7 @@ case "${scenario}" in
     many-rows) uses_pumba=false ;;
     reset-moving-keys) uses_pumba=false ;;
     crowded-links) uses_pumba=false ;;
-    snowflake-appends | elasticsearch-rollover) uses_pumba=false ;;
+    snowflake-appends | elasticsearch-rollover | elasticsearch-rotation) uses_pumba=false ;;
     kept-connections | node-file-failure | moved-relay-order) uses_pumba=false ;;
 esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != correlator-takeover && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != grown-topic && "${scenario}" != grown-topic-timers && "${scenario}" != second-growth && "${scenario}" != twice-grown-topic && "${scenario}" != grown-timers && "${scenario}" != restarted-partition && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
@@ -1477,7 +1477,7 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing until the last statement.
         load_interval_ms=1000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | failed-swap | grown-topic | grown-topic-timers | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | snowflake-appends | elasticsearch-rollover | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | wasm-change-before-failover | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | rate-limit-pause | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | full-staging | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | failed-swap | grown-topic | grown-topic-timers | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | snowflake-appends | elasticsearch-rollover | elasticsearch-rotation | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | wasm-change-before-failover | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -2097,11 +2097,14 @@ elif [[ "${scenario}" == iceberg-commit-drop ]]; then
     compose_args+=(--file "${script_dir}/compose.iceberg-commit-drop.yaml" --profile iceberg-commit-drop)
 elif [[ "${scenario}" == snowflake-appends ]]; then
     compose_args+=(--file "${script_dir}/compose.snowflake-appends.yaml" --profile snowflake-appends)
-elif [[ "${scenario}" == elasticsearch-rollover ]]; then
+elif [[ "${scenario}" == elasticsearch-rollover || "${scenario}" == elasticsearch-rotation ]]; then
     # shellcheck source=fixtures/elasticsearch.sh
     source "${script_dir}/fixtures/elasticsearch.sh"
     prepare_elasticsearch_fixture "${artifact_dir}/tls" || setup_error 'cannot prepare the Elasticsearch TLS fixture'
-    compose_args+=(--file "${script_dir}/compose.elasticsearch.yaml" --profile elasticsearch --profile elasticsearch-rollover)
+    compose_args+=(--file "${script_dir}/compose.elasticsearch.yaml" --profile elasticsearch)
+    if [[ "${scenario}" == elasticsearch-rollover ]]; then
+        compose_args+=(--profile elasticsearch-rollover)
+    fi
 elif [[ "${scenario}" == paused-subscriber ]]; then
     compose_args+=(--profile paused-subscriber)
 elif [[ "${scenario}" == kept-connections ]]; then
@@ -2224,9 +2227,13 @@ run_cli() {
     if [[ -n "${cli_username:-}" ]]; then
         user_args=(--username "${cli_username}")
     fi
+    # The rotation run keeps credentials out of its evidence. Its admin helper reads
+    # NERVIX_PASSWORD from its own environment, away from Docker's recorded exec arguments.
+    if [[ "${scenario:-}" != elasticsearch-rotation || -n "${cli_password:-}" ]]; then
+        user_args+=(--password "${cli_password:-${CHAOS_PASSWORD}}")
+    fi
     local client=(nervix-cli --server "http://${cli_host}:47391" "${domain_args[@]}"
-        "${user_args[@]}" --password "${cli_password:-${CHAOS_PASSWORD}}"
-        --command "${command_text}")
+        "${user_args[@]}" --command "${command_text}")
     local transcripts=("${cli_output}")
     if [[ -n "${stderr_file}" ]]; then
         helper_request admin "${client[@]}" </dev/null >"${cli_output}" 2>"${stderr_file}" || cli_status=$?
@@ -2327,16 +2334,30 @@ trim_file() {
     mv "${trimmed}" "${path}"
 }
 
+redact_elasticsearch_evidence() {
+    python3 "${script_dir}/elasticsearch-rotation.py" redact "${CHAOS_ELASTICSEARCH_TLS_DIR:-}"
+}
+
+capture_service_diagnostic() {
+    local destination="$1"
+    shift
+    if [[ "${scenario}" == elasticsearch-rotation ]]; then
+        "$@" 2>&1 | redact_elasticsearch_evidence
+    else
+        "$@" 2>&1
+    fi >"${destination}"
+}
+
 capture_diagnostics() {
     set +e
     mkdir -p "${artifact_dir}/diagnostics"
     if [[ "${compose_ready}" == true ]]; then
-        timeout --foreground --kill-after=5s 30s \
-            docker compose "${compose_args[@]}" ps --all --format json \
-            >"${artifact_dir}/diagnostics/compose-ps.json" 2>&1
-        timeout --foreground --kill-after=5s 30s \
-            docker compose "${compose_args[@]}" logs --no-color --timestamps --tail 2000 \
-            >"${artifact_dir}/diagnostics/compose.log" 2>&1
+        capture_service_diagnostic "${artifact_dir}/diagnostics/compose-ps.json" \
+            timeout --foreground --kill-after=5s 30s \
+            docker compose "${compose_args[@]}" ps --all --format json
+        capture_service_diagnostic "${artifact_dir}/diagnostics/compose.log" \
+            timeout --foreground --kill-after=5s 30s \
+            docker compose "${compose_args[@]}" logs --no-color --timestamps --tail 2000
         trim_file "${artifact_dir}/diagnostics/compose.log" 2097152
     fi
     if ((${#fresh_cluster_compose_args[@]} > 0)); then
@@ -2360,8 +2381,8 @@ capture_diagnostics() {
             --filter "label=io.nervix.chaos.run=${run_id}" 2>/dev/null
     )
     if ((${#owned_containers[@]} > 0)); then
-        timeout --foreground --kill-after=5s 20s docker inspect "${owned_containers[@]}" \
-            >"${artifact_dir}/diagnostics/containers.json" 2>&1
+        capture_service_diagnostic "${artifact_dir}/diagnostics/containers.json" \
+            timeout --foreground --kill-after=5s 20s docker inspect "${owned_containers[@]}"
     else
         printf '[]\n' >"${artifact_dir}/diagnostics/containers.json"
     fi
@@ -2521,6 +2542,8 @@ remove_private_keys() {
     rm -rf "${CHAOS_SNOWFLAKE_DIR}"
     if [[ "${scenario}" == elasticsearch-rollover ]]; then
         rm -rf "${artifact_dir}/tls/elasticsearch-tls"
+    elif [[ "${scenario}" == elasticsearch-rotation && -n "${CHAOS_ELASTICSEARCH_TLS_DIR:-}" ]]; then
+        remove_elasticsearch_fixture_secrets
     fi
 }
 
@@ -2875,6 +2898,7 @@ finish() {
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
             || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == iceberg-commit-drop \
             || "${scenario}" == snowflake-appends || "${scenario}" == elasticsearch-rollover \
+            || "${scenario}" == elasticsearch-rotation \
             || "${scenario}" == kept-connections || "${scenario}" == kept-records || "${scenario}" == altered-instances \
             || "${scenario}" == moved-timers || "${scenario}" == claimed-timers || "${scenario}" == stopped-timers || "${scenario}" == unplaced-reader || "${scenario}" == prometheus-exposition \
             || "${scenario}" == inferencer-errors || "${scenario}" == backup-moving-keys ]]; then
@@ -3114,7 +3138,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake stopped-rate-limit rate-limit-skip rate-limit-pause stopped-poll alteration-handover key-failures correlator-comparison correlator-takeover window-result cbor-decimal window-terminal returning-branch relocate-leader-loss moved-branch full-staging replaced-owner returned-replica surviving-copy missing-copy equal-copies replaced-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic grown-topic-timers second-growth twice-grown-topic restarted-partition reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop snowflake-appends elasticsearch-rollover paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss wasm-change-before-failover crowded-relays crowded-sender capability-roll parameter-return \
+                stopped-intake stopped-rate-limit rate-limit-skip rate-limit-pause stopped-poll alteration-handover key-failures correlator-comparison correlator-takeover window-result cbor-decimal window-terminal returning-branch relocate-leader-loss moved-branch full-staging replaced-owner returned-replica surviving-copy missing-copy equal-copies replaced-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic grown-topic-timers second-growth twice-grown-topic restarted-partition reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop snowflake-appends elasticsearch-rollover elasticsearch-rotation paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss wasm-change-before-failover crowded-relays crowded-sender capability-roll parameter-return \
                 restarted-replica blocked-replica stopped-owner stopped-owner/link stopped-owner/stop \
                 bound-group-stop bound-group-stop/link bound-group-stop/stop \
                 many-rows crowded-links interrupted-copy stale-claim interrupted-takeover long-catalog missed-move missed-move/away missed-inherited-move missed-inherited-move/away missed-rows missed-rows/away lost-list-owner lost-list-owner/away lost-list-owner/loss \
@@ -3237,6 +3261,15 @@ finish() {
         if [[ "${status}" -eq 0 && "${cleanup_status}" -ne 0 ]]; then
             status=1
             current_phase="cleanup"
+        fi
+    fi
+    if [[ "${scenario}" == elasticsearch-rotation && -n "${CHAOS_ELASTICSEARCH_TLS_DIR:-}" ]]; then
+        if ! python3 "${script_dir}/elasticsearch-rotation.py" verify-evidence \
+            "${CHAOS_ELASTICSEARCH_TLS_DIR}" "${artifact_dir}" \
+            >"${artifact_dir}/results/elasticsearch-credential-evidence.txt" 2>&1; then
+            status=1
+            failure_category=controller
+            current_phase='Elasticsearch evidence redaction'
         fi
     fi
     remove_private_keys
@@ -3680,6 +3713,7 @@ if [[ "${scenario}" == endpoints || "${scenario}" == late-switch || "${scenario}
     || "${scenario}" == stopped-poll || "${scenario}" == stopped-retry \
     || "${scenario}" == moved-relay-order \
     || "${scenario}" == iceberg-commit-drop || "${scenario}" == snowflake-appends || "${scenario}" == elasticsearch-rollover \
+    || "${scenario}" == elasticsearch-rotation \
     || "${scenario}" == hostname-handover \
     || ( "${scenario}" == leader-crash && "${node_count}" == "3" ) \
     || "${scenario}" == credential-renewal ]]; then
@@ -3693,9 +3727,13 @@ fi
 if [[ "${scenario}" == snowflake-appends ]]; then
     resolve_tool_image snowflake "${CHAOS_SNOWFLAKE_IMAGE}"
 fi
+if [[ "${scenario}" == elasticsearch-rollover || "${scenario}" == elasticsearch-rotation ]]; then
+    resolve_tool_image elasticsearch "${CHAOS_ELASTICSEARCH_IMAGE}"
+fi
 if [[ "${scenario}" == elasticsearch-rollover ]]; then
     command -v curl >/dev/null || setup_error 'the secured Elasticsearch fixture requires curl'
-    resolve_tool_image elasticsearch "${CHAOS_ELASTICSEARCH_IMAGE}"
+elif [[ "${scenario}" == elasticsearch-rotation ]]; then
+    command -v python3 >/dev/null || setup_error 'the Elasticsearch rotation fixture requires Python 3'
 fi
 if [[ "${scenario}" == iceberg-commit-drop || "${scenario}" == slow-replica ]]; then
     resolve_tool_image storage "${CHAOS_STORAGE_IMAGE}"
@@ -4011,7 +4049,11 @@ if [[ "${scenario}" == mixed-instability ]]; then
     # shellcheck disable=SC2016
     update_manifest '.mixed.deployment = $deployment' --argjson deployment "${deployment}"
 fi
-compose config >"${artifact_dir}/compose.rendered.yaml"
+if [[ "${scenario}" == elasticsearch-rotation ]]; then
+    compose config | redact_elasticsearch_evidence >"${artifact_dir}/compose.rendered.yaml"
+else
+    compose config >"${artifact_dir}/compose.rendered.yaml"
+fi
 compose_ready=true
 
 phase "broker startup and provisioning"
@@ -4992,6 +5034,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=elasticsearch-rollover-scenario.sh
         source "${script_dir}/elasticsearch-rollover-scenario.sh"
         run_elasticsearch_rollover
+    elif [[ "${scenario}" == elasticsearch-rotation ]]; then
+        # shellcheck source=elasticsearch-rotation-scenario.sh
+        source "${script_dir}/elasticsearch-rotation-scenario.sh"
+        run_elasticsearch_rotation
     elif [[ "${scenario}" == paused-subscriber ]]; then
         # shellcheck source=paused-subscriber-scenario.sh
         source "${script_dir}/paused-subscriber-scenario.sh"
@@ -5197,6 +5243,7 @@ if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}"
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
         && "${scenario}" != stopped-confirmations && "${scenario}" != stopped-timers && "${scenario}" != stopped-retry && "${scenario}" != iceberg-commit-drop \
         && "${scenario}" != snowflake-appends && "${scenario}" != elasticsearch-rollover \
+        && "${scenario}" != elasticsearch-rotation \
         && "${scenario}" != paused-subscriber && "${scenario}" != full-staging \
         && "${scenario}" != kept-connections && "${scenario}" != kept-records && "${scenario}" != altered-instances \
         && "${scenario}" != crowded-relays \

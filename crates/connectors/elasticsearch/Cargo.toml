@@ -32,6 +32,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 error-stack = { workspace = true }
 futures-util = { workspace = true }
+headers = { workspace = true }
 http = { workspace = true }
 meticulous = { workspace = true }
 nervix-connector = { workspace = true }
@@ -45,6 +46,7 @@ serde-jsonlines = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 bolero = { workspace = true }

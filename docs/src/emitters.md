@@ -4597,17 +4597,65 @@ CREATE ELASTICSEARCH INDEX EMITTER save_readings
   FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
-Create and map one open, ordinary index before starting the emitter. Give the mounted, encoded API
-key only `create_doc` and `view_index_metadata` on that index. The client connects to the HTTPS
-origin in `endpoint`. For a private service, mount the trust anchor and add `tls_ca_file` to
-`CONFIG`. The API key file can hold up to 4 KiB and the CA bundle up to 1 MiB. Keep mounted credentials and resource-inclusive archives under restricted access. To rotate or replace the key, upload a new version of the resource and use `REBIND RESOURCE` to
-bind that version. Nervix checks the replacement files before switching and keeps the previous
-binding and buffered writes untouched if validation fails. Because the client is emitter-only,
-rebinding its mounted version runs live (`DYNAMIC`) without stopping the graph: any in-flight bulk
-request finishes under its original identity (following `ON LOST IN FLIGHT` if its reply is lost),
-while buffered writes that were unsent or definitely refused (such as HTTP 401/403 on a read-only
-or revoked key) remain buffered with their acknowledgements and retry under the replacement key.
-Client inspection redacts the key setting.
+Create and map one open, ordinary index before starting the emitter. Give the writer only
+`create_doc` and `view_index_metadata` on its destination. Use a dedicated identity and named
+client for each use. The same settings work for an index or a [data stream](#elasticsearch-data-streams).
+The client sends its credential only to the verified HTTPS origin in `endpoint`. For a private
+service, mount the trust anchor and add `tls_ca_file` to `CONFIG`. The CA bundle can hold up to 1 MiB.
+
+Choose one way to sign in. Each credential file comes from the pinned resource declared in
+`MOUNT`, can hold up to 4 KiB including its line ending, and may end in one LF or CRLF.
+
+| Sign-in method | CONFIG settings | Credential file |
+| --- | --- | --- |
+| Scoped Elasticsearch API key | `api_key_file` | Standard Base64 of the key ID, a colon, and the key secret |
+| Dedicated Elasticsearch user | `username` and `password_file` | One nonempty UTF-8 password without control characters. Spaces and colons are preserved. |
+| Externally issued bearer token | `bearer_token_file` | The token alone, as one nonempty line of visible ASCII without spaces |
+
+Write a Basic authentication username as a nonempty UTF-8 value of at most 4 KiB with no colon
+or control characters. The file holds the password itself. For bearer authentication, issue and
+renew tokens outside Nervix. A denied grant or expired token appears as destination
+misconfiguration on the emitter. Nervix backs off while the destination refuses writes.
+
+```plexus
+CREATE ELASTICSEARCH CLIENT readings_user MAX REQUESTS 4
+  MOUNT writer_identity VERSION 1
+  CONFIG {
+    endpoint = 'https://search.example.com',
+    username = 'readings_writer',
+    password_file = '{{ writer_identity }}/password',
+    connect_timeout_ms = 5000
+  }
+  EMITTER { timeout_ms = 30000 };
+
+CREATE ELASTICSEARCH CLIENT readings_token MAX REQUESTS 4
+  MOUNT writer_token VERSION 2
+  CONFIG {
+    endpoint = 'https://search.example.com',
+    bearer_token_file = '{{ writer_token }}/access-token',
+    connect_timeout_ms = 5000
+  }
+  EMITTER { timeout_ms = 30000 };
+```
+
+To rotate a mounted credential, upload the replacement as a new version and rebind the client.
+Nervix validates the replacement file before switching. A malformed file leaves the previous
+binding and pending writes intact. The emitter switches credentials while the graph runs
+(`DYNAMIC`). A request in progress settles under the credential it started with, using the
+configured `ON LOST IN FLIGHT` action if its reply is lost. Unsent writes and writes the server
+definitely refused, including HTTP 401 or 403, remain buffered with their acknowledgements and
+retry under the new credential. Rotation never resends a confirmed create.
+
+```plexus
+REBIND RESOURCE writer_token TO VERSION 3 FOR CLIENT readings_token;
+```
+
+Client inspection redacts credential file settings. [Resource-inclusive backups](./backup-and-restore.md)
+contain the credential files, including old versions that are still in the archive. Restrict
+access to the resource and archive, store the archive encrypted, and restore it only into a trusted
+cluster. Check the restored binding and replace any expired credential before starting the graph.
+Revoke obsolete credentials at their issuer when every client has switched, and retire archive
+copies that held them under your retention policy.
 
 `MAX REQUESTS` limits concurrent requests from this named client on each Nervix node.
 `connect_timeout_ms` covers DNS, connecting and TLS. `timeout_ms` covers sending the request and

@@ -327,10 +327,10 @@ Client CONFIG preflight renders mount templates against the candidate's pinned c
 before a standalone mutation or transaction commits, including a resource rebinding that changes a
 client. It checks the rendered schema and readability of Nervix-owned file keys without selecting
 a newer version or contacting the connector's service. Some keys take their file only from the
-version the client itself mounts: Elasticsearch's API key and certificate files and Snowflake's
-access token and certificate files. The check follows links and parent components, and it refuses a
-path that leads anywhere else. It also reads what these files hold. Client initialization retains
-its material and network checks at the load boundary above. The [Connector
+version the client itself mounts: Elasticsearch's API key, password, bearer token and certificate
+files and Snowflake's access token and certificate files. The check follows links and parent
+components, and it refuses a path that leads anywhere else. It also reads what these files hold.
+Client initialization retains its material and network checks at the load boundary above. The [Connector
 Contract](connector-contract.md) defines the shared key schema and offline driver checks.
 
 Registry planning derives typed lookup and WASM resource inputs from each committed schedule. The

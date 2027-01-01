@@ -39,12 +39,26 @@ pub const DATA_STREAM_TIMESTAMP: ClosedValueField = ClosedValueField {
 pub const ENDPOINT: ClientConfigKey =
     ClientConfigKey::required("endpoint", ClientConfigValue::Origin(&["https"]));
 pub const CONNECT_TIMEOUT: ClientConfigKey = ClientConfigKey::CONNECT_TIMEOUT.as_required();
-pub const API_KEY_FILE: ClientConfigKey = ClientConfigKey::required(
+pub const API_KEY_FILE: ClientConfigKey = ClientConfigKey::optional(
     "api_key_file",
     ClientConfigValue::File(ClientConfigFile::MountedFile),
 )
 .secret()
 .from_mount();
+pub const BEARER_TOKEN_FILE: ClientConfigKey = ClientConfigKey::optional(
+    "bearer_token_file",
+    ClientConfigValue::File(ClientConfigFile::AccessToken),
+)
+.secret()
+.from_mount();
+pub const PASSWORD_FILE: ClientConfigKey = ClientConfigKey::optional(
+    "password_file",
+    ClientConfigValue::File(ClientConfigFile::MountedFile),
+)
+.secret()
+.from_mount();
+pub const USERNAME: ClientConfigKey =
+    ClientConfigKey::optional("username", ClientConfigValue::String);
 pub const TLS_CA: ClientConfigKey = ClientConfigKey::TLS_CA.from_mount();
 pub const TIMEOUT: ClientConfigKey = ClientConfigKey::TIMEOUT.as_required().in_block(
     ClientConfigBlock::Emitter,
@@ -78,7 +92,6 @@ pub const MAX_INDEX_NAME_BYTES: usize = 255;
 pub const fn admits_document_id_size(bytes: usize) -> bool {
     bytes > 0 && bytes <= MAX_DOCUMENT_ID_BYTES
 }
-
 #[cfg_attr(
     nervix_lint,
     nervix::constant(fixed, reason = "one millisecond contains one million nanoseconds")
@@ -99,16 +112,16 @@ pub const fn admits_date_nanos(nanos: i64) -> bool {
     nanos >= 0
 }
 
-/// One mounted key file contains a single encoded ID and secret.
+/// One mounted file contains a single credential.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the mounted API-key reader contract accepts one encoded credential of at most 4 \
+        reason = "the mounted Elasticsearch credential file holds one bounded line of at most 4 \
                   KiB"
     )
 )]
-pub const MAX_API_KEY_FILE_BYTES: u64 = 4096;
+pub const MAX_CREDENTIAL_FILE_BYTES: u64 = 4096;
 /// The maximum mounted CA bundle the client reads.
 #[cfg_attr(
     nervix_lint,
@@ -161,10 +174,24 @@ pub const BULK_REPLY_ITEM_BYTES: usize = (MAX_INDEX_NAME_BYTES + MAX_DOCUMENT_ID
 pub const MAX_INDEX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 pub const CLIENT_CONFIG: ClientConfigSchema = ClientConfigSchema::new(
-    &[API_KEY_FILE, CONNECT_TIMEOUT, ENDPOINT, TIMEOUT, TLS_CA],
+    &[
+        API_KEY_FILE,
+        BEARER_TOKEN_FILE,
+        CONNECT_TIMEOUT,
+        ENDPOINT,
+        PASSWORD_FILE,
+        TIMEOUT,
+        TLS_CA,
+        USERNAME,
+    ],
     &[],
     &[],
 )
+.with_required_key_groups(&[
+    &[API_KEY_FILE.name],
+    &[PASSWORD_FILE.name, USERNAME.name],
+    &[BEARER_TOKEN_FILE.name],
+])
 .with_single_use(&[ClientConfigBlock::Emitter]);
 
 pub struct ElasticsearchDeclarations;
