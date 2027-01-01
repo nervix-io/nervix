@@ -632,7 +632,8 @@ enum ModelChangeAspect : ubyte {
   EmitterInstances,
   EntityLabels,
   MemoryRequest,
-  ReingestorErrorArms
+  ReingestorErrorArms,
+  ClientMountVersion
 }
 
 table ConfigurationReason {

@@ -368,6 +368,7 @@ mod web_console_page;
 mod web_console_request_window;
 mod web_console_restore_faults;
 mod web_console_unreadable;
+mod web_console_users;
 mod websocket_lifecycle;
 mod worker_saturation;
 mod zeromq_peers;
@@ -899,6 +900,8 @@ struct ScenarioWorld {
     /// The last node start a scenario attempted without requiring it to succeed.
     node_start_attempt: Option<NodeStartAttempt>,
     browser_page: Option<playwright_rs::Page>,
+    /// Independent named tabs opened in the scenario browser for multi-operator console flows.
+    browser_tabs: BTreeMap<String, playwright_rs::Page>,
     /// Canvas positions and routes captured before changing an inspector's presentation view.
     inspector_geometry: Option<String>,
     browser_context: Option<playwright_rs::BrowserContext>,
@@ -24442,6 +24445,7 @@ async fn open_web_console_in_browser(
 
 async fn close_browser(world: &mut ScenarioWorld) {
     world.browser_page = None;
+    world.browser_tabs.clear();
     if let Some(context) = world.browser_context.take() {
         let _ = context.close().await;
     }

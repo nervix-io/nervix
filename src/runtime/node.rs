@@ -119,10 +119,11 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Announces that an emitter task registered or retired its status and confirmation counts, so
     /// a drain registered with a domain's emitters registers with the replacement's.
     pub(in crate::runtime) emitter_registrations: Notify,
-    /// One connector instance per named client on this node, keyed by the client it belongs to and
-    /// held open by the emitters and ingestors leasing it.
+    /// One connector instance per named client generation on this node, keyed by the client and
+    /// its mounted resource version (or request-place identity) and held open by the emitters and
+    /// ingestors leasing it.
     pub(in crate::runtime) shared_clients:
-        DashMap<DomainNodeRef, shared_clients::SharedClientSlot, RandomState>,
+        DashMap<shared_clients::SharedClientKey, shared_clients::SharedClientSlot, RandomState>,
     /// The graph nodes that have asked a shared client for a connection and not yet been given
     /// one, keyed by the waiting node rather than the client it waits on.
     pub(in crate::runtime) pool_waits:

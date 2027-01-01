@@ -1654,6 +1654,16 @@ test-list-conversions *args: build-deps
     cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/list_conversions.feature "$@"
 
+# Manage cluster accounts through the web console's Users panel on in-process one- and
+# three-node clusters, across independent operator tabs, transactions, failover and recovery.
+[positional-arguments]
+test-users-panel *args: build-web-console wasm-processor-guests download-onnxruntime
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- \
+        --input "$PWD/tests/features/web-console/users_panel.feature" "$@"
+
 # Create domains, users and resources through the web console's popup forms on in-process one- and
 # three-node clusters, with rejected, queued, recovered and pending submissions, and with only the
 # in-process server's prerequisites.
@@ -2695,7 +2705,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,cluster/user_access,cluster/user_deletion,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/password_rotation,cluster/authentication,cluster/user_directory,cluster/user_access,cluster/user_deletion,runtime/client_traffic,web-console/users_panel}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.

@@ -819,6 +819,11 @@ impl EmitterTaskState {
     }
 }
 
+struct PendingClientReload {
+    plan: Box<EmitterStartPlan>,
+    responses: Vec<oneshot::Sender<EmitterRuntimeResult<()>>>,
+}
+
 /// The already prepared dependencies one emitter's event loop drives.
 struct EmitterTaskLoop<'a> {
     context: &'a EmitterConnectorContext,
@@ -827,7 +832,13 @@ struct EmitterTaskLoop<'a> {
     interaction: RelayInteraction<EmitterTaskCommand>,
     required_wait: RequiredWaitQueue,
     connector_label: String,
-    plan: &'a EmitterStartPlan,
+    plan: EmitterStartPlan,
+    /// A committed client-mount replacement waiting for connector-internal staged or ambiguous
+    /// work to finish or be given up under the previous identity before swapping.
+    pending_client_reload: Option<PendingClientReload>,
+    /// Triggers one immediate publish of retained buffered rows after a live client reload
+    /// installs a ready replacement connector.
+    flush_after_reload: bool,
     input_schema: &'a CompiledSchema,
     output_schema: &'a Arc<CompiledSchema>,
     codec: Option<&'a Arc<CompiledCodec>>,
@@ -1240,7 +1251,9 @@ impl EmitterTask {
                 interaction,
                 required_wait: RequiredWaitQueue::default(),
                 connector_label,
-                plan: &plan,
+                plan,
+                pending_client_reload: None,
+                flush_after_reload: false,
                 input_schema: &input_schema,
                 output_schema: &output_compiled_schema,
                 codec: codec.as_ref(),
@@ -1393,6 +1406,184 @@ impl EmitterTaskLoop<'_> {
             );
     }
 
+    /// Handles a live client-mount replacement command once any in-flight publish attempt has
+    /// returned to the emitter loop.
+    async fn handle_reload_client(
+        &mut self,
+        plan: EmitterStartPlan,
+        response: oneshot::Sender<EmitterRuntimeResult<()>>,
+    ) -> Option<EmitterEnding> {
+        if self.state.connector.staged_messages() > 0
+            || self.state.connector.has_unsettled_delivery()
+        {
+            match &mut self.pending_client_reload {
+                Some(pending) => {
+                    *pending.plan = plan;
+                    pending.responses.push(response);
+                }
+                None => {
+                    self.pending_client_reload = Some(PendingClientReload {
+                        plan: Box::new(plan),
+                        responses: vec![response],
+                    });
+                }
+            }
+            return None;
+        }
+        let mut responses = match self.pending_client_reload.take() {
+            Some(pending) => pending.responses,
+            None => Vec::new(),
+        };
+        responses.push(response);
+        self.apply_client_reload(plan, responses).await
+    }
+
+    /// Replaces the open connector instance with `plan` while preserving every buffered batch,
+    /// row state, `REQUIRED WAIT` queue entry, and source acknowledgement.
+    async fn apply_client_reload(
+        &mut self,
+        plan: EmitterStartPlan,
+        responses: Vec<oneshot::Sender<EmitterRuntimeResult<()>>>,
+    ) -> Option<EmitterEnding> {
+        let acks = self.state.connector.pending_acks(&self.state.buffer);
+        let deadline = Instant::now() + self.context.runtime.entity_gate_deadline();
+        let closed = self
+            .context
+            .remote_ack_timing
+            .keep_alive_while(
+                &acks,
+                self.state.connector.finish_and_close_for_reload(
+                    self.context,
+                    deadline,
+                    &self.batch_context.node_drop,
+                ),
+            )
+            .await;
+        if !closed || self.batch_context.node_drop.is_requested() {
+            return Some(EmitterEnding::Discard);
+        }
+        self.plan = plan;
+        self.state.connector = self
+            .context
+            .remote_ack_timing
+            .keep_alive_while(
+                &acks,
+                EmitterConnectorState::open_until_cancelled(
+                    &self.plan,
+                    self.context,
+                    self.input_schema,
+                    self.output_schema,
+                    self.codec,
+                    &mut *self.work_cancel_rx,
+                ),
+            )
+            .await;
+        if self.batch_context.node_drop.is_requested() {
+            return Some(EmitterEnding::Discard);
+        }
+        self.connector_label = self.state.connector.connector_label(&self.plan.label);
+        if let Some(reason) = self.state.connector.unavailable_reason() {
+            let reason = reason.to_owned();
+            self.state.retry.defer(
+                self.context,
+                EmitterRetryDeferral {
+                    cause: EmitterRetryCause::Connect,
+                    wait: self
+                        .state
+                        .connector
+                        .installation_retry_delay(&mut self.state.backoff),
+                    acks: self.state.connector.pending_acks(&self.state.buffer),
+                    waiting_for_stall_clear: false,
+                    reason: Some(&reason),
+                    kind: self.state.connector.installation_retry_kind(),
+                    give_up_at: self.state.next_give_up(),
+                    hint: None,
+                },
+            );
+            self.state.reconnect_on_wake = true;
+            self.flush_after_reload = false;
+            Self::acknowledge_client_reloads(responses);
+            return None;
+        }
+        self.state.backoff.reset();
+        self.state.retry.clear();
+        self.context.status.clear();
+        self.state.reconnect_on_wake = false;
+        self.flush_after_reload = !self.state.buffer.is_empty();
+        Self::acknowledge_client_reloads(responses);
+        None
+    }
+
+    fn acknowledge_client_reloads(responses: Vec<oneshot::Sender<EmitterRuntimeResult<()>>>) {
+        for response in responses {
+            response
+                .send(Ok(()))
+                .means_peer_left("emitter client reload requester");
+        }
+    }
+
+    /// Runs a deferred client reload once connector-local unsettled or staged work clears, and
+    /// immediately retries retained buffered rows after a ready replacement connector opens.
+    async fn drive_post_reload_work(&mut self, resting: bool) -> Option<EmitterEnding> {
+        if self.pending_client_reload.is_some()
+            && self.state.connector.staged_messages() == 0
+            && !self.state.connector.has_unsettled_delivery()
+            && let Some(pending) = self.pending_client_reload.take()
+            && let Some(ending) = self
+                .apply_client_reload(*pending.plan, pending.responses)
+                .await
+        {
+            return Some(ending);
+        }
+        if !self.flush_after_reload || resting || self.state.buffer.is_empty() {
+            return None;
+        }
+        self.flush_after_reload = false;
+        let publish_result = {
+            let EmitterTaskState {
+                connector,
+                buffer,
+                backoff,
+                give_up,
+                ..
+            } = &mut self.state;
+            let mut control = EmitterPublishControl {
+                fault_injection: self.fault_injection,
+                shutdown_rx: &mut *self.shutdown_rx,
+                stop_rx: &mut *self.stop_rx,
+                backoff,
+                give_up,
+            };
+            let flush = std::pin::pin!(connector.flush_due(
+                &self.connector_label,
+                self.context,
+                &mut control,
+                buffer,
+                true,
+            ));
+            self.batch_context.node_drop.cut(flush).await
+        };
+        let Some(publish_result) = publish_result else {
+            return Some(EmitterEnding::Discard);
+        };
+        let publish_result = publish_result.map_err(EmitterPublishFailure::buffer);
+        let mut pending_batch = None;
+        self.state
+            .handle_publish_result(
+                publish_result,
+                &mut pending_batch,
+                self.context,
+                &mut self.batch_context,
+                EmitterPublishOutcomeContext {
+                    emitter_label: &self.connector_label,
+                    codec_route: self.codec.is_some(),
+                    error_report: EmitterPublishErrorReport::Flush,
+                },
+            )
+            .await;
+        None
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1428,6 +1619,9 @@ impl EmitterTaskLoop<'_> {
                 break EmitterEnding::Teardown;
             }
             self.apply_pending_flush_policy(flush_policy_updates);
+            if let Some(ending) = self.drive_post_reload_work(resting).await {
+                break ending;
+            }
             if self.state.buffer.is_empty() && self.state.connector.staged_messages() == 0 {
                 self.state.keepalive.clear();
             }
@@ -1558,6 +1752,14 @@ impl EmitterTaskLoop<'_> {
             // from the clock again.
             clock_unreadable = false;
             match input_event {
+                RelayInteractionEvent::Command(EmitterTaskCommand::ReloadClient {
+                    plan,
+                    response,
+                }) => {
+                    if let Some(ending) = self.handle_reload_client(*plan, response).await {
+                        break ending;
+                    }
+                }
                 RelayInteractionEvent::Command(EmitterTaskCommand::Stop { deadline, response }) => {
                     if response.is_closed() {
                         clear_emitter_stop_signal(self.stop_signal, deadline);
@@ -1969,7 +2171,7 @@ impl EmitterTaskLoop<'_> {
                         let reopen = context.remote_ack_timing.keep_alive_while(&acks, async {
                             if self.state.connector.retries_installation() {
                                 self.state.connector = EmitterConnectorState::open_until_cancelled(
-                                    self.plan,
+                                    &self.plan,
                                     self.context,
                                     self.input_schema,
                                     self.output_schema,
@@ -2579,3 +2781,5 @@ mod stopping_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 mod flush_policy_shuttle_tests;
+#[cfg(all(test, feature = "shuttle"))]
+mod reload_shuttle_tests;
