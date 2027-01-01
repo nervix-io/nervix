@@ -237,19 +237,21 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
         }
         BranchTableView::of_test_table(named("node-1"), entries)
     };
-    let select =
-        |template: &BranchTemplate, held: &[&BranchKey], key: &BranchKey, view: Option<&BranchTableView>| {
-            let targets = reset_target_keys(
-                &processor,
-                template,
-                &holding(template, held),
-                WasmStateResetScope::Branch(key.fingerprint()),
-                None,
-                view,
-            )
-            .expect("a branch reset selects the branch when it belongs to the unit");
-            selected(targets)
-        };
+    let select = |template: &BranchTemplate,
+                  held: &[&BranchKey],
+                  key: &BranchKey,
+                  view: Option<&BranchTableView>| {
+        let targets = reset_target_keys(
+            &processor,
+            template,
+            &holding(template, held),
+            WasmStateResetScope::Branch(key.fingerprint()),
+            None,
+            view,
+        )
+        .expect("a branch reset selects the branch when it belongs to the unit");
+        selected(targets)
+    };
 
     let holder = unit_template(Unit::partition(1));
     let holders_table = naming(&[&gamma]);

@@ -1,9 +1,9 @@
 use nervix_models::{
     ActualExecutionStepImpact, ActualQuiescence, AttributedGateBoundary, AttributedImpactNode,
-    CanonicalImpactSet, ConfigurationImpact, ForceFlushImpact,
-    ImpactGateBoundary, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
-    ImpactTopologyEdge, ModelName, PlannedExecutionStepImpact, QuiesceSubgraph, RelayName,
-    ResourceBindingImpact, ResourceCatalogImpact, TransactionOperation, TransactionPosition,
+    CanonicalImpactSet, ConfigurationImpact, ForceFlushImpact, ImpactGateBoundary,
+    ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopologyEdge,
+    ModelName, PlannedExecutionStepImpact, QuiesceSubgraph, RelayName, ResourceBindingImpact,
+    ResourceCatalogImpact, TransactionOperation, TransactionPosition,
 };
 
 use super::*;

@@ -11,17 +11,16 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
     AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
-    CanonicalImpactSet, ClusterNodeName, ConfigurationImpact,
-    ConfigurationTransition, DomainName, ExecutionStepImpactReport, ExecutionStepOutcome,
-    ForceFlushImpact, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind,
-    ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage, ImpactPlanningBasis,
-    ImpactReportCompleteness, ImpactTopology, ImpactTopologyEdge, ModelChangeAspect,
-    OperationImpactReason, OperationImpactReport, OwnershipMoveImpact, ParametrizerName,
-    PauseRequirement, PlannedExecutionStepImpact, QuiesceSubgraph, QuiescenceOutcome,
-    RebuildImpact, RebuildReason, RelayName, RequestedResourceVersion, ResourceBindingImpact,
-    ResourceCatalogAction, ResourceCatalogImpact, ResourceName, StatePurge, StateResetImpact,
-    TransactionImpactReport, TransactionOperation, TransactionOperationNumber,
-    TransactionOperationRange, TransactionPosition,
+    CanonicalImpactSet, ClusterNodeName, ConfigurationImpact, ConfigurationTransition, DomainName,
+    ExecutionStepImpactReport, ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution,
+    ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary,
+    ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology,
+    ImpactTopologyEdge, ModelChangeAspect, OperationImpactReason, OperationImpactReport,
+    OwnershipMoveImpact, ParametrizerName, PauseRequirement, PlannedExecutionStepImpact,
+    QuiesceSubgraph, QuiescenceOutcome, RebuildImpact, RebuildReason, RelayName,
+    RequestedResourceVersion, ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact,
+    ResourceName, StatePurge, StateResetImpact, TransactionImpactReport, TransactionOperation,
+    TransactionOperationNumber, TransactionOperationRange, TransactionPosition,
 };
 
 use crate::{

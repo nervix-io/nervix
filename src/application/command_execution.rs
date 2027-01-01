@@ -2063,10 +2063,10 @@ mod tests {
     use nervix_models::{
         AwaitingMemory, ClusterNodeName, CreateStatement, CreateUser, DiscardedWork,
         DiscardedWorkKind, DomainStopReport, DropReport, ImpactPlanningBasis, MemoryWarnings,
-        ModelKind, ModelName, NodeRef, NodeStopReport, PlanBasis, PlannedMemory,
-        StopCutKind, StopCuts, StopEnding, StopReport, StopRequestId,
-        TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
-        TransactionPosition, TransactionPreviewIdentity,
+        ModelKind, ModelName, NodeRef, NodeStopReport, PlanBasis, PlannedMemory, StopCutKind,
+        StopCuts, StopEnding, StopReport, StopRequestId, TransactionLifecycle,
+        TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
+        TransactionPreviewIdentity,
     };
     use nervix_recovery::Discarded as _;
 

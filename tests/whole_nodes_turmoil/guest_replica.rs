@@ -338,7 +338,11 @@ pub(super) async fn wasm_guest_state_change_owner_cut_off_plan(
             report.failed_branches
         )));
     }
-    let total_changed: u64 = report.partitions.iter().map(|p| p.counts.rows_changed).sum();
+    let total_changed: u64 = report
+        .partitions
+        .iter()
+        .map(|p| p.counts.rows_changed)
+        .sum();
     if total_changed != 1 {
         return Err(io::Error::other(format!(
             "expected 1 changed row for alpha, got {total_changed} in {report:?}"
@@ -361,8 +365,8 @@ pub(super) async fn wasm_guest_state_change_owner_cut_off_plan(
     trace.record(
         "observer",
         format!(
-            "{coordinator} completed DELETE WASM PROCESSOR across cut-off owner {owner}; \
-             alpha restarted at 1 and beta continued to 2"
+            "{coordinator} completed DELETE WASM PROCESSOR across cut-off owner {owner}; alpha \
+             restarted at 1 and beta continued to 2"
         ),
     );
     Ok(())

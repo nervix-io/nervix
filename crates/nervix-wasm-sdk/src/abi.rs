@@ -513,7 +513,12 @@ pub fn delete_state_rows<P: Processor>(slot: &InstanceSlot<P>, ptr: i32, size: i
         });
         let reply = match outcome {
             Ok(outcome) => outcome.into_reply(),
-            Err(error) if matches!(error.current_context(), GuestError::UnknownStateTable { .. }) => {
+            Err(error)
+                if matches!(
+                    error.current_context(),
+                    GuestError::UnknownStateTable { .. }
+                ) =>
+            {
                 StateChangeReply::Refused {
                     reason: format!("{error:#}"),
                 }
@@ -549,7 +554,12 @@ pub fn update_state_rows<P: Processor>(slot: &InstanceSlot<P>, ptr: i32, size: i
         });
         let reply = match outcome {
             Ok(outcome) => outcome.into_reply(),
-            Err(error) if matches!(error.current_context(), GuestError::UnknownStateTable { .. }) => {
+            Err(error)
+                if matches!(
+                    error.current_context(),
+                    GuestError::UnknownStateTable { .. }
+                ) =>
+            {
                 StateChangeReply::Refused {
                     reason: format!("{error:#}"),
                 }

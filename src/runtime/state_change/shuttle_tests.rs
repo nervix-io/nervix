@@ -1667,9 +1667,8 @@ const WASM_COUNTER_WAT: &str =
 /// Compiles `wat` once outside the explored schedules so every schedule instantiates the same
 /// precompiled module deterministically.
 fn precompile_wasm_guest(wat: String) -> WasmCompiledBranchProcessor {
-    let slot = nervix_primitives::sync::StdArc::new(
-        nervix_primitives::unmodeled::sync::OnceLock::new(),
-    );
+    let slot =
+        nervix_primitives::sync::StdArc::new(nervix_primitives::unmodeled::sync::OnceLock::new());
     let capture = nervix_primitives::sync::StdArc::clone(&slot);
     shuttle::check_random(
         move || {
@@ -1699,8 +1698,11 @@ fn trapping_delete_wasm_guest() -> WasmCompiledBranchProcessor {
         nervix_primitives::unmodeled::sync::OnceLock::new();
     GUEST
         .get_or_init(|| {
-            let target = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) (param $len i32) (result i32)\n    i64.const 0 global.set $count\n    i32.const 3584 global.set $read_ptr\n    i32.const 56)";
-            let replacement = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) (param $len i32) (result i32)\n    unreachable)";
+            let target = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) (param \
+                          $len i32) (result i32)\n    i64.const 0 global.set $count\n    \
+                          i32.const 3584 global.set $read_ptr\n    i32.const 56)";
+            let replacement = "  (func (export \"nervix_delete_state_rows\") (param $ptr i32) \
+                               (param $len i32) (result i32)\n    unreachable)";
             assert!(
                 WASM_COUNTER_WAT.contains(target),
                 "branch-counter.wat delete export changed"
@@ -1744,12 +1746,24 @@ fn wasm_output_schema() -> Arc<CompiledSchema> {
 
 fn wasm_counter_row(branch_name: &str, sequence: i64) -> RuntimeRow {
     test_runtime_row([
-        ("event_id".to_string(), RuntimeValue::String(format!("{branch_name}-{sequence}"))),
-        ("branch_name".to_string(), RuntimeValue::String(branch_name.to_string())),
+        (
+            "event_id".to_string(),
+            RuntimeValue::String(format!("{branch_name}-{sequence}")),
+        ),
+        (
+            "branch_name".to_string(),
+            RuntimeValue::String(branch_name.to_string()),
+        ),
         ("sequence".to_string(), RuntimeValue::I64(sequence)),
         ("branch_index".to_string(), RuntimeValue::I64(sequence)),
-        ("dedup_key".to_string(), RuntimeValue::String(format!("k-{sequence}"))),
-        ("content".to_string(), RuntimeValue::String("payload".to_string())),
+        (
+            "dedup_key".to_string(),
+            RuntimeValue::String(format!("k-{sequence}")),
+        ),
+        (
+            "content".to_string(),
+            RuntimeValue::String("payload".to_string()),
+        ),
     ])
 }
 
@@ -1939,10 +1953,7 @@ impl WasmNode {
             unit: entity.clone(),
             parametrizer: Some(by_tenant()),
             transition: None,
-            order: Some(BranchKeyOrder::of(&[field(
-                "tenant",
-                ParseAsType::String,
-            )])),
+            order: Some(BranchKeyOrder::of(&[field("tenant", ParseAsType::String)])),
             owner: StateOwner::WasmProcessor {
                 reads: running.task.reads.clone(),
                 restore: running.task.restore.clone(),
@@ -2118,7 +2129,8 @@ fn shuttle_a_wasm_state_change_between_callbacks_and_saves_keeps_every_callback_
             let acme_saved = node.saved_count(&wasm_branch_key("acme"));
             assert!(
                 matches!(acme_saved, Some(0) | Some(1)),
-                "acme's delete runs atomically between callbacks: expected saved count 0 or 1, got {acme_saved:?}"
+                "acme's delete runs atomically between callbacks: expected saved count 0 or 1, \
+                 got {acme_saved:?}"
             );
         });
     });
@@ -2243,7 +2255,8 @@ fn a_wasm_state_change_beside_disturbance(
                     assert_eq!(
                         counters.admitted_work(),
                         1,
-                        "a WASM state change admits no new branch while a cancelling transaction drains"
+                        "a WASM state change admits no new branch while a cancelling transaction \
+                         drains"
                     );
                 }
                 drop(in_hand);
@@ -2271,7 +2284,8 @@ fn a_wasm_state_change_beside_disturbance(
                 assert_eq!(
                     page.counts.rows_changed + remaining_nonzero,
                     2,
-                    "a cancelling transaction leaves the WASM state change counting every deleted branch truthfully: {page:?}"
+                    "a cancelling transaction leaves the WASM state change counting every deleted \
+                     branch truthfully: {page:?}"
                 );
                 assert_eq!(counters.outstanding_work(), 0);
             }

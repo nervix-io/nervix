@@ -65,10 +65,8 @@ impl RawReport {
 
     fn coverage(&self, builder: &mut Builder) -> WIPOffset<wire::NodeCoverage<'static>> {
         let node = self.node(builder);
-        let configuration = wire::ConfigurationCoverage::create(
-            builder,
-            &wire::ConfigurationCoverageArgs {},
-        );
+        let configuration =
+            wire::ConfigurationCoverage::create(builder, &wire::ConfigurationCoverageArgs {});
         let (branches_type, branches) = (
             wire::NodeBranchCoverage::ConfigurationCoverage,
             configuration.as_union_value(),

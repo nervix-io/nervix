@@ -28,15 +28,14 @@ use nervix_models::{
     PrometheusIngestorEntity, PulsarIngestorEntity, RabbitMqIngestorEntity, RebindResource,
     RebindResourceMembers, RebindResourceSelection, RedisIngestorEntity, RelayName,
     RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
-    RelocationPreferenceStrategy, RelocationSelection, ResolveOperation, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, SetUserAccess, SetUserPassword,
-    ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowOperations,
-    ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
-    SqsIngestorEntity, StartDomain,
-    StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
-    SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
-    TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WebsocketsIngestorEntity,
-    ZeroMqIngestorEntity, defined_names,
+    RelocationPreferenceStrategy, RelocationSelection, ResolveOperation, Restore, RestoreLifecycle,
+    RestoreMode, RestoreScope, RestoreState, SetUserAccess, SetUserPassword, ShowClusterStatus,
+    ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements,
+    ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs, SqsIngestorEntity,
+    StartDomain, StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding,
+    SubscriptionLiteral, SyslogIngestorEntity, TransactionInspectionRequest,
+    TransactionInspectionTarget, TransactionOperationNumber, UncordonNode, UploadResource,
+    WaitLimit, WebsocketsIngestorEntity, ZeroMqIngestorEntity, defined_names,
 };
 use strum::IntoEnumIterator as _;
 

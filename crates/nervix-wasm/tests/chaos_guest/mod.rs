@@ -293,7 +293,8 @@ impl StateTableFixture {
             SCAN_REPLY_ADDRESS + scan_reply.len() <= DELETE_REPLY_ADDRESS,
             "scan reply must fit before delete reply"
         );
-        let delete_reply = nervix_wasm_protocol::StateChangeReply::Changed { rows_changed: 1 }.encode();
+        let delete_reply =
+            nervix_wasm_protocol::StateChangeReply::Changed { rows_changed: 1 }.encode();
         assert!(
             DELETE_REPLY_ADDRESS + delete_reply.len() <= REFUSE_UPDATE_REPLY_ADDRESS,
             "delete reply must fit before refuse update reply"

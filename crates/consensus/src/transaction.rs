@@ -1424,8 +1424,9 @@ impl TransactionStepEffect {
     pub fn reads(&self) -> &DomainReads {
         match self {
             Self::ChangeDomainSchedule { change } => &change.reads,
-            Self::CreateResourceCatalog { reads, .. }
-            | Self::EditResourceLabels { reads, .. } => reads,
+            Self::CreateResourceCatalog { reads, .. } | Self::EditResourceLabels { reads, .. } => {
+                reads
+            }
         }
     }
 }

@@ -1052,7 +1052,7 @@ mod tests {
         ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology, ModelKind, ModelName,
         NodeRef, PlannedExecutionStepImpact, RebuildReason, RequestedResourceVersion,
         ResourceCatalogAction, ResourceName, StatePurge, TransactionImpactReport,
-        TransactionLifecycle, WasmProcessorName,
+        TransactionLifecycle,
     };
     use nervix_web_console::graph::{
         impact::{ConfigurationChange, Contributors, Engagement, ImpactRelation},

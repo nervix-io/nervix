@@ -204,9 +204,7 @@ impl BranchStateChange {
                 begun.finish(replaced);
                 drop(work);
             }
-            Self::CaptureKeys { .. }
-            | Self::ForgetKeys { .. }
-            | Self::ChangeWasmTable { .. } => {}
+            Self::CaptureKeys { .. } | Self::ForgetKeys { .. } | Self::ChangeWasmTable { .. } => {}
         }
     }
 }

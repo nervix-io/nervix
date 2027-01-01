@@ -5462,6 +5462,10 @@ workloads = [
 ]
 
 [[owner]]
+path = "src/metrics/state_changes.rs"
+workloads = ["scenario.wasm-state-changes", "stress.wasm-state-changes"]
+
+[[owner]]
 path = "src/runtime/branch_aggregated_state.rs"
 workloads = [
   "scenario.ingestor-instance-01",
@@ -6047,10 +6051,7 @@ workloads = [
 [[owner]]
 gap = "The tracked lock holding the coordinator's end of guest state resets is taken once, as the node's one coordinator attaches while the node starts. No other path takes it, so it has no order with another tracked lock. The request channel and each branch's waiting flag are async primitives and atomics outside Deloxide."
 path = "src/runtime/wasm_guest_state_reset.rs"
-workloads = [
-  "scenario.wasm-guest-state-reset",
-  "stress.wasm-guest-state-reset",
-]
+workloads = ["scenario.wasm-guest-state-reset", "stress.wasm-guest-state-reset"]
 
 [[owner]]
 path = "src/runtime/relay_boundary.rs"

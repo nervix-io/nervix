@@ -11,7 +11,7 @@
     nervix::layer(engine, reason = "owns the state change report wire encoding")
 )]
 
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use flatbuffers::WIPOffset;
 use nervix_models::{
     BranchKeyFingerprint, ChangedStateTable, FailedBranchChange, FailedBranchChanges, FieldName,
@@ -173,12 +173,10 @@ pub(crate) fn decode_state_change(
     let target = decode_node_ref(decoder, report.entity())?;
     let table = decoder.check_text("StateChangeReport.state_table", report.state_table())?;
     let table = if target.kind == ModelKind::WasmProcessor {
-        let Ok(name) = FieldName::parse(table) else {
-            return Err(Report::new(WireDecodeError::InvalidValue {
-                field: "StateChangeReport.state_table",
-                kind: "state table of the graph node's kind",
-            }));
-        };
+        let name = FieldName::parse(table).change_context(WireDecodeError::InvalidValue {
+            field: "StateChangeReport.state_table",
+            kind: "state table of the graph node's kind",
+        })?;
         if name
             .as_str()
             .eq_ignore_ascii_case(ProcessorStateSection::Header.name())

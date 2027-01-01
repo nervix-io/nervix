@@ -220,12 +220,7 @@ impl SessionServiceImpl {
             .map(|queued| queued.statement.clone())
             .collect::<Vec<_>>();
         let captured = self
-            .plan_transaction_statements(
-                &transaction.domain,
-                &statements,
-                true,
-                MemoryCheck::Made,
-            )
+            .plan_transaction_statements(&transaction.domain, &statements, true, MemoryCheck::Made)
             .await
             .change_context(InspectedReportError::Planning {
                 transaction_id: transaction.id.clone(),

@@ -516,7 +516,7 @@ pub(in crate::runtime) fn materialized_record_column(
 
 /// Builds the `branch.` column of each of `fields` over `row_count` rows, one for each of
 /// `branches`, the branches the rows belong to.
-pub(in crate::runtime) fn project_branch_columns<'a, I>(
+pub(super) fn project_branch_columns<'a, I>(
     fields: &[SchemaField],
     branches: I,
     row_count: usize,
@@ -532,6 +532,27 @@ where
                 .clone()
                 .into_iter()
                 .map(|branch| branch.and_then(|key| key.field_value(field.name.as_str()))),
+            row_count,
+            &arrow_field,
+        )
+        .change_context(StateTableFilterError::Projection)?;
+        columns.push(column);
+    }
+    Ok(columns)
+}
+
+/// Builds the `branch.` column of each of `fields` for `row_count` rows belonging to one `branch`.
+pub(in crate::runtime) fn project_single_branch_columns(
+    fields: &[SchemaField],
+    branch: Option<&BranchKey>,
+    row_count: usize,
+) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError> {
+    let mut columns = Vec::with_capacity(fields.len());
+    for field in fields {
+        let arrow_field = field.arrow_field();
+        let value = branch.and_then(|key| key.field_value(field.name.as_str()));
+        let column = runtime_values_input_column(
+            std::iter::repeat_n(value, row_count),
             row_count,
             &arrow_field,
         )

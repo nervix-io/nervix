@@ -42,9 +42,7 @@ use nervix_wasm::{
 
 use super::{
     RecordChange, StateChangeUnit,
-    branch::{
-        BranchStateChange, ChangeEnd, WasmBranchStateChange, change_ticket,
-    },
+    branch::{BranchStateChange, ChangeEnd, WasmBranchStateChange, change_ticket},
     judge::{BranchVerdict, NumberedRows, RowsToJudge, UnitCondition},
     lookup::{BranchLookup, StatePlace, UnitBranch},
     moves::VisitedKeys,
@@ -61,7 +59,7 @@ use crate::runtime::{
     state_row_update::ReadColumns,
     state_table_filter::{
         ChunkColumns, CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS,
-        StateTableFilterError, project_branch_columns, typed_array_from_arrow,
+        StateTableFilterError, project_single_branch_columns, typed_array_from_arrow,
     },
     state_table_read::wasm::{decode_and_validate_wasm_scan_batch, validate_wasm_table_batch},
     wasm_checkpoint::{WasmCallbackReporting, save_wasm_callback},
@@ -306,7 +304,10 @@ impl WasmStateChange<'_> {
         if missed.is_empty() {
             return Ok(());
         }
-        let positions = missed.iter().map(|found| found.position).collect::<Vec<_>>();
+        let positions = missed
+            .iter()
+            .map(|found| found.position)
+            .collect::<Vec<_>>();
         let places = self.locate(page, &positions).await?;
         for (found, place) in missed.into_iter().zip(places) {
             match place {
@@ -482,20 +483,15 @@ async fn scan_and_filter_live(
         let reply = run_guest_behind_data_path(
             &context.branch.executor,
             instance,
-            move |mut live| async move {
-                let result = live
-                    .guest
-                    .scan_state_table_in_context(&scan_request, execution_context)
-                    .await;
-                (live, result)
-            },
+            GuestStep::Scan(scan_request),
+            execution_context,
         )
         .await;
         let reply: WasmStateScanReply = match reply {
-            Ok(reply) => reply,
+            Ok(GuestStepReply::Scan(reply)) => reply,
+            Ok(GuestStepReply::Change(_)) => return Err(StateChangeFailure::GuestFailed),
             Err(error) => {
-                let failure =
-                    handle_live_guest_fault(context, instance, ack_map, error).await;
+                let failure = handle_live_guest_fault(context, instance, ack_map, error).await;
                 return Err(failure);
             }
         };
@@ -627,13 +623,8 @@ async fn invoke_guest_change(
             run_guest_behind_data_path(
                 &context.branch.executor,
                 instance,
-                move |mut live| async move {
-                    let result = live
-                        .guest
-                        .delete_state_rows_in_context(&delete_request, execution_context)
-                        .await;
-                    (live, result)
-                },
+                GuestStep::Delete(delete_request),
+                execution_context,
             )
             .await
         }
@@ -657,19 +648,15 @@ async fn invoke_guest_change(
             run_guest_behind_data_path(
                 &context.branch.executor,
                 instance,
-                move |mut live| async move {
-                    let result = live
-                        .guest
-                        .update_state_rows_in_context(&update_request, execution_context)
-                        .await;
-                    (live, result)
-                },
+                GuestStep::Update(update_request),
+                execution_context,
             )
             .await
         }
     };
     match result {
-        Ok(reply) => Ok(reply),
+        Ok(GuestStepReply::Change(reply)) => Ok(reply),
+        Ok(GuestStepReply::Scan(_)) => Err(StateChangeFailure::GuestFailed),
         Err(error) => {
             let failure = handle_live_guest_fault(context, instance, ack_map, error).await;
             Err(failure)
@@ -701,12 +688,8 @@ async fn build_updated_batch(
     let branch = if update.assignments.branch_fields().is_empty() {
         Vec::new()
     } else {
-        project_branch_columns(
-            update.assignments.branch_fields(),
-            std::iter::repeat_n(branch_key, rows),
-            rows,
-        )
-        .map_err(|_| StateChangeFailure::AssignmentFailed)?
+        project_single_branch_columns(update.assignments.branch_fields(), branch_key, rows)
+            .map_err(|_| StateChangeFailure::AssignmentFailed)?
     };
     let computed = update
         .assignments
@@ -733,8 +716,8 @@ async fn build_updated_batch(
 fn encode_record_batch_ipc(batch: &RecordBatch) -> Result<Vec<u8>, StateChangeFailure> {
     let schema = batch.schema();
     let mut bytes = Vec::new();
-    let mut writer = StreamWriter::try_new(&mut bytes, &schema)
-        .map_err(|_| StateChangeFailure::GuestFailed)?;
+    let mut writer =
+        StreamWriter::try_new(&mut bytes, &schema).map_err(|_| StateChangeFailure::GuestFailed)?;
     writer
         .write(batch)
         .map_err(|_| StateChangeFailure::GuestFailed)?;
@@ -752,7 +735,13 @@ async fn save_after_change(
     let Some(mut live) = instance.take() else {
         return Err(StateChangeFailure::GuestFailed);
     };
-    match save_wasm_callback(context.branch, context.replicated_state, &mut live, context.now).await
+    match save_wasm_callback(
+        context.branch,
+        context.replicated_state,
+        &mut live,
+        context.now,
+    )
+    .await
     {
         Ok(()) => {
             *instance = Some(live);
@@ -796,7 +785,37 @@ async fn handle_live_guest_fault(
             let wrapped = live.map(|live| live.module.guest_failure(guest_err, None));
             (reason, class, wrapped)
         }
-        GuestStepError::Scheduler => (StateChangeFailure::GuestFailed, MessageErrorClass::INTERNAL, None),
+        GuestStepError::MissingInstance => (
+            StateChangeFailure::GuestFailed,
+            MessageErrorClass::INTERNAL,
+            None,
+        ),
+        #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+        GuestStepError::RuntimeStart(error) => {
+            tracing::warn!(
+                processor = %context.processor,
+                error = %error,
+                "failed to start worker runtime for WASM guest state change"
+            );
+            (
+                StateChangeFailure::GuestFailed,
+                MessageErrorClass::INTERNAL,
+                None,
+            )
+        }
+        #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+        GuestStepError::Execution(error) => {
+            tracing::warn!(
+                processor = %context.processor,
+                error = ?error,
+                "WASM guest state change data-path execution failed"
+            );
+            (
+                StateChangeFailure::GuestFailed,
+                MessageErrorClass::INTERNAL,
+                None,
+            )
+        }
     };
     if !ack_map.is_empty()
         && let Some(wrapped) = instance_error
@@ -820,8 +839,7 @@ fn classify_guest_error(error: &Report<WasmGuestError>) -> StateChangeFailure {
     if matches!(
         error.downcast_ref::<WasmGuestCallError>(),
         Some(
-            WasmGuestCallError::InvalidStateScanReply
-                | WasmGuestCallError::InvalidStateChangeReply
+            WasmGuestCallError::InvalidStateScanReply | WasmGuestCallError::InvalidStateChangeReply
         )
     ) {
         return StateChangeFailure::GuestInvalidReply;
@@ -829,27 +847,61 @@ fn classify_guest_error(error: &Report<WasmGuestError>) -> StateChangeFailure {
     StateChangeFailure::GuestTrapped
 }
 
+enum GuestStep {
+    Scan(WasmStateScanRequest),
+    Delete(WasmStateDeleteRequest),
+    Update(WasmStateUpdateRequest),
+}
+
+enum GuestStepReply {
+    Scan(WasmStateScanReply),
+    Change(WasmStateChangeReply),
+}
+
 enum GuestStepError {
     Guest(Report<WasmGuestError>),
-    Scheduler,
+    MissingInstance,
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    RuntimeStart(std::io::Error),
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    Execution(Report<nervix_execution::ExecutionError>),
+}
+
+async fn execute_guest_step(
+    live: &mut WasmLiveInstance,
+    step: GuestStep,
+    execution_context: WasmExecutionContext,
+) -> Result<GuestStepReply, Report<WasmGuestError>> {
+    match step {
+        GuestStep::Scan(request) => live
+            .guest
+            .scan_state_table_in_context(&request, execution_context)
+            .await
+            .map(GuestStepReply::Scan),
+        GuestStep::Delete(request) => live
+            .guest
+            .delete_state_rows_in_context(&request, execution_context)
+            .await
+            .map(GuestStepReply::Change),
+        GuestStep::Update(request) => live
+            .guest
+            .update_state_rows_in_context(&request, execution_context)
+            .await
+            .map(GuestStepReply::Change),
+    }
 }
 
 /// Runs one async WASM guest call behind [`CpuSemaphore::DataPath`] on a blocking worker (or
 /// directly on the simulated runtime in Shuttle/Turmoil builds), returning `instance` intact to
 /// its slot afterwards.
-async fn run_guest_behind_data_path<T, F, Fut>(
+async fn run_guest_behind_data_path(
     executor: &Executor,
     instance: &mut Option<Box<WasmLiveInstance>>,
-    step: F,
-) -> Result<T, GuestStepError>
-where
-    T: Send + 'static,
-    F: FnOnce(Box<WasmLiveInstance>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = (Box<WasmLiveInstance>, Result<T, Report<WasmGuestError>>)>
-        + Send,
-{
+    step: GuestStep,
+    execution_context: WasmExecutionContext,
+) -> Result<GuestStepReply, GuestStepError> {
     let Some(live) = instance.take() else {
-        return Err(GuestStepError::Scheduler);
+        return Err(GuestStepError::MissingInstance);
     };
     #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     {
@@ -860,27 +912,30 @@ where
                 reservation,
                 live,
                 instance,
-                move |live, _reservation, _cancellation| {
-                    let Ok(runtime) = nervix_primitives::runtime::Builder::new_current_thread()
+                move |mut live, _reservation, _cancellation| {
+                    let runtime = match nervix_primitives::runtime::Builder::new_current_thread()
                         .enable_time()
                         .build()
-                    else {
-                        return (live, Err(GuestStepError::Scheduler));
+                    {
+                        Ok(runtime) => runtime,
+                        Err(error) => return (live, Err(GuestStepError::RuntimeStart(error))),
                     };
-                    let (live, result) = runtime.block_on(step(live));
+                    let result =
+                        runtime.block_on(execute_guest_step(&mut live, step, execution_context));
                     (live, result.map_err(GuestStepError::Guest))
                 },
             )
             .await;
         match outcome {
             Ok(result) => result,
-            Err(_) => Err(GuestStepError::Scheduler),
+            Err(error) => Err(GuestStepError::Execution(error)),
         }
     }
     #[cfg(any(feature = "shuttle", feature = "turmoil"))]
     {
         let _ = executor;
-        let (live, result) = step(live).await;
+        let mut live = live;
+        let result = execute_guest_step(&mut live, step, execution_context).await;
         *instance = Some(live);
         result.map_err(GuestStepError::Guest)
     }

@@ -28,9 +28,9 @@ use nervix_consensus::{
     TransactionStatementRequest, TransactionStepEffect, TransactionStepResult,
 };
 use nervix_models::{
-    DomainLifecycleCommand, DomainName, DomainState, DomainStatus,
-    ExecutionStepImpactReport, ImpactPlanningBasis, MemoryWarnings, Model, ModelIndex, ResourceId,
-    ResourceName, ResourceUploads, ScheduledDomain, StateChangeOperation, Statement, Timestamp,
+    DomainLifecycleCommand, DomainName, DomainState, DomainStatus, ExecutionStepImpactReport,
+    ImpactPlanningBasis, MemoryWarnings, Model, ModelIndex, ResourceId, ResourceName,
+    ResourceUploads, ScheduledDomain, StateChangeOperation, Statement, Timestamp,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
     TransactionPreviewIdentity, TransactionStatus, UserAccountId,
 };
@@ -1461,12 +1461,7 @@ impl SessionServiceImpl {
             .map(|queued| queued.statement.clone())
             .collect::<Vec<_>>();
         let captured = self
-            .plan_transaction_statements(
-                &transaction.domain,
-                &statements,
-                false,
-                MemoryCheck::Made,
-            )
+            .plan_transaction_statements(&transaction.domain, &statements, false, MemoryCheck::Made)
             .await
             .change_context(TransactionCommitError::PreparePlan {
                 id: transaction.id.clone(),

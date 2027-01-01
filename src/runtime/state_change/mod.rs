@@ -189,9 +189,7 @@ impl ChangedTable {
             Self::InferencerState { inferencer, .. } => {
                 NodeRef::new(ModelKind::Inferencer, inferencer)
             }
-            Self::WasmTable { processor, .. } => {
-                NodeRef::new(ModelKind::WasmProcessor, processor)
-            }
+            Self::WasmTable { processor, .. } => NodeRef::new(ModelKind::WasmProcessor, processor),
         }
     }
 }

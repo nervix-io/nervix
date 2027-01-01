@@ -50,8 +50,8 @@ use crate::{
     IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName, NodeRef,
     ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
     RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
-    RequestedResourceVersion, ResolvedParametrizerPartitions, ResourceName,
-    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, SignalingProtocolName,
+    RequestedResourceVersion, ResolvedParametrizerPartitions, ResourceName, Restore,
+    RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, SignalingProtocolName,
     SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName, Unit, VhostName,
     WasmProcessorName, WindowProcessorName, WireSchemaName,
 };

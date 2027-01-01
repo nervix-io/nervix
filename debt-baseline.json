@@ -1,15 +1,14 @@
 {
   "as_casts": 3,
-  "branch_inversions": 97,
+  "branch_inversions": 96,
   "files_over_3000_lines": 8,
-  "functions_over_complexity_30": 100,
+  "functions_over_complexity_30": 99,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
   "timer_expectations": 21,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
-    "nervix_models::quiesce::impact::BranchCoverage::Selected::keys",
     "nervix_models::state_inspection_catalog::StateInspectionKeyCatalog::Direct::0",
     "nervix_models::state_inspection_catalog::StateInspectionKeyCatalog::Inherited::0",
     "nervix_models::state_inspection_catalog::{impl#1}::insert::positions",
@@ -129,7 +128,6 @@
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::resolve_failed_relay_admission | async::sleep_until | Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c"
   ],
   "branch_inversion_renames": {
-    "nervix_models::quiesce::impact::ConcreteBranchCoverage::Selected::keys": "nervix_models::quiesce::impact::BranchCoverage::Selected::keys",
     "nervix_server::metrics::MetricSeries::branch_instance_references": "nervix_server::metrics::MetricSeries::branch_references",
     "nervix_server::runtime::backup_state::{impl#8}::capture_backup_state::needed": "nervix_server::runtime::backup_state::{impl#8}::captured_state::needed",
     "nervix_server::runtime::backup_state::{impl#8}::capture_backup_state::published": "nervix_server::runtime::backup_state::{impl#8}::captured_state::published",

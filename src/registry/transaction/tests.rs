@@ -6,13 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_models::{
     AckMode, AlterJunction, AlterProcessorOperation, AlterRelay, AlterRelayOperation, AlterSchema,
-    AlterSchemaOperation, BranchCoverage, ClusterNodeName,
-    CreateResource, CreateStatement, CreateVhost, DomainConfig, DomainPace, DomainStartPoint,
-    DropModel, FieldName, ImpactEdgeKind, ImpactPlanningBasis, Model, ModelKind,
-    NodeParametrization, ParseAsType, RelayName, ResourceId, ResourceName,
-    ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
-    RouteParametrization, SchemaField, Statement,
-    VhostTlsResource,
+    AlterSchemaOperation, BranchCoverage, ClusterNodeName, CreateResource, CreateStatement,
+    CreateVhost, DomainConfig, DomainPace, DomainStartPoint, DropModel, FieldName, ImpactEdgeKind,
+    ImpactPlanningBasis, Model, ModelKind, NodeParametrization, ParseAsType, RelayName, ResourceId,
+    ResourceName, ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
+    RouteParametrization, SchemaField, Statement, VhostTlsResource,
 };
 use nonzero_ext::nonzero;
 
@@ -266,11 +264,7 @@ fn a_transaction_schedules_in_as_many_steps_as_the_planner_makes() {
         create_resource("notes"),
         create_relay("archive"),
     ];
-    for (statements, several) in [
-        (only_resources, false),
-        (one_run, false),
-        (two_runs, true),
-    ] {
+    for (statements, several) in [(only_resources, false), (one_run, false), (two_runs, true)] {
         let plan =
             Registry::plan_transaction(captured.clone(), &statements, 0, false, preserve_schedule)
                 .assured("each statement is valid after the ones before it");
