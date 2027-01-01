@@ -1929,11 +1929,13 @@ fn pooled_client_bounds() -> nervix_models::ClientPoolBounds {
     nervix_models::ClientPoolBounds::new(0, std::num::NonZeroU32::MIN).assured("zero is below one")
 }
 
-fn pooled_client_key(context: &EmitterConnectorContext) -> DomainNodeRef {
-    DomainNodeRef::node_in(
-        context.domain.clone(),
-        ModelKind::Client,
-        crate::runtime::test_fixtures::named::<ClientName>("database"),
+fn pooled_client_key(
+    context: &EmitterConnectorContext,
+) -> crate::runtime::shared_clients::SharedClientKey {
+    crate::runtime::shared_clients::SharedClientKey::pooled(
+        &context.domain,
+        &crate::runtime::test_fixtures::named::<ClientName>("database"),
+        None,
     )
 }
 

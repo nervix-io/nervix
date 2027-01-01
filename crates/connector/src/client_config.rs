@@ -405,6 +405,16 @@ pub struct ResolvedClientConfig {
     pub mounts: Option<Arc<ClientResourceMounts>>,
 }
 
+impl ResolvedClientConfig {
+    /// The concrete mounted resource version this configuration was rendered from, when it carries
+    /// one.
+    pub fn mount_version(&self) -> Option<u64> {
+        self.mounts
+            .as_deref()
+            .and_then(ClientResourceMounts::version)
+    }
+}
+
 /// The resource mounts a resolved client configuration reads its files from.
 ///
 /// The host resolves every mount into a directory under one temporary root and renders the
@@ -415,6 +425,7 @@ pub struct ResolvedClientConfig {
 pub struct ClientResourceMounts {
     _root: TempDir,
     aliases: BTreeMap<String, PathBuf>,
+    version: Option<u64>,
 }
 
 impl ClientResourceMounts {
@@ -423,7 +434,23 @@ impl ClientResourceMounts {
         Self {
             _root: root,
             aliases,
+            version: None,
         }
+    }
+
+    /// Holds the root the host resolved its mounts under, together with the mounted resource's
+    /// version number so pooled-client generations stay isolated across live rebinds.
+    pub fn with_version(root: TempDir, aliases: BTreeMap<String, PathBuf>, version: u64) -> Self {
+        Self {
+            _root: root,
+            aliases,
+            version: Some(version),
+        }
+    }
+
+    /// The concrete resource version this mount directory was rendered from, when known.
+    pub const fn version(&self) -> Option<u64> {
+        self.version
     }
 
     /// Confirm that the rendered path names a file within a declared mount. Check the resolved

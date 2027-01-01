@@ -1617,3 +1617,27 @@ fn creation_components_render_each_typed_draft_and_accessible_status() {
         assert!(invalid_markup.contains("create-filter-reading invalid"));
     });
 }
+
+#[test]
+fn create_signals_clear_passwords_on_completion_and_sign_out() {
+    Owner::new().with(|| {
+        let create = CreateSignals::new();
+        create.open(CreateKind::User, None, "users-create-button");
+        create.user.update(|draft| {
+            draft.name = "alice".to_owned();
+            draft.password = "create-secret-123".to_owned();
+        });
+        let (attempt, revision) = create.begin_submission(true);
+        assert!(create.completed(attempt, revision));
+        assert!(create.user.get_untracked().password.is_empty());
+
+        create.user.update(|draft| {
+            draft.name = "bob".to_owned();
+            draft.password = "bob-secret-456".to_owned();
+        });
+        create.clear_for_sign_out();
+        assert_eq!(create.open.get_untracked(), None);
+        let cleared = create.user.get_untracked();
+        assert!(cleared.name.is_empty() && cleared.password.is_empty());
+    });
+}

@@ -165,7 +165,8 @@ impl RequestReceiver {
 
     /// Drops every request still waiting, because the session they were issued for is over.
     pub(crate) fn discard_waiting(&mut self) {
-        while let Ok(waiting) = self.receiver.try_recv() {
+        while let Ok(mut waiting) = self.receiver.try_recv() {
+            crate::zeroize_command_secret(&mut waiting.request);
             self.release(waiting.bytes);
         }
     }

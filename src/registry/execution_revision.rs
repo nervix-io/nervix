@@ -1043,6 +1043,11 @@ pub(crate) enum DynamicExecutionUpdate {
         policy: FlushPolicy,
     },
     VhostTlsVersion,
+    /// The client mounts another version of its resource; every local emitter using it reloads its
+    /// connector generation in place while keeping buffered writes and acknowledgements intact.
+    ClientMountVersion {
+        client: nervix_models::ClientName,
+    },
     /// The partition transition of the parametrizer dividing `node` retired: the node's units stop
     /// claiming keys in place, and the units that held only the previous count's keys end.
     PartitionTransitionRetired {
@@ -1065,6 +1070,9 @@ impl From<DynamicModelUpdate> for DynamicExecutionUpdate {
                 policy: config.flush_policy.clone(),
             },
             DynamicModelUpdate::VhostTlsVersion { .. } => Self::VhostTlsVersion,
+            DynamicModelUpdate::ClientMountVersion { client } => {
+                Self::ClientMountVersion { client }
+            }
             DynamicModelUpdate::PartitionTransitionRetired { node } => {
                 Self::PartitionTransitionRetired { node }
             }
