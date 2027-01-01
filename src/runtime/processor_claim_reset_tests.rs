@@ -156,7 +156,7 @@ struct CountingUnit {
     /// The other partitions of the transition, kept alive so the unit sees every partition's list
     /// when a branch ends during a partition count change.
     _others: BTreeMap<Unit, TestBranchPartition>,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ProcessorFeed,
     processor: RunningProcessor,
     /// How many resets the test began. Each closes a gate of its own.
     resets: u64,
@@ -207,7 +207,13 @@ impl CountingUnit {
         _others: BTreeMap<Unit, TestBranchPartition>,
         generations: GuestGenerations,
     ) -> Self {
-        let input = RelayBroadcast::with_capacity(nonzero_capacity(INPUT_CAPACITY));
+        let input = ProcessorFeed::divided(
+            &unit.runtime,
+            &unit.domain,
+            &unit.fixture.input_relay,
+            INPUT_CAPACITY,
+            unit.transition.current,
+        );
         let processor = unit.start(&input).await;
         Self {
             unit,
@@ -701,7 +707,7 @@ async fn counting(
             ModelKind::Relay,
             unit.fixture.input_relay.clone(),
         ),
-        RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(INPUT_CAPACITY)),
+        RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(INPUT_CAPACITY)),
     );
     publish_generations(&unit, generations);
     install_generations(&unit, generations);
@@ -1383,7 +1389,7 @@ async fn a_claimed_branch_that_waits_for_memory_gives_way_to_a_reset() {
     let beta = tenant("beta");
     unit.store_crashed_unit(&beta).await;
     let mut claims = DrivenClaims::begin(&unit, unit.parts());
-    assert!(claims.admit(&beta, 20).is_none());
+    assert!(!claims.runs(&beta));
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
     let held = HeldQuiesceMemory::hold(&unit.executor);
     let Some(install) = claims.progress(installed_claim(&beta, 4)).install else {
@@ -1418,7 +1424,7 @@ async fn a_claimed_branch_built_as_a_reset_begins_is_built_again_after_it() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     let beta = tenant("beta");
     let mut claims = DrivenClaims::begin(&unit, unit.parts());
-    assert!(claims.admit(&beta, 20).is_none());
+    assert!(!claims.runs(&beta));
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
     let Some(install) = claims.progress(installed_claim(&beta, 4)).install else {
         panic!("a claim that brought its key's state asks for the key's branch");
@@ -1434,7 +1440,7 @@ async fn a_claimed_branch_built_as_a_reset_begins_is_built_again_after_it() {
     let Some(aside) =
         claims
             .moves
-            .set_aside(&claims.context, &claims.template, &claims.instances, built)
+            .set_aside(&claims.context, &claims.template, &claims.parts, built)
     else {
         panic!("a claim that input waits for goes on after the reset");
     };
@@ -1454,7 +1460,7 @@ async fn a_claimed_branch_that_opened_replaced_state_is_built_again() {
     let (unit, _partition) = counting(unit, &[("beta", 4)], &generations).await;
     let beta = tenant("beta");
     let mut claims = DrivenClaims::begin(&unit, unit.parts());
-    assert!(claims.admit(&beta, 20).is_none());
+    assert!(!claims.runs(&beta));
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
     let Some(install) = claims.progress(installed_claim(&beta, 4)).install else {
         panic!("a claim that brought its key's state asks for the key's branch");
@@ -1474,7 +1480,7 @@ async fn a_claimed_branch_that_opened_replaced_state_is_built_again() {
     let Some(install) = outcome.install else {
         panic!("the unit asks for the branch once more");
     };
-    assert!(!claims.instances.contains_key(&Some(beta.clone())));
+    assert!(!claims.parts.contains_key(&Some(beta.clone())));
     let built = install
         .begin(&claims.context, &claims.template)
         .outcome()
@@ -1484,7 +1490,7 @@ async fn a_claimed_branch_that_opened_replaced_state_is_built_again() {
         built: Box::new(built),
     });
     assert!(outcome.install.is_none());
-    assert!(claims.instances.contains_key(&Some(beta)));
+    assert!(claims.parts.contains_key(&Some(beta)));
 }
 
 #[cfg_attr(

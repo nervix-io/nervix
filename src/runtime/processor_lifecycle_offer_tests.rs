@@ -107,8 +107,8 @@ async fn a_processor_offers_its_new_branches_at_most_once_every_publication_inte
         &domain,
         BTreeSet::from([named::<ClusterNodeName>("node-2")]),
     );
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    fixture.publish_schemas(&runtime, &domain);
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     let acme = string_branch_key("tenant", "acme");
     let beta = string_branch_key("tenant", "beta");
@@ -119,16 +119,14 @@ async fn a_processor_offers_its_new_branches_at_most_once_every_publication_inte
     let before_the_first_offer = Instant::now();
     place(&partition, &acme, 1).await;
     input
-        .broadcast(fixture.input_batch(&acme, 10, AckSet::empty()))
-        .await
-        .expect("the first branch's row queues");
+        .publish(fixture.input_batch(&acme, 10, AckSet::empty()))
+        .await;
     until_offered(&fixture, &runtime, &domain, &[&acme]).await;
     for (branch, latency) in [(&beta, 20), (&gamma, 30)] {
         place(&partition, branch, latency).await;
         input
-            .broadcast(fixture.input_batch(branch, latency, AckSet::empty()))
-            .await
-            .expect("a later branch's row queues");
+            .publish(fixture.input_batch(branch, latency, AckSet::empty()))
+            .await;
     }
     until_offered(&fixture, &runtime, &domain, &[&acme, &beta, &gamma]).await;
     assert!(
@@ -137,10 +135,6 @@ async fn a_processor_offers_its_new_branches_at_most_once_every_publication_inte
     );
 
     processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// A processor without a replica forms no lifecycle for its new branches. Once an assignment gives
@@ -153,16 +147,13 @@ async fn a_processor_offers_its_branches_once_an_assignment_gives_it_a_replica()
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
     let partition = parametrize(&mut fixture, &runtime, &domain);
     assign_replicas(&fixture, &runtime, &domain, BTreeSet::new());
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    fixture.publish_schemas(&runtime, &domain);
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     let acme = string_branch_key("tenant", "acme");
     place(&partition, &acme, 1).await;
     let (acks, completion) = AckSet::root();
-    input
-        .broadcast(fixture.input_batch(&acme, 10, acks))
-        .await
-        .expect("the branch's row queues");
+    input.publish(fixture.input_batch(&acme, 10, acks)).await;
     // A window confirms a row as it admits it, so the branch exists once the row is confirmed.
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     assert_eq!(
@@ -180,8 +171,4 @@ async fn a_processor_offers_its_branches_once_an_assignment_gives_it_a_replica()
     until_offered(&fixture, &runtime, &domain, &[&acme]).await;
 
     processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }

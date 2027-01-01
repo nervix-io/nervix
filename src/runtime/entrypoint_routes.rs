@@ -1080,20 +1080,14 @@ mod tests {
             }
         }
 
-        fn deferred_input(&self, plan: &Arc<ReingestorPlan>) -> PlannedReingestorInput {
+        fn planned_input(&self, plan: &Arc<ReingestorPlan>) -> PlannedReingestorInput {
+            let incoming = &self.services[&named::<RelayName>("incoming")];
+            let reader = NodeRef::new(ModelKind::Reingestor, ModelName::from(&plan.name));
             PlannedReingestorInput {
                 plan: plan.clone(),
                 input: plan.inputs[0].clone(),
-                consumer: ReingestorInputConsumer::Deferred(
-                    self.services[&named::<RelayName>("incoming")].clone(),
-                ),
+                receiver: incoming.fanout.register_reader(&reader, plan.mode),
             }
-        }
-
-        fn incoming_consumers(&self) -> usize {
-            self.services[&named::<RelayName>("incoming")]
-                .detached_runtime_consumer_count
-                .load(Ordering::Acquire)
         }
     }
 
@@ -1113,11 +1107,10 @@ mod tests {
                 surfaces.deps(&domain),
                 &shutdown_tx,
                 relays.handles(),
-                vec![relays.deferred_input(&plan)],
+                vec![relays.planned_input(&plan)],
             )
             .assured("the planned reingestor starts");
 
-        assert_eq!(relays.incoming_consumers(), 1);
         assert_eq!(
             runtimes.parametrized_entrypoints[&named::<ModelName>("repartition")].len(),
             1
@@ -1138,7 +1131,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_reingestor_start_that_fails_registers_no_consumer_and_starts_nothing() {
+    async fn a_reingestor_start_that_fails_starts_nothing() {
         let runtime = Runtime::default();
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
@@ -1154,7 +1147,7 @@ mod tests {
                 surfaces.deps(&domain),
                 &shutdown_tx,
                 relays.handles(),
-                vec![relays.deferred_input(&plan)],
+                vec![relays.planned_input(&plan)],
             )
             .err()
             .assured("an entrypoint without its relay services must not start");
@@ -1167,7 +1160,6 @@ mod tests {
             error.downcast_ref::<PlanningError>(),
             Some(PlanningError::MissingRelayServices { .. })
         ));
-        assert_eq!(relays.incoming_consumers(), 0);
 
         let relays = RepartitioningRelays::new();
         let unbindable = fixture.plan_reingestor(&domain, filtering_reingestor("100ms", "later"));
@@ -1176,7 +1168,7 @@ mod tests {
                 surfaces.deps(&domain),
                 &shutdown_tx,
                 relays.handles(),
-                vec![relays.deferred_input(&unbindable)],
+                vec![relays.planned_input(&unbindable)],
             )
             .err()
             .assured("an input that does not bind must not start");
@@ -1184,7 +1176,6 @@ mod tests {
             error.current_context(),
             EntrypointBindingError::PrepareInput { .. }
         ));
-        assert_eq!(relays.incoming_consumers(), 0);
         assert_eq!(shutdown_tx.receiver_count(), 0);
     }
 

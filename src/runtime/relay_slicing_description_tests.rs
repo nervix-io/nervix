@@ -301,7 +301,11 @@ impl TwoNodes {
             ack_timing: course.timing,
             decoded_bytes: encoded.decoded_bytes,
             delivery,
-            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+            route: RelayPayloadRoute::Routed(Box::new(nervix_interconnect::RoutedRelayBatch {
+                first: RelayMessagePosition::new([1; 16], 0),
+                readers: Vec::new(),
+                sessions: nervix_interconnect::RoutedSessions::Served,
+            })),
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,
@@ -509,7 +513,11 @@ fn assert_every_row_arrived_once(
         let offset = u64::try_from(first).expect("a row's place fits u64");
         expected.push(AdmittedPart {
             sequence: position + u64::try_from(index).expect("a part's place fits u64"),
-            first: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], offset)),
+            first: RelayPayloadRoute::Routed(Box::new(nervix_interconnect::RoutedRelayBatch {
+                first: RelayMessagePosition::new([1; 16], offset),
+                readers: Vec::new(),
+                sessions: nervix_interconnect::RoutedSessions::Served,
+            })),
             described: rows.to_vec(),
             carried: batch.batch().slice(first, rows.len()),
             acknowledgements: acks[first..first + rows.len()].to_vec(),

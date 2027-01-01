@@ -43,11 +43,11 @@ mod offered_keys;
 #[path = "processor_claimed_copy_tests.rs"]
 mod claimed_copies;
 
-/// The node the claiming unit runs on.
-const LOCAL: &str = "node-1";
+/// The node the unit of a test runs on.
+pub(super) const LOCAL: &str = "node-1";
 
 /// The owner history the units of these tests run in, unless a test names another one.
-const HISTORY: CheckpointLineage = CheckpointLineage::new(0);
+pub(super) const HISTORY: CheckpointLineage = CheckpointLineage::new(0);
 
 /// The revision of the state each claim brings.
 const CLAIMED_REVISION: u64 = 3;
@@ -64,7 +64,7 @@ impl RepartitionedUnit {
 
     /// Gives the unit to `owner` since `history`, with a copy of its state on each of `replicas`, as
     /// a node does that installs the schedule which says so.
-    fn assign(&self, owner: &str, replicas: &[&str], history: CheckpointLineage) {
+    pub(super) fn assign(&self, owner: &str, replicas: &[&str], history: CheckpointLineage) {
         self.runtime.publish_unit_state_assignment(
             self.lifecycle_placement().unit_ref(),
             unit_state_assignment(Some(owned_by(owner, replicas)), history),
@@ -90,7 +90,7 @@ impl RepartitionedUnit {
     }
 
     /// Takes the word of `replica` that it stored revision `lsm` of the state `placement` places.
-    fn replica_stored(&self, replica: &str, placement: RuntimeStatePlacement, lsm: u64) {
+    pub(super) fn replica_stored(&self, replica: &str, placement: RuntimeStatePlacement, lsm: u64) {
         let confirmed = StateSyncAck {
             placement,
             revision: CheckpointRevision::new(HISTORY, lsm),
@@ -268,14 +268,14 @@ impl<'unit> DrivenClaims<'unit> {
     async fn take_over(&mut self, keys: &[&BranchKey]) {
         for key in keys {
             self.unit.store_claimed_window(key).await;
-            assert!(self.admit(key, 20).is_none());
+            assert!(!self.runs(key));
             self.install(key, 4).await;
         }
         self.record(keys).await;
     }
 
-    /// Stores the list that names `keys`, whose claims installed their branches, and runs the row
-    /// each key parked.
+    /// Stores the list that names `keys`, whose claims installed their branches, and checks that
+    /// each key's input runs.
     async fn record(&mut self, keys: &[&BranchKey]) {
         self.store_owed();
         self.saved().await;
@@ -286,9 +286,13 @@ impl<'unit> DrivenClaims<'unit> {
             let ClaimProgress::Recorded { key, .. } = &recorded else {
                 panic!("a claim settles before its holder is asked to forget its key");
             };
-            settled.insert(key.as_str().to_string());
-            let released = self.progress(recorded).released;
-            assert_eq!(released.len(), 1, "a key's input waits for no replica");
+            let settled_key = key.clone();
+            settled.insert(settled_key.as_str().to_string());
+            let outcome = self.progress(recorded);
+            assert!(
+                outcome.install.is_none() && outcome.refused.is_none() && self.runs(&settled_key),
+                "a key's input waits for no replica"
+            );
         }
         assert_eq!(Some(settled), named_branches(keys));
     }
@@ -298,7 +302,7 @@ impl<'unit> DrivenClaims<'unit> {
     async fn end_branch_of(&mut self, key: &BranchKey) {
         let branch = Some(key.clone());
         let slot = self
-            .instances
+            .parts
             .remove(&branch)
             .expect("the unit runs the key's branch");
         let task = slot.live().expect("the key's branch runs");
@@ -319,7 +323,7 @@ impl<'unit> DrivenClaims<'unit> {
             &unit.runtime,
             &unit.domain,
             &self.template,
-            &self.instances,
+            &self.parts,
             &mut persisted,
         )
         .expect("the unit's regular snapshot stores its list");
@@ -603,7 +607,7 @@ async fn a_key_claimed_from_a_later_history_keeps_the_rows_it_took_after_its_cla
     unit.assign(LOCAL, &[], CheckpointLineage::new(3));
     let beta = tenant("beta");
     let holder = RunningHolder::beside(&unit, &beta, CheckpointLineage::new(7)).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let claimant = unit
         .fixture
         .start_in_transition(&unit.runtime, &unit.domain, &input);
@@ -639,7 +643,7 @@ async fn a_replica_with_the_state_a_key_left_has_not_confirmed_the_state_it_come
         .store_window(&unit.runtime, &unit.domain, 50, &kept)
         .await;
     let holder = RunningHolder::beside(&unit, &beta, CheckpointLineage::new(7)).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let claimant = unit
         .fixture
         .start_in_transition(&unit.runtime, &unit.domain, &input);
@@ -665,7 +669,7 @@ async fn a_replica_with_the_state_a_key_left_has_not_confirmed_the_state_it_come
 struct RunningHolder {
     processor: RunningProcessor,
     /// Keeps the holder's input open, which no row arrives on.
-    _input: RelayBroadcast<RelayRecordBatch>,
+    _input: ProcessorFeed,
 }
 
 impl RunningHolder {
@@ -699,7 +703,7 @@ impl RunningHolder {
         fixture
             .store_checkpoints(&claimant.runtime, &claimant.domain, 5, &[branch])
             .await;
-        let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let input = fixture.feed(&claimant.runtime, &claimant.domain);
         let processor = fixture.start_in_transition(&claimant.runtime, &claimant.domain, &input);
         claimant.run_beside(HOLDER, processor.commands.clone());
         processor.until_it_runs(&[(Some(key.clone()), 4)]).await;

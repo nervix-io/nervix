@@ -512,7 +512,11 @@ impl Runtime {
 
         Ok(ResolvedClientConfig {
             entries,
-            mounts: Some(Arc::new(ClientResourceMounts::new(mount_root, aliases))),
+            mounts: Some(Arc::new(ClientResourceMounts::with_version(
+                mount_root,
+                aliases,
+                mount.version,
+            ))),
         })
     }
 

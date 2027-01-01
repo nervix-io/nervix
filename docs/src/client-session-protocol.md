@@ -1766,18 +1766,24 @@ the batch's domain-time snapshot. The selector borrows that executor for the cal
   pseudo-random draw shared by every subscription on the node. A rate of 1 passes every row and a
   rate of 0 passes none.
 - **`BLOCKING`.** A frame waits for room on the session's subscription lane. While it waits, the
-  subscription stops taking batches, and the relay's fan-out waits for it before it goes on to the
-  next batch: on the relay owner that holds back the relay itself, including its runtime consumers,
-  and on another node it holds back that node's ordered delivery from the owner, which waits within
-  its relay admission bounds. The wait lasts only while the branch of the rows takes records, as far
-  as the node [has heard](./data-plane-concurrency.md#what-a-branch-has-in-motion). Once the branch
-  drains, because its [`TTL`](./relay.md#ttl) passed, or is removed, rows that find no room are
-  discarded and counted, and `SubscriptionDeliveryLost` carries the count as soon as the lane has
-  room: before the subscription's next frame, or on its own when no frame follows. Rows that find
-  room are delivered as always, and so is every frame the lane already holds.
+  subscription stops taking batches, and each batch it has not taken keeps its place in its branch's
+  part of the relay. Once all places of a branch are taken, the producers of that branch wait, and
+  so do its runtime consumers, while other branches go on. On another node than the relay's owner,
+  it holds back the owner's next delivery of the branch to that node, which waits within its relay
+  admission bounds. The wait lasts only while the branch of the rows takes records, as far as the
+  node [has heard](./data-plane-concurrency.md#what-a-branch-has-in-motion). Once the branch drains,
+  because its [`TTL`](./relay.md#ttl) passed, or is removed, rows that find no room are discarded
+  and counted, and `SubscriptionDeliveryLost` carries the count as soon as the lane has room: before
+  the subscription's next frame, or on its own when no frame follows. Rows that find room are
+  delivered as always, and so is every frame the lane already holds.
 - **`DROPPING`.** A frame that finds the lane full is discarded, and its rows are counted. Before
   the subscription's next rows, the session sends `SubscriptionDeliveryLost` with the count, if that
   report itself finds room; otherwise the next rows are discarded too and counted with the rest.
+- **A branch that ended.** Nothing of a branch that its parametrizer removed waits for a client. The
+  rows a subscription had not taken are delivered as far as the lane has room at that moment,
+  whichever way the subscription delivers, and the rest is counted. A `BLOCKING` subscription sends
+  `SubscriptionDeliveryLost` with that count as soon as the lane has room, a `DROPPING` one before
+  its next rows.
 
 The subscription lane's capability-derived capacity is shared by every subscription of the
 session, 16 frames by default. One slow
@@ -1790,14 +1796,14 @@ The relay owner is the only fan-out source. It delivers each admitted batch to i
 subscriptions, to every node that advertises interest in the relay, one that has only been silent
 for a moment included, and to its runtime consumers. Subscriptions and runtime consumers get a batch
 side by side. A subscription with room therefore shows a batch that a runtime consumer has no room
-for yet, and a subscription without room keeps the batch from no runtime consumer; it holds back the
-batch's acknowledgement and the relay's next batch. The owner encodes one Arrow body for the whole
-subscription fan-out and shares it across nodes; a node that also hosts a runtime consumer of the
-relay receives the batch once, for that consumer, and its subscriptions piggyback on that delivery.
-Each batch reaches a subscription at most once. Delivery to a node is ordered per branch; batches of
-different branches may arrive in a different order than the owner published them. The subscription
-copy carries no acknowledgements, so a subscriber never holds back an ingestor's acknowledgement
-beyond the time its `BLOCKING` backpressure takes.
+for yet, and a subscription without room keeps that batch from no runtime consumer; it holds back
+only its branch's place (and thus the branch's next batch), never the batch's acknowledgement. Nodes
+that it sends a batch to at the same time share one encoded Arrow body; a node that also hosts a
+runtime consumer of the relay receives the batch once, for that consumer, and its subscriptions
+piggyback on that delivery. Each batch reaches a subscription at most once. Delivery to a node is
+ordered per branch; batches of different branches may arrive in a different order than the owner
+published them. The subscription copy carries no acknowledgements, so a subscriber never holds back
+an ingestor's acknowledgement beyond the time its `BLOCKING` backpressure takes.
 
 ### Generations, Endings, And Cleanup
 

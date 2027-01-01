@@ -71,7 +71,7 @@ impl DrivenClaims<'_> {
             &self.unit.runtime,
             &self.unit.domain,
             &self.template,
-            &self.instances,
+            &self.parts,
             persisted,
         )
         .expect("the unit's regular snapshot stores its list");
@@ -171,7 +171,7 @@ async fn replicas_hear_of_a_forgotten_key_with_the_holders_next_regular_snapshot
     let mut restored = unit
         .restored_branches(&[(&beta, 1), (&zeta, 2), (&gamma, 4)])
         .await;
-    restored.set_version(5);
+    restored.go_on_from(5);
     let mut holder = DrivenClaims::begin(&unit, restored);
     let mut persisted = 0;
     holder.snapshot(&mut persisted);
@@ -220,9 +220,9 @@ async fn replicas_hear_of_a_forgotten_key_with_the_holders_next_regular_snapshot
 #[nervix_primitives::test]
 async fn replicas_get_the_list_saved_for_an_installed_claim_at_once() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, unit.parts());
+    let mut claims = DrivenClaims::begin(&unit, unit.no_branches());
     let beta = tenant("beta");
-    assert!(claims.admit(&beta, 20).is_none());
+    assert!(!claims.runs(&beta));
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
     claims.install(&beta, 4).await;
     assert_eq!(unit.list_for_replica(None).await, None);
@@ -292,7 +292,7 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
         &holding.runtime,
         &holding.domain,
         oversized(),
-        &holder.instances,
+        &holder.parts,
     );
     assert!(
         !snapshot_due,
@@ -303,8 +303,8 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
     assert_eq!(forgotten.now_or_never(), Some(true));
 
     let claiming = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&claiming, claiming.parts());
-    assert!(claims.admit(&beta, 20).is_none());
+    let mut claims = DrivenClaims::begin(&claiming, claiming.no_branches());
+    assert!(!claims.runs(&beta));
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
     claims.install(&beta, 4).await;
     claims.store_owed();
@@ -313,7 +313,7 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
         &claiming.runtime,
         &claiming.domain,
         oversized(),
-        &claims.instances,
+        &claims.parts,
     );
     assert!(
         snapshot_due,
@@ -330,7 +330,7 @@ async fn a_unit_that_starts_again_tells_its_replicas_of_the_list_it_goes_on_from
     let [beta, gamma] = ["beta", "gamma"].map(tenant);
     unit.store_crashed_holder().await;
     let mut restored = unit.restored_branches(&[(&beta, 3), (&gamma, 4)]).await;
-    restored.set_version(5);
+    restored.go_on_from(5);
     let mut holder = DrivenClaims::begin(&unit, restored);
     holder.snapshot(&mut 0);
     let stored = holder
@@ -378,7 +378,7 @@ async fn a_restarted_partition_tells_its_replicas_of_its_list_with_its_first_reg
     let mut unit = holding_unit(SNAPSHOTS_SOON);
     unit.end_transition();
     unit.store_crashed_unit(&gamma).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let processor = unit
         .fixture
         .start(&unit.runtime, &unit.domain, &input, Vec::new());
@@ -416,7 +416,7 @@ async fn a_unit_that_moved_during_a_transition_tells_its_replicas_of_the_list_it
         .expect("the unit's list is stored");
     unit.runtime.leave_moved_copy(&list, &moved);
 
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let processor = unit.start(&input).await;
     unit.until_replicas_get(&[&beta]).await;
     processor.stop().await;

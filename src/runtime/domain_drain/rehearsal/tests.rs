@@ -8,6 +8,8 @@ use super::*;
 use crate::runtime::{
     entity_gate::{EntityGateLease, EntityGateOperationError},
     force_flush::DomainForceFlushParticipant,
+    relay_transit::RelayTransitStay,
+    test_fixtures::{install_unpaced_test_domain, test_reader, test_services_of, valued_batch},
 };
 
 const FLUSHES_OPEN: &str = "the domain's flush coordinator stays open while the test runs";
@@ -75,6 +77,25 @@ impl PlannedMove {
     }
 }
 
+/// A producer on the node that sends into one relay.
+pub(super) struct Producer {
+    runtime: Runtime,
+    domain: DomainName,
+    relay: RelayName,
+    services: Arc<RelayBoundaryServices>,
+}
+
+impl Producer {
+    /// Sends one batch, for whose record nobody waits.
+    pub(super) async fn send(&self) {
+        let batch = valued_batch(None, 1, AckSet::empty());
+        self.runtime
+            .ingest_stream_boundary_message(&self.domain, &self.relay, &self.services, &batch)
+            .await
+            .assured("the relay has a place left for the batch");
+    }
+}
+
 impl RunningNode {
     pub(super) fn new() -> Self {
         Self {
@@ -115,12 +136,23 @@ impl RunningNode {
 
     pub(super) fn relay(&self, name: &str) -> (NodeRef, RelayBoundaryFanout) {
         let node = NodeRef::new(ModelKind::Relay, named::<ModelName>(name));
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero!(4_usize));
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero!(4_usize));
         self.runtime
             .inner
             .relay_boundary_fanouts
             .insert(node.clone().in_domain(&self.domain), fanout.clone());
         (node, fanout)
+    }
+
+    /// Has the domain run a producer that sends into the relay `name`, which `fanout` belongs to.
+    pub(super) fn producer(&self, name: &str, fanout: &RelayBoundaryFanout) -> Producer {
+        install_unpaced_test_domain(&self.runtime, &self.domain);
+        Producer {
+            runtime: self.runtime.clone(),
+            domain: self.domain.clone(),
+            relay: named(name),
+            services: test_services_of(fanout.clone()),
+        }
     }
 
     fn junction(&self, name: &str) -> (NodeRef, DomainForceFlushParticipant) {
@@ -248,19 +280,61 @@ async fn a_batch_a_relay_took_in_since_does_not_hold_the_wait_up() {
     let mut node = RunningNode::new();
     let (events, fanout) = node.relay("events");
     node.ask(&events);
-    fanout.consumers().begin_owner_admission().accept();
+    let older = RelayTransitStay::begin(fanout.transit().clone());
     let mut wait = std::pin::pin!(node.finish());
     assert!(futures_util::poll!(wait.as_mut()).is_pending());
 
-    fanout.consumers().begin_owner_admission().accept();
+    let _newer = RelayTransitStay::begin(fanout.transit().clone());
     assert!(
         futures_util::poll!(wait.as_mut()).is_pending(),
         "the relay handed on nothing yet"
     );
-    drop(fanout.consumers().begin_owner_batch_completion());
+    drop(older);
     wait.await;
 
     assert_eq!(fanout.transit().held(), 1);
+}
+
+/// The relay handed the batch to its reader, and the reader has yet to come to it.
+#[nervix_primitives::test]
+async fn a_batch_a_reader_has_not_taken_holds_the_wait_up_and_a_newer_one_does_not() {
+    let mut node = RunningNode::new();
+    let (events, fanout) = node.relay("events");
+    node.ask(&events);
+    let producer = node.producer("events", &fanout);
+    let mut reader = fanout.register_reader(&test_reader("collecting"), AckMode::Attached);
+    producer.send().await;
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(
+        futures_util::poll!(wait.as_mut()).is_pending(),
+        "the reader has not taken the batch"
+    );
+
+    producer.send().await;
+    reader
+        .recv()
+        .await
+        .assured("the reader is registered")
+        .ack_success();
+    wait.await;
+
+    assert_eq!(fanout.outstanding_work_len(), 1);
+}
+
+/// Nobody comes to read what a reader left that is gone.
+#[nervix_primitives::test]
+async fn a_reader_that_ends_holds_the_wait_up_no_longer() {
+    let mut node = RunningNode::new();
+    let (events, fanout) = node.relay("events");
+    node.ask(&events);
+    let producer = node.producer("events", &fanout);
+    let reader = fanout.register_reader(&test_reader("collecting"), AckMode::Attached);
+    producer.send().await;
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+    drop(reader);
+    wait.await;
 }
 
 #[nervix_primitives::test]
@@ -398,7 +472,7 @@ async fn a_graph_node_the_question_does_not_name_holds_nothing_up() {
     let (_beside, roots) = node.ingestor("beside");
     let (_record, _completion) = roots.tracked_root();
     let (_stuck, fanout) = node.relay("stuck");
-    fanout.consumers().begin_owner_admission().accept();
+    let _held = RelayTransitStay::begin(fanout.transit().clone());
     let (moving, _moving_roots) = node.ingestor("moving");
     // The gate of a move asks the whole domain for a flush as it closes, so it closes first.
     let _planned = node.hold_for_a_planned_move(&moving).await;
@@ -447,7 +521,7 @@ async fn a_withdrawn_wait_leaves_no_registration() {
     }
     let tracker = node.tracker(&reader);
     let (_record, _completion) = roots.tracked_root();
-    fanout.consumers().begin_owner_admission().accept();
+    let _held = RelayTransitStay::begin(fanout.transit().clone());
     {
         let mut wait = std::pin::pin!(node.finish());
         assert!(futures_util::poll!(wait.as_mut()).is_pending());

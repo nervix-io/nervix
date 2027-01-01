@@ -24,7 +24,6 @@ use nervix_interconnect::{BranchCheckpointCursor, StateSnapshotEnvelope};
 use super::{
     branch_checkpoint_catalog::BranchCheckpointCatalog,
     branch_lifecycle_state::AnnouncedCheckpoint,
-    materialized_snapshot::MaterializedSnapshotError,
     state_checkpoint_transfer::CheckpointSource,
     state_store::copies::{HeldCopy, ReceivedCopy},
     *,
@@ -2475,40 +2474,16 @@ impl Runtime {
                 return Ok(());
             }
         }
-        let Some(store) = self.inner.state_store.as_ref() else {
-            return Ok(());
-        };
-        let store = store.clone();
-        let opening = placement.clone();
         let executor = self.executor_for_unit(&placement.unit_ref());
-        let charge = executor
-            .reserve(
-                nervix_execution::DataKind::Quiesce,
-                crate::runtime::RESTORE_STATE_WORKING_BYTES,
-            )
-            .await
-            .change_context(RuntimePersistenceError::StorageAdmission)?;
-        let selected = executor
-            .run_blocking(charge, move |_charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(RuntimePersistenceError::Cancelled)?;
-                store.selected_copy(&opening)
-            })
-            .await
-            .change_context(RuntimePersistenceError::StorageExecution)??;
-        let Some(selected) = selected else {
+        let Some((lineage, source)) = self.selected_relay_rows(&executor, placement).await? else {
             return Ok(());
         };
-        let lineage = selected.metadata.lineage;
-        let source = SealedSource::stored(executor, selected.reader);
         self.install_materialized_stream_restore(placement, schema, lineage, source)
             .await
     }
 
     /// Opens `source`, the sealed rows of `placement`, and keeps the state built from them until
-    /// the unit's relay publishes it. The opening takes the container's state-read share before it
-    /// admits the sections it reads against Data.
+    /// the unit's relay publishes it.
     pub(in crate::runtime) async fn install_materialized_stream_restore(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2517,26 +2492,9 @@ impl Runtime {
         source: SealedSource<'_>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let executor = self.executor_for_unit(&placement.unit_ref());
-        let opened = RestoredMaterializedSnapshot::open_relay(&executor, schema, source).await;
-        let restored = match opened {
-            Ok(mut restored) => {
-                restored.lineage = lineage;
-                restored
-            }
-            Err(error) => {
-                // A refusal of the work that reads the snapshot judged nothing about its bytes.
-                let failure = match error.current_context() {
-                    MaterializedSnapshotError::Admission => {
-                        RuntimePersistenceError::StorageAdmission
-                    }
-                    MaterializedSnapshotError::Execution => {
-                        RuntimePersistenceError::StorageExecution
-                    }
-                    _ => RuntimePersistenceError::DecodeState,
-                };
-                return Err(error.change_context(failure));
-            }
-        };
+        let restored = self
+            .open_relay_rows(&executor, schema, lineage, source)
+            .await?;
         let state = ReplicatedMaterializedRelayState::restored_counted(
             self.next_materialized_state_instance(),
             placement.clone(),
@@ -2817,6 +2775,7 @@ mod replica_readiness;
 pub(in crate::runtime) mod routing;
 mod schedule_installation;
 mod state_sync_answer;
+mod stored_relay_copy;
 mod tasks;
 mod unit_lineages;
 mod wasm_processor_state;
@@ -2828,7 +2787,13 @@ mod forced_recovery_moving_branches_tests;
 mod forced_recovery_store_tests;
 
 #[cfg(test)]
+mod connected_pair_fixtures;
+
+#[cfg(test)]
 mod continuing_owner_history_tests;
+
+#[cfg(test)]
+mod stored_relay_copy_tests;
 
 #[cfg(test)]
 #[cfg_attr(

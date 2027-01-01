@@ -3,13 +3,14 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Building this unit's empty part of every branch the partition created since the unit
-//!   last followed its view, beside the unit's loop.
-//! - **Depends on.** The partition's view on this node and the building of one processor branch.
+//!   last followed its view, beside the unit's loop, and letting the new part read.
+//! - **Depends on.** The partition's view on this node, the unit's relays and the building of one
+//!   processor branch.
 //! - **Must not know.** How the partition decides, or what the unit's loop does meanwhile.
 //!
 //! The partition's decision creates a branch whole, so a unit builds its part without waiting for
-//! the branch's first batch. A batch that arrives first builds the part itself; whichever installs
-//! first wins, and the other build is dropped before it starts.
+//! the branch's first batch. A batch that arrives first makes the unit open the branch itself;
+//! whichever installs first wins, and the other build is dropped before it starts.
 
 #![cfg_attr(
     nervix_lint,
@@ -20,8 +21,9 @@ use imbl::ordmap::DiffItem;
 
 use super::{
     parametrizer_partition::{BeginPartBuild, BranchParts, BranchTableView, NodePart},
+    processor_branch_activity::{BranchActivity, LifecycleRevision},
     processor_branch_task::{
-        PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchStopMode,
+        PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchStopMode, UnitRelays,
         stop_processor_branch_task,
     },
     processor_partition_moves::{ProcessorBranchPart, ProcessorBranchSlot},
@@ -34,6 +36,8 @@ use super::{
 pub(super) struct FollowedDecisions {
     pub(super) previous: StdArc<BranchTableView>,
     pub(super) view: StdArc<BranchTableView>,
+    /// The revision of the unit's branch lifecycle, which each new branch advances with its input.
+    pub(super) revision: LifecycleRevision,
 }
 
 /// What a pass over the partition's decisions found and did.
@@ -61,9 +65,14 @@ impl FollowedDecisions {
         self,
         context: ProcessorRuntimeContext,
         template: Arc<BranchTemplate>,
+        relays: Arc<UnitRelays>,
         created_at: Timestamp,
     ) -> Followed {
-        let Self { previous, view } = self;
+        let Self {
+            previous,
+            view,
+            revision,
+        } = self;
         let node = &template.owner.node;
         let mut followed = Followed {
             created: None,
@@ -148,15 +157,20 @@ impl FollowedDecisions {
                     continue;
                 }
             };
+            let task = prepared.start(std::collections::VecDeque::new(), None);
+            let activity = BranchActivity::begin(branch.clone(), created_at, &revision);
+            let installed_slot = Arc::new(ProcessorBranchSlot::Live(Box::new(task)));
             guard.finish(NodePart::Processor(ProcessorBranchPart {
-                slot: Arc::new(ProcessorBranchSlot::Live(Box::new(
-                    prepared.start(std::collections::VecDeque::new(), None),
-                ))),
-                key: branch.clone(),
-                last_activity: created_at,
+                slot: installed_slot.clone(),
+                activity: activity.clone(),
                 claimed_in: None,
             }));
             followed.created = followed.created.max(Some(decision.incarnation));
+            // What the relays already hold of the branch waits with the unit. The branch takes it
+            // over, outside the container's lock.
+            if let Some(task) = installed_slot.live() {
+                relays.begin_reading(&branch, decision.incarnation, activity, task);
+            }
         }
         followed
     }

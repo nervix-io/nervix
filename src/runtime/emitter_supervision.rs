@@ -24,7 +24,10 @@ use error_stack::ResultExt as _;
 use nervix_connector::physical_time::PhysicalDeadline;
 
 use super::*;
-use crate::runtime_drain_count::DrainCount;
+use crate::{
+    emitter_execution_plan::{EmitterInputPlan, EmitterInputUnits},
+    runtime_drain_count::DrainCount,
+};
 
 pub(super) type EmitterReconfigureResult<T> = Result<T, Report<EmitterReconfigureError>>;
 
@@ -99,15 +102,21 @@ pub(super) enum EmitterTaskCommand {
         deadline: Instant,
         response: oneshot::Sender<emitter_task::EmitterRuntimeResult<()>>,
     },
+    /// Replaces the emitter's resolved start plan in place after a mount-only client rebind,
+    /// preserving buffered batches, row states and source acknowledgements.
+    ReloadClient {
+        plan: Box<EmitterStartPlan>,
+        response: oneshot::Sender<emitter_task::EmitterRuntimeResult<()>>,
+    },
 }
 
 impl RelayInteractionCommand for EmitterTaskCommand {
     fn drain_inputs_before_handling(&self) -> bool {
-        true
+        matches!(self, Self::Stop { .. })
     }
 
     fn cancels_external_waits_while_draining(&self) -> bool {
-        true
+        matches!(self, Self::Stop { .. })
     }
 }
 
@@ -329,6 +338,35 @@ impl ScheduledEmitterTask {
         target
             .send(policy)
             .map_err(|_| Report::new(EmitterReconfigureError::Unavailable))
+    }
+
+    /// Sends a resolved client-mount replacement to a running emitter task and waits until the
+    /// task has either adopted the new connector generation or deferred it behind an unsettled
+    /// ambiguous delivery.
+    pub(super) async fn reload_client(
+        commands: &mpsc::Sender<EmitterTaskCommand>,
+        client_stop: &nervix_connector::ClientReceiveStop,
+        plan: EmitterStartPlan,
+    ) -> EmitterReconfigureResult<()> {
+        if client_stop.failure().is_some() {
+            return Ok(());
+        }
+        let (response, receiver) = oneshot::channel();
+        let command = EmitterTaskCommand::ReloadClient {
+            plan: Box::new(plan),
+            response,
+        };
+        if commands.send(command).await.is_err() {
+            if client_stop.failure().is_some() {
+                return Ok(());
+            }
+            return Err(Report::new(EmitterReconfigureError::Unavailable));
+        }
+        match receiver.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) if client_stop.failure().is_some() => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(Report::new(EmitterReconfigureError::Unavailable)),
+        }
     }
 
     /// Stops the emitter as a planned operation does: it drains what it holds and finishes its
@@ -597,6 +635,40 @@ impl Runtime {
         EmitterConfirmationWaitGuard::begin(&self.emitter_confirmation_counter(&key))
     }
 
+    /// Resolves the mounts in an already decided emitter plan for `unit`.
+    pub(in crate::runtime) fn resolve_emitter_start_plan(
+        &self,
+        domain: &DomainName,
+        emitter: &EmitterExecutionPlan,
+        unit: Unit,
+    ) -> error_stack::Result<EmitterStartPlan, EmitterStartError> {
+        let start = EmitterStartError::Start {
+            domain: domain.clone(),
+            emitter: emitter.name.clone(),
+        };
+        // A client whose templates name the instance that connects renders this unit's index:
+        // the instance index of an emitter with instances, and 0 for one that runs a single unit,
+        // as CREATE CLIENT validated it.
+        let connector = emitter.connector.connector.kind().connector();
+        emitter
+            .connector
+            .clone()
+            .resolve_clients(|client| {
+                let config = &client.config;
+                self.resolve_connector_client_config(
+                    domain,
+                    connector,
+                    config.mount.as_ref(),
+                    &config.entries,
+                    instance_index(unit),
+                )
+                .change_context_lazy(|| EmitterStartError::ResolveClient {
+                    client: client.name.clone(),
+                })
+            })
+            .change_context(start)
+    }
+
     /// Resolves the mounts in an already decided emitter plan, then starts the task of its `unit`.
     pub(in crate::runtime) fn spawn_emitter_task(
         &self,
@@ -610,27 +682,7 @@ impl Runtime {
             domain: domain.clone(),
             emitter: emitter.name.clone(),
         };
-        // A client whose templates name the instance that connects renders this unit's index:
-        // the instance index of an emitter with instances, and 0 for one that runs a single unit,
-        // as CREATE CLIENT validated it.
-        let connector = emitter.connector.connector.kind().connector();
-        let resolved = emitter.connector.clone().resolve_clients(|client| {
-            let config = &client.config;
-            self.resolve_connector_client_config(
-                domain,
-                connector,
-                config.mount.as_ref(),
-                &config.entries,
-                instance_index(unit),
-            )
-            .change_context_lazy(|| EmitterStartError::ResolveClient {
-                client: client.name.clone(),
-            })
-        });
-        let plan = match resolved {
-            Ok(plan) => plan,
-            Err(error) => return Err(error.change_context(start)),
-        };
+        let plan = self.resolve_emitter_start_plan(domain, &emitter, unit)?;
         emitter_task::EmitterTask::spawn(self, build, emitter, plan, unit, inputs)
             .change_context(start)
     }
@@ -645,12 +697,44 @@ fn instance_index(unit: Unit) -> u64 {
     }
 }
 
-/// One relay consumer an emitter unit reads: the whole relay, or the audience of one relay unit
-/// it serves beside its other units of the same relay.
+/// One relay consumer an emitter unit reads: the whole relay, or one relay unit it serves beside
+/// its other units of the same relay.
 pub(in crate::runtime) struct EmitterInput {
     pub(in crate::runtime) relay: RelayName,
     pub(in crate::runtime) relay_unit: Option<Unit>,
     pub(in crate::runtime) fan_in: RelayRuntimeFanIn,
+}
+
+impl EmitterInput {
+    /// What `unit` of `emitter`, the graph node `reader`, reads from the relay of `input`. Each
+    /// input attaches to the registration the reader has there, or makes it.
+    pub(in crate::runtime) fn of_relay(
+        reader: &NodeRef,
+        emitter: &EmitterExecutionPlan,
+        unit: Unit,
+        input: &EmitterInputPlan,
+        fanout: &RelayBoundaryFanout,
+    ) -> Vec<Self> {
+        let relay_units = match emitter.input_units(unit, input) {
+            EmitterInputUnits::WholeRelay => {
+                return vec![Self {
+                    relay: input.relay.clone(),
+                    relay_unit: None,
+                    fan_in: fanout.register_reader(reader, emitter.mode),
+                }];
+            }
+            EmitterInputUnits::Units(relay_units) => relay_units,
+        };
+        let mut inputs = Vec::with_capacity(relay_units.len());
+        for relay_unit in relay_units {
+            inputs.push(Self {
+                relay: input.relay.clone(),
+                relay_unit: Some(relay_unit),
+                fan_in: fanout.register_unit_reader(reader, emitter.mode, relay_unit),
+            });
+        }
+        inputs
+    }
 }
 
 /// Registration ends with its emitter task. A replacement task owns different retained handles.

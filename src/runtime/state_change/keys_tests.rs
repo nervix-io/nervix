@@ -86,10 +86,9 @@ impl PlayedSupervisor {
         key: &BranchKey,
         incarnation: u64,
     ) -> BranchCommands {
-        let (input, _inputs) = mpsc::channel(1);
         let (commands, received) = mpsc::channel(1);
         let task = ProcessorBranchTask {
-            input,
+            reading: crate::runtime::processor_branch_task::ReadingOffer::of_no_reader(),
             commands,
             delivery_lifetime: CancellationToken::new(),
             task: blocking::Mutex::new(None),
@@ -561,7 +560,7 @@ async fn a_page_begins_no_step_while_an_operation_holds_its_unit() {
         let domain = supervisor.domain.clone();
 
         let relay: RelayName = named("transactions");
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1));
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1));
         let gate = fanout.dispatch_gate();
         runtime.inner.relay_boundary_fanouts.insert(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),

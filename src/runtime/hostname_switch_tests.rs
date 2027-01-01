@@ -215,7 +215,7 @@ impl Node {
     }
 
     /// The events that `domain_name` takes from now on.
-    async fn events_of(&self, domain_name: &str) -> RelaySubscriptionReceiver<RelayRecordBatch> {
+    async fn events_of(&self, domain_name: &str) -> RelaySubscriptionReceiver {
         self.runtime
             .subscribe_stream(
                 &domain(domain_name),
@@ -286,10 +286,7 @@ fn forwarding(name: &str, target: &str) -> ScheduledDomain {
 }
 
 /// The numbers of the next `count` events of `received`, which may arrive in any batches.
-async fn next_events(
-    received: &mut RelaySubscriptionReceiver<RelayRecordBatch>,
-    count: usize,
-) -> BTreeSet<i64> {
+async fn next_events(received: &mut RelaySubscriptionReceiver, count: usize) -> BTreeSet<i64> {
     let mut events = BTreeSet::new();
     while events.len() < count {
         let rows = nervix_primitives::time::timeout(Duration::from_secs(10), received.recv())

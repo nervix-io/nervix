@@ -15,11 +15,13 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::convert::Infallible;
+
 use chumsky::prelude::*;
 use nervix_arbitrary::{Arbitrary, Domain, ModelVariant, StatementVariant};
 use nervix_models::{
     CreateStatement, CreateSubscription, DeleteSubscription, DescribeBackup, EmitterEntityKind,
-    Expression, IngestorEntityKind, InspectionFormat, Model, Statement,
+    Expression, IngestorEntityKind, InspectionFormat, Model, RequestedResourceVersion, Statement,
     SubscriptionDeliveryBehavior,
 };
 use strum::IntoEnumIterator as _;
@@ -395,6 +397,61 @@ fn bolero_model_roundtrip_canonical_plexus() {
 }
 
 #[test]
+fn bolero_elasticsearch_client_credentials_keep_their_pinned_model() {
+    bolero::check!()
+        .with_iterations(128)
+        .with_max_len(128)
+        .for_each(|bytes: &[u8]| {
+            let mut version = [0_u8; 8];
+            for (part, byte) in version.iter_mut().zip(bytes) {
+                *part = *byte;
+            }
+            let version = u64::from_le_bytes(version).max(1);
+            let suffix: String = bytes
+                .iter()
+                .map(|byte| char::from(b'a' + byte % 26))
+                .collect();
+            let mount = "{{ identity }}";
+            for credential in [
+                format!("api_key_file = '{mount}/key{suffix}'"),
+                format!("username = 'writer {suffix}', password_file = '{mount}/password{suffix}'"),
+                format!("bearer_token_file = '{mount}/token{suffix}'"),
+            ] {
+                let source = format!(
+                    "CREATE ELASTICSEARCH CLIENT writer MAX REQUESTS 4 MOUNT identity VERSION \
+                     {version} CONFIG {{ endpoint = 'https://search.example.com', \
+                     connect_timeout_ms = 5000, {credential} }} EMITTER {{ timeout_ms = 15000 }};"
+                );
+                let parsed = parse_client_statement(&source).expect("the credential choice parses");
+                assert_statement_round_trips(&parsed);
+                let ClientStatement::Server(Statement::Create(create)) = parsed else {
+                    panic!("the client statement must create a Model");
+                };
+                let original = *create.body;
+                let stored = original
+                    .clone()
+                    .try_map_resource_versions(|resource, requested| {
+                        assert_eq!(resource.as_str(), "identity");
+                        assert_eq!(requested, RequestedResourceVersion::Number(version));
+                        Ok::<_, Infallible>(version)
+                    })
+                    .expect("the fixture resolves its explicit version");
+                let encoded = serde_json::to_vec(&stored).expect("the complete Model serializes");
+                let decoded: Model =
+                    serde_json::from_slice(&encoded).expect("the stored Model reloads");
+                assert_eq!(decoded, stored);
+                let exported = decoded
+                    .to_canonical_plexus()
+                    .expect("the pinned Model renders for backup");
+                assert_eq!(
+                    crate::conformance_support::created_model(&exported),
+                    Some(original)
+                );
+            }
+        });
+}
+
+#[test]
 fn postgres_update_generation_keeps_a_mapped_column_to_update() {
     let mut checked = 0;
     for seed in 0..=u8::MAX {
@@ -553,6 +610,72 @@ fn every_statement_form_round_trips_canonically() {
             assert_statement_round_trips(&statement);
         }
     }
+}
+
+/// Every state-table target and processor kind that `ShowProcessorState` and `ChangeState` can
+/// generate in `Domain::Plexus` round-trips canonically through both grammars on every run, so a
+/// mismatch between the generator and the parser fails deterministically rather than waiting for
+/// random Bolero draws.
+#[test]
+fn every_generated_state_table_target_round_trips_canonically() {
+    use std::collections::BTreeSet;
+
+    let label = |kind: nervix_models::ModelKind| format!("{kind:?}");
+    let mut show_kinds = BTreeSet::new();
+    let mut change_kinds = BTreeSet::new();
+    let mut saw_delete = false;
+    let mut saw_update = false;
+
+    for seed in 0..256 {
+        let bytes = sweep_bytes(seed);
+
+        let mut arbitrary = Arbitrary::new(&bytes, Domain::Plexus);
+        let statement = arbitrary.statement_of(StatementVariant::ShowProcessorState);
+        if let Statement::ShowProcessorState(ref show) = statement {
+            show_kinds.insert(label(show.processor.model_kind()));
+        }
+        assert_statement_round_trips(&ClientStatement::Server(statement));
+
+        let mut arbitrary = Arbitrary::new(&bytes, Domain::Plexus);
+        let statement = arbitrary.statement_of(StatementVariant::ChangeState);
+        if let Statement::ChangeState(ref change) = statement {
+            change_kinds.insert(label(change.target.model_kind()));
+            match change.change {
+                nervix_models::StateRowChange::Delete => saw_delete = true,
+                nervix_models::StateRowChange::Update(_) => saw_update = true,
+            }
+        }
+        assert_statement_round_trips(&ClientStatement::Server(statement));
+    }
+
+    let expected_show: BTreeSet<String> = [
+        nervix_models::ModelKind::Reorderer,
+        nervix_models::ModelKind::Correlator,
+        nervix_models::ModelKind::Deduplicator,
+        nervix_models::ModelKind::WindowProcessor,
+        nervix_models::ModelKind::Inferencer,
+        nervix_models::ModelKind::WasmProcessor,
+    ]
+    .into_iter()
+    .map(label)
+    .collect();
+    let expected_change: BTreeSet<String> = [
+        nervix_models::ModelKind::Relay,
+        nervix_models::ModelKind::Reorderer,
+        nervix_models::ModelKind::Correlator,
+        nervix_models::ModelKind::Deduplicator,
+        nervix_models::ModelKind::WindowProcessor,
+        nervix_models::ModelKind::Inferencer,
+        nervix_models::ModelKind::WasmProcessor,
+    ]
+    .into_iter()
+    .map(label)
+    .collect();
+
+    assert_eq!(show_kinds, expected_show);
+    assert_eq!(change_kinds, expected_change);
+    assert!(saw_delete, "sweep must reach DELETE state changes");
+    assert!(saw_update, "sweep must reach UPDATE state changes");
 }
 
 /// Every region that ends at a keyword a builtin or a field scope also spells reads the call or the

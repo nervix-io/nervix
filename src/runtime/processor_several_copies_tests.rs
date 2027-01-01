@@ -64,12 +64,12 @@ impl<'unit> DrivenClaims<'unit> {
     ) -> Self {
         let mut claims = Self::begin(unit, instances);
         assert!(
-            claims.admit(key, 20).is_none(),
+            !claims.runs(key),
             "the row waits until the unit knows where its key lies"
         );
         let found = claims.progress(located(key, copies));
         assert!(
-            found.released.is_empty(),
+            found.install.is_none() && found.refused.is_none() && !claims.runs(key),
             "the row waits for the newest copy"
         );
         claims
@@ -149,7 +149,7 @@ async fn the_older_copies_of_a_key_that_goes_on_here_stay_until_the_replica_has_
     unit.store_claimed_window(&beta).await;
     let restored = unit.restored_branches(&[(&beta, 4)]).await;
     let mut claims = DrivenClaims::begin(&unit, restored);
-    assert!(claims.admit(&beta, 20).is_none());
+    assert!(!claims.runs(&beta));
     let found = claims.progress(located(
         &beta,
         LocatedKey {
@@ -157,9 +157,8 @@ async fn the_older_copies_of_a_key_that_goes_on_here_stay_until_the_replica_has_
             outdated: vec![HOLDER],
         },
     ));
-    assert_eq!(
-        found.released.len(),
-        1,
+    assert!(
+        found.install.is_none() && found.refused.is_none() && claims.runs(&beta),
         "the key's row waits for no replica"
     );
     claims.store_owed();
@@ -184,7 +183,10 @@ async fn a_key_whose_newest_copy_is_gone_goes_on_from_the_next_newest() {
     let mut claims = DrivenClaims::of_located(&unit, unit.parts(), &beta, in_both_holders());
 
     let next = claims.progress(newest_is_gone(&beta, in_both_holders()));
-    assert!(next.released.is_empty(), "the row waits for the older copy");
+    assert!(
+        next.install.is_none() && next.refused.is_none() && !claims.runs(&beta),
+        "the row waits for the older copy"
+    );
     let (asked, step) = timeout(WAIT, older.next_step())
         .await
         .expect("the unit with the older copy is asked for it");
@@ -192,9 +194,8 @@ async fn a_key_whose_newest_copy_is_gone_goes_on_from_the_next_newest() {
     assert!(matches!(step, HolderStep::Release { .. }));
 
     let begun = claims.progress(newest_is_gone(&beta, LocatedKey::only_in(EARLIER_HOLDER)));
-    assert_eq!(
-        begun.released.len(),
-        1,
+    assert!(
+        begun.install.is_none() && begun.refused.is_none() && claims.runs(&beta),
         "the key begins anew once no unit has a copy"
     );
 }
@@ -213,13 +214,13 @@ async fn a_key_whose_newest_copy_is_gone_goes_on_from_the_units_own_older_one() 
     let restored = unit.restored_branches(&[(&beta, 4)]).await;
     let mut claims = DrivenClaims::of_located(&unit, restored, &beta, copies.clone());
     assert!(
-        claims.instances.contains_key(&Some(beta.clone())),
+        claims.parts.contains_key(&Some(beta.clone())),
         "the unit keeps its copy while it has no newer one"
     );
 
     let resumed = claims.progress(newest_is_gone(&beta, copies));
-    assert_eq!(resumed.released.len(), 1);
-    assert_eq!(claims.instances.incarnation_of(&Some(beta)), Some(4));
+    assert!(resumed.install.is_none() && resumed.refused.is_none() && claims.runs(&beta));
+    assert_eq!(claims.parts.incarnation_of(&Some(beta)), Some(4));
 }
 
 /// A key can come back to a unit that still has the copy from before the key left it. After a
@@ -238,7 +239,7 @@ async fn a_key_that_comes_back_to_a_unit_goes_on_from_its_newest_copy() {
     unit.fixture
         .store_checkpoints(&unit.runtime, &unit.domain, 5, &[outdated])
         .await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let claimant = unit.start(&input).await;
     unit.run_beside(CLAIMANT, claimant.commands.clone());
     let holder = RunningHolder::beside(&unit, &beta, HISTORY).await;
@@ -283,7 +284,7 @@ async fn a_replica_with_the_end_of_an_outdated_branch_has_not_confirmed_the_newe
     unit.fixture
         .store_window(&unit.runtime, &unit.domain, 50, &outdated())
         .await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let claimant = unit.start(&input).await;
     unit.run_beside(CLAIMANT, claimant.commands.clone());
     let holder = RunningHolder::beside(&unit, &beta, HISTORY).await;

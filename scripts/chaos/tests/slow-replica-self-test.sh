@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Self-test of the slow-replica scenario: its option checks, the deployment overlay that gives every
 # node's database a filesystem of its own, the graph it installs, the results it expects, its
-# readings of the placement, of the checkpoints and of the hold, when the output counts as settled,
+# readings of the placement, of the saves and of the hold, when the output counts as settled,
 # and its strict verdict on the ledger a correct image writes and on the one an image leaves that
 # lets the source send held rows again. The size rule of the storage it freezes is checked here too.
 # Rendering the overlay needs the Docker CLI's Compose plugin but no daemon; nothing else needs
@@ -181,34 +181,50 @@ emitter_owner=node-2
 relocation_answered=false
 ! slow_replica_clear_keeper "${tmp_dir}" || fail 'a refused relocation counts as a move'
 
-# --- What the checkpoints say -----------------------------------------------------------------------
+# --- What the saves say -----------------------------------------------------------------------------
 
-# Answers the state read with CHECKPOINTS, one for each branch, as the CLI prints them.
+# shellcheck source=wasm-state-records-controls.sh
+source "${chaos_dir}/tests/wasm-state-records-controls.sh"
+saves_answer="${tmp_dir}/saves-answer.json"
+describe_answer="${tmp_dir}/describe-answer.txt"
 run_cli() {
-    [[ "$1" == "${slow_replica_domain}" && "$2" == "SHOW WASM PROCESSOR ${slow_replica_processor} STATE header FORMAT JSON;" ]] \
-        || return 1
-    jq -n --argjson checkpoints "${checkpoints}" '{outcome: "page", continuation: null, counts: {},
-        units: [{wasm: {checkpoints: {total: ($checkpoints | length)}, branches: [$checkpoints | to_entries[]
-            | {branch: "branch-\(.key)", recovery: null, checkpoint: .value}]}}]}' \
-        | jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq"
+    [[ "$1" == "${slow_replica_domain}" ]] || return 1
+    case "$2" in
+        "SHOW WASM PROCESSOR ${slow_replica_processor} STATE header FORMAT JSON;") cat "${saves_answer}" ;;
+        "DESCRIBE WASM PROCESSOR ${slow_replica_processor};") cat "${describe_answer}" ;;
+        *) return 1 ;;
+    esac
 }
 # One branch's saves: the revision of its newest one, the one on its owner's disk and the one its
-# replica holds.
+# replica holds, null for none, and how many replicas it has.
 saves() {
-    printf '{"published_revision": %s, "persisted_revision": %s, "latest_save_failed": false, "replicas": [{"node": "node-3", "replicated_revision": %s}]}' \
-        "$1" "$2" "$3"
+    printf '{"published": %s, "persisted": %s, "replicated": %s, "replicas": %s}' "$1" "$2" "$3" "${4:-1}"
+}
+# Makes the server answer for BRANCHES, the saves of each branch: the table says of each branch
+# whether its replica holds the newest one, and DESCRIBE which revision the replica holds, the newest
+# of all branches.
+branches_stand_at() {
+    local branches="$1"
+    wasm_header_answer "$(jq -c '[to_entries[] | .key as $branch | .value
+        | {branch_name: "branch-\($branch)", published_revision: .published, persisted_revision: .persisted,
+           confirmed_replicas: (if .published != null and (.replicated // 0) >= .published then 1 else 0 end),
+           replica_count: .replicas}]' <<<"${branches}")" >"${saves_answer}"
+    jq -r '"owner: node-1\nreplicas: node-3\npublished revision: \(map(.published // 0) | max)\n"
+        + "replica node-3 replicated revision: \(map(.replicated // 0) | max | if . == 0 then "unavailable" else . end)"' \
+        <<<"${branches}" >"${describe_answer}"
 }
 copied="$(saves 4 4 4)"
 ahead="$(saves 6 6 4)"
 unstored="$(saves 6 4 4)"
 never_copied="$(saves 6 6 null)"
-unreplicated='{"published_revision": 6, "persisted_revision": 6, "latest_save_failed": false, "replicas": []}'
+unreplicated="$(saves 6 6 null 0)"
+unsaved="$(saves null null null)"
 expect_checkpoints() {
     local case_name="$1"
-    checkpoints="$2"
     local reading="$3"
     local expected="$4"
     local actual=true
+    branches_stand_at "$2"
     "slow_replica_checkpoints_${reading}" "${tmp_dir}/checkpoints" || actual=false
     [[ "${actual}" == "${expected}" ]] || fail "${case_name}: ${reading} is ${actual}, expected ${expected}"
 }
@@ -219,11 +235,25 @@ expect_checkpoints 'both branches ahead of the replica' "[${ahead}, ${ahead}]" c
 expect_checkpoints 'one branch ahead of the replica' "[${ahead}, ${copied}]" behind false
 expect_checkpoints 'one branch ahead of the replica' "[${ahead}, ${copied}]" complete false
 expect_checkpoints 'a save its own node has not stored' "[${ahead}, ${unstored}]" behind true
-expect_checkpoints 'a replica that never took a copy' "[${ahead}, ${never_copied}]" behind true
+expect_checkpoints 'a replica that never took a copy' "[${never_copied}, ${never_copied}]" behind true
 expect_checkpoints 'a replica that never took a copy' "[${copied}, ${never_copied}]" complete false
 expect_checkpoints 'a branch without its replica' "[${ahead}, ${unreplicated}]" behind false
-expect_checkpoints 'a page without one of the branches' "[${ahead}]" behind false
-expect_checkpoints 'a branch without a save' "[${ahead}, null]" behind false
+expect_checkpoints 'a table without one of the branches' "[${ahead}]" behind false
+expect_checkpoints 'a branch without a save' "[${ahead}, ${unsaved}]" behind false
+branches_stand_at "[${ahead}, ${ahead}]"
+check_unreadable_header_tables "${saves_answer}" slow_replica_checkpoints_behind "${tmp_dir}/checkpoints"
+# A description that says nothing of the replica cannot be read either.
+printf 'owner: node-1\nreplicas: node-3\n' >"${describe_answer}"
+status=0
+(
+    trap 'printf "%s\n" "${failure_category}" >"${tmp_dir}/describe-category.txt"' EXIT
+    failure_category=product
+    slow_replica_checkpoints_behind "${tmp_dir}/checkpoints" || true
+) >"${tmp_dir}/describe-error.txt" 2>&1 || status=$?
+[[ "${status}" -eq 1 && "$(<"${tmp_dir}/describe-category.txt")" == controller ]] \
+    || fail 'a description without the replica read as product state'
+grep -Fq 'does not say which revision its one replica holds' "${tmp_dir}/describe-error.txt" \
+    || fail "the run did not say why it could not read the description: $(<"${tmp_dir}/describe-error.txt")"
 
 # --- What the hold proves ----------------------------------------------------------------------------
 
@@ -231,11 +261,12 @@ topic_end_offset() { printf '%s\n' "${output_end}"; }
 burst_load_committed() { printf '%s\n' "${committed_offset}"; }
 epoch_ms() { printf '%s\n' "${now_ms}"; }
 placed_replica=node-3
-# Looks at the hold three times, 25 seconds apart, with LAST_CHECKPOINTS as the third look's, then
-# judges it with nodes that stayed MEMBERS and the placement AFTER.
+# Looks at the hold three times, 25 seconds apart, with the saves LAST at the third look, then judges
+# it with nodes that stayed MEMBERS and the placement AFTER. Before the freeze the replica held the
+# newest saves in STOOD_AT.
 expect_hold() {
     local case_name="$1"
-    local last_checkpoints="$2"
+    local last="$2"
     local members="$3"
     local after="$4"
     local expected="$5"
@@ -247,11 +278,14 @@ expect_hold() {
     : >"${case_dir}/held.ndjson"
     committed_offset=$((slow_replica_warm_records + slow_replica_held_records))
     output_end="${committed_offset}"
-    checkpoints="[${ahead}, ${ahead}]"
+    branches_stand_at "${stood_at}"
+    slow_replica_checkpoints_complete "${case_dir}/checkpoints-before" \
+        || fail "${case_name}: the replica did not hold the newest saves before the freeze"
+    branches_stand_at "[${ahead}, ${ahead}]"
     for now_ms in 1000 26000; do
         slow_replica_observe_hold "${case_dir}" || fail "${case_name}: a look at the hold failed"
     done
-    checkpoints="${last_checkpoints}"
+    branches_stand_at "${last}"
     now_ms="${last_look_ms}"
     slow_replica_observe_hold "${case_dir}" || fail "${case_name}: the last look at the hold failed"
     slow_replica_exercise "${case_dir}" "${members}"
@@ -261,6 +295,7 @@ expect_hold() {
 }
 further_ahead="$(saves 7 6 4)"
 copied_late="$(saves 7 7 5)"
+stood_at="[${copied}, ${copied}]"
 last_look_ms=51000
 expect_hold 'a full hold' "[${ahead}, ${ahead}]" true node-3 true
 expect_hold 'a branch that saved again during the hold' "[${ahead}, ${further_ahead}]" true node-3 true
@@ -268,6 +303,10 @@ expect_hold 'a replica that caught up during the hold' "[${ahead}, $(saves 6 6 6
 expect_hold 'a replica that took one copy during the hold' "[${ahead}, ${copied_late}]" true node-3 false
 expect_hold 'a node that left during the hold' "[${ahead}, ${ahead}]" false node-3 false
 expect_hold 'a replica that moved' "[${ahead}, ${ahead}]" true node-2 false
+# DESCRIBE names one revision for both branches, so a copy of the branch behind it would not show.
+stood_at="[${copied}, $(saves 3 3 3)]"
+expect_hold 'a replica that held different revisions of the branches' "[${ahead}, ${ahead}]" true node-3 false
+stood_at="[${copied}, ${copied}]"
 last_look_ms=40000
 expect_hold 'a hold shorter than the run means' "[${ahead}, ${ahead}]" true node-3 false
 

@@ -134,7 +134,7 @@ impl ReturnedNode {
 #[nervix_primitives::test]
 async fn a_promoted_window_unit_goes_by_the_list_its_partitions_owner_sends() {
     let mut node = ReturnedNode::new(OpenWindowFixture::promoted()).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = node.fixture.feed(&node.runtime, &node.domain);
     let processor = node
         .fixture
         .start(&node.runtime, &node.domain, &input, Vec::new());
@@ -162,7 +162,7 @@ async fn a_promoted_window_unit_goes_by_the_list_its_partitions_owner_sends() {
 async fn a_promoted_window_unit_goes_by_the_list_its_partitions_owner_confirms() {
     let mut node = ReturnedNode::new(OpenWindowFixture::promoted()).await;
     node.receive_the_present_list().await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = node.fixture.feed(&node.runtime, &node.domain);
     let processor = node
         .fixture
         .start(&node.runtime, &node.domain, &input, Vec::new());
@@ -216,7 +216,7 @@ async fn a_promoted_window_unit_reports_lost_branches_once_its_partitions_list_a
         Unit::SINGLE,
         owner.node.clone(),
     );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     processor
@@ -255,7 +255,7 @@ async fn a_window_that_moves_to_a_node_with_an_outdated_list_goes_on() {
     let mut fixture = OpenWindowFixture::new();
     fixture.template.parametrizer = Some(named("by_tenant"));
     let mut node = ReturnedNode::new(fixture).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = node.fixture.feed(&node.runtime, &node.domain);
     // The owner before ended `acme` with its partition, so it hands over `beta` alone.
     let processor = node.fixture.spawn(
         &node.runtime,
@@ -301,7 +301,7 @@ async fn a_unit_that_restored_no_branch_asks_about_no_list() {
         owner.node.clone(),
         [],
     );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     processor.until_it_runs(&[]).await;

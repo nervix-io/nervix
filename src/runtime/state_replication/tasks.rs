@@ -22,6 +22,7 @@ use nervix_checkpoint_replication::{SaveDue, SaveShare};
 use nervix_primitives::sync::DropGuard;
 
 use super::{
+    stored_relay_copy::RelayReplica,
     unit_lineages::{UnitHistory, UnitRun},
     *,
 };
@@ -727,12 +728,13 @@ impl Runtime {
     ///
     /// A save for a sync is a regular one that comes early: it offers the replicas what it stored.
     ///
-    /// The unit asks for a save to confirm that it forgot rows it gave away. A row's new unit has
-    /// it on every replica of its own before it asks for that, so nothing waits for this unit's
-    /// replicas to drop their copy. So this save only stores the records and tells the replicas
-    /// nothing. The unit also asks for one when the former unit of a row it took over holds back
-    /// further records of the row's key until it may forget its copy. That save offers the
-    /// replicas what it stored, unless they would hear of a row given away with it.
+    /// The unit asks for a save to confirm that it forgot rows it gave away. While a replica of such
+    /// a row's new unit may lack the row, this save only stores the records and tells this unit's
+    /// replicas nothing, because theirs can be the last copy on another server. Once they all have
+    /// it, the save offers this unit's replicas what it stored: the row's move is over only when
+    /// they dropped the row too. The unit also asks for one when the former unit of a row it took
+    /// over holds back further records of the row's key until it may forget its copy. That save
+    /// offers the replicas what it stored, unless they would hear of a row given away too early.
     ///
     /// Whatever the unit asks for, the regular saves fall due as if it had not. The next of those,
     /// or the last write, offers the replicas what is stored by then. A save the unit waits for
@@ -1181,25 +1183,34 @@ impl Runtime {
         }
     }
 
+    /// Start the task that keeps this node's copy of a materialized relay's rows current on a node
+    /// that replicates them: whenever the owner offers rows or a sync finds the copy behind, it
+    /// stores what the owner holds, takes the stored rows into memory and then tells the owner
+    /// which revision this node has.
+    ///
+    /// Nothing waits for it but what asks whether the replicas have a revision: a partition
+    /// transition before a key's former partition forgets its row, and a sync. No record does.
     pub(in crate::runtime) fn spawn_materialized_stream_replica_poll_task(
         &self,
         shutdown_tx: &watch::Sender<bool>,
-        state: MaterializedRelaySnapshotInstaller,
+        installer: MaterializedRelaySnapshotInstaller,
+        rows: MaterializedRelayStatePersistence,
         copies: UnitCopies,
     ) -> Option<JoinHandle<()>> {
-        let primary_node = state.read().primary_node()?;
+        let primary_node = installer.read().primary_node()?;
         let runtime = self.clone();
+        let replica = RelayReplica::new(self, rows, installer);
         let mut shutdown_rx = shutdown_tx.subscribe();
         Some(nervix_primitives::task::spawn(async move {
-            let materialized = state.read();
-            runtime.say_ready_if_declined(&primary_node, materialized.placement());
+            runtime.say_ready_if_declined(&primary_node, replica.placement());
             let mut initial_sync_pending = true;
+            let mut on_disk = None;
             loop {
                 nervix_primitives::task::consume_budget().await;
                 if !runtime
                     .wait_for_state_replica_sync_trigger(
                         &mut shutdown_rx,
-                        materialized.replication(),
+                        replica.replication(),
                         &copies,
                         initial_sync_pending,
                     )
@@ -1208,42 +1219,27 @@ impl Runtime {
                     break;
                 }
                 initial_sync_pending = false;
-                let after = materialized.current_revision();
-                let installed = runtime
+                let confirmable = runtime
                     .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                         &primary_node,
                         &shutdown_rx,
-                        || {
-                            runtime.install_materialized_snapshot_from(
-                                &primary_node,
-                                materialized,
-                                &state,
-                                Some(after),
-                            )
-                        },
+                        || runtime.follow_relay_rows(&primary_node, &replica, on_disk),
                     )
                     .await;
-                match installed {
-                    Ok(installed) => {
-                        // An owner that has nothing newer may not know that this node holds its
-                        // rows. The acknowledgement of an earlier replica task can have ended with
-                        // that task, and an owner that opened the relay again keeps no record of
-                        // earlier ones.
-                        let held = installed.unwrap_or(after);
-                        // A relay without a row has nothing to acknowledge.
-                        if held.lsm == 0 {
-                            continue;
-                        }
+                match confirmable {
+                    Ok(Some(stored)) => {
+                        on_disk = on_disk.max(Some(stored));
                         runtime
                             .acknowledge_replica_copy(
                                 &primary_node,
-                                materialized.placement(),
-                                held,
-                                || Some(materialized.current_revision()),
+                                replica.placement(),
+                                stored,
+                                || Some(replica.stored_revision()),
                                 replica_told_to_stop(&shutdown_rx),
                             )
                             .await;
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         warn!(error = %format_args!("{error:#}"), "failed to sync replicated materialized relay state");
                     }

@@ -296,7 +296,7 @@ impl Runtime {
             );
         let memory_accounts = MemoryAccounts::of_node(executor.held_memory());
         Ok(Self {
-            inner: StdArc::new(RuntimeInner {
+            inner: RuntimeInnerHandle::new(RuntimeInner {
                 data_plane: settings.data_plane,
                 connector_host: settings.connector_host,
                 listener_accept_retry_delay,
@@ -347,6 +347,7 @@ impl Runtime {
                 stop_ledgers_changed: Notify::new(),
                 drop_ledgers: DashMap::default(),
                 reingestor_discards: DashMap::default(),
+                busy_ends: watch::channel(installation_wait::BusyEnds::default()).0,
                 applied_runtime_revisions: watch::channel(
                     entity_drop::AppliedRuntimeRevisions::default(),
                 )
@@ -1136,6 +1137,9 @@ impl Runtime {
         emitter_finish_deadline: Instant,
         routes: ExecutionRoutes,
     ) {
+        // No later route of the domain comes here before its tasks ended, so a batch that waits for
+        // one lets go of its rows.
+        let _waiting = self.wait_for_busy_end(domain);
         let route_stop = self.domain_route_stop(domain);
         let wait = self.domain_task_stop(domain);
         let completed_stop = self
@@ -1153,7 +1157,8 @@ impl Runtime {
     }
 
     /// Tells every task of `execution` to stop, its emitters by `emitter_finish_deadline` and as
-    /// `ending` asks. It waits for nothing: [`Self::finish_stopping_execution`] does.
+    /// `ending` asks. The domain's relays take nothing more on this node from then on. It waits for
+    /// nothing: [`Self::finish_stopping_execution`] does.
     fn tell_execution_to_stop(
         &self,
         domain: &DomainName,
@@ -1194,6 +1199,13 @@ impl Runtime {
                 emitter_task.cut_report.ask();
             }
         }
+        // The domain's relays take nothing more on this node before any reader learns of the stop.
+        // Each reader takes what it was handed before it ends, so a row that a relay took reaches
+        // every reader here, the task that keeps the relay's materialized state among them. What a
+        // task still makes as it ends is refused, unless its relay's owner runs elsewhere.
+        for services in execution.routing.relay_services.values() {
+            services.stop_taking();
+        }
         execution.shutdown.send_replace(true);
         // The domain's plan has left this node, so no route can ask the owner of a branch's
         // partition any more. A route that waits for one holds up the tasks that feed it, so a
@@ -1220,18 +1232,7 @@ impl Runtime {
         wait: TaskStopWait,
         client_wait: TaskStopWait,
     ) -> StopCuts {
-        for (owned, task) in execution.relay_owner_tasks {
-            nervix_primitives::task::consume_budget().await;
-            if let Err(reason) = task.stop(wait).await {
-                warn!(
-                    domain = domain.as_str(),
-                    relay = owned.relay.as_str(),
-                    unit = ?owned.unit,
-                    reason = %format_args!("{reason:#}"),
-                    "relay owner task did not stop cleanly"
-                );
-            }
-        }
+        let relays = &execution.routing.relay_services;
         for (owned, task) in execution.relay_state_tasks {
             nervix_primitives::task::consume_budget().await;
             if let Err(reason) = task.stop(wait).await {
@@ -1304,6 +1305,7 @@ impl Runtime {
         // finishes the delivery of every branch, or ends them at once when the stop is enforced.
         for (identifier, runtimes) in execution.parametrized_entrypoints {
             for runtime in runtimes {
+                nervix_primitives::task::consume_budget().await;
                 runtime.stop(ending.parametrized).await;
                 info!(
                     domain = domain.as_str(),
@@ -1341,6 +1343,13 @@ impl Runtime {
         for task in execution.tasks {
             Self::await_shutdown_task(task, wait, domain, None, "domain execution").await;
         }
+        let cut_in_error_routes = self.stop_message_error_routes_for_domain(domain).await;
+        if ending.asks_emitters {
+            held_by_emitters.extend(cut_in_error_routes.list());
+        }
+        // What the domain's relays took goes to its readers on other nodes too, before the relays
+        // end.
+        Self::finish_relay_deliveries(domain, relays, wait).await;
         // The partition's maintenance task retains the runtime for periodic expiry and
         // replication. End it with this execution, then write its last activity order before
         // the domain waits for final checkpoint writes. Otherwise it can keep a stopped node's
@@ -1372,13 +1381,14 @@ impl Runtime {
             self.inner.node_quiesce_counters.remove(&key);
         }
         self.inner.memory_accounts.end_unused();
-        let cut_in_error_routes = self.stop_message_error_routes_for_domain(domain).await;
-        if ending.asks_emitters {
-            held_by_emitters.extend(cut_in_error_routes.list());
-        }
-        for services in execution.routing.relay_services.values() {
+        // What the relays still hold here has no reader left, and is answered now. A delivery that
+        // was still on its way to another node is withdrawn, and ends once that node said whether
+        // it had taken the batch.
+        for services in relays.values() {
+            services.fanout.end_execution(RelayEnd::Stopped);
             services.retire_channels();
         }
+        Self::finish_relay_deliveries(domain, relays, wait).await;
         self.inner.metrics.remove_domain_branch_series(domain);
         // The teardown of a stopped domain ended: every task ended, each emitter finished what its
         // client held and the final snapshot is written. Only now does this node report what the
@@ -1391,6 +1401,39 @@ impl Runtime {
             self.clear_runtime_state_for_domain(domain);
         }
         held_by_emitters
+    }
+
+    /// Waits, as `wait` asks, until no relay of `relays` has a batch on its way to a reader on
+    /// another node.
+    async fn finish_relay_deliveries(
+        domain: &DomainName,
+        relays: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
+        wait: TaskStopWait,
+    ) {
+        let mut relays = relays.iter().collect::<Vec<_>>();
+        relays.sort_by_key(|(left, _)| *left);
+        for (relay, services) in relays {
+            nervix_primitives::task::consume_budget().await;
+            let finished = wait
+                .wait(services.fanout.settle_forwards(), |waited| {
+                    warn!(
+                        domain = domain.as_str(),
+                        relay = relay.as_str(),
+                        waited = %humantime::format_duration(waited),
+                        "a stopping relay still delivers batches to readers on other nodes; \
+                         waiting for them"
+                    );
+                })
+                .await;
+            if let TaskStopOutcome::LimitPassed = finished {
+                warn!(
+                    domain = domain.as_str(),
+                    relay = relay.as_str(),
+                    "a stopping relay still delivered batches to readers on other nodes when the \
+                     limit of its stop passed"
+                );
+            }
+        }
     }
 
     pub(super) async fn abort_domain_execution_start(&self, domain: &DomainName) {
@@ -1555,6 +1598,12 @@ impl Runtime {
         endings: Vec<EndingExecution>,
         stop: ExecutionsStop,
     ) -> BTreeMap<DomainName, StopCuts> {
+        // No later route of these domains comes here before their tasks ended, so a batch that waits
+        // for one lets go of its rows, whichever domain is waited for first.
+        let waiting = endings
+            .iter()
+            .map(|ending| self.wait_for_busy_end(&ending.domain))
+            .collect::<Vec<_>>();
         let mut cuts_by_domain = BTreeMap::new();
         for ended in endings {
             nervix_primitives::task::consume_budget().await;
@@ -1591,6 +1640,7 @@ impl Runtime {
                 cuts_by_domain.insert(domain, cuts);
             }
         }
+        drop(waiting);
         cuts_by_domain
     }
 
@@ -1759,3 +1809,7 @@ impl Runtime {
 #[cfg(test)]
 #[path = "runtime_lifecycle_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "relay_teardown_tests.rs"]
+mod relay_teardown_tests;

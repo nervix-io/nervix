@@ -51,7 +51,7 @@ fn relay_payload_for(
             channel_incarnation: [9; 16],
             sequence,
         },
-        route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([4; 16], 0)),
+        route: crate::RelayPayloadRoute::Ingress { installed_by: None },
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,

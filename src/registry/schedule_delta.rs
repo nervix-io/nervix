@@ -17,9 +17,10 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    DomainSchedule, DynamicModelUpdate, ModelChangeAspect, ModelChangeAspects, ModelKind, NodeRef,
-    NodeUnitRef, ParametrizerName, QuiesceLevel, RelayName, ResolvedParametrization,
-    ScheduledDomain, ScheduledNode, WasmStateResetPhase,
+    ClientName, DomainSchedule, DynamicModelUpdate, IngestorInput, IngestorReference, Model,
+    ModelChangeAspect, ModelChangeAspects, ModelKind, NodeRef, NodeUnitRef, ParametrizerName,
+    QuiesceLevel, RelayName, ResolvedParametrization, ScheduledDomain, ScheduledNode,
+    WasmStateResetPhase,
 };
 use sorted_vec::SortedSet;
 
@@ -87,6 +88,27 @@ pub(crate) enum ScheduleDelta {
         dynamic_updates: Vec<DynamicModelUpdate>,
     },
     Rebuild,
+}
+
+/// Whether `client` can reload its mounted resource version live on running emitters without
+/// pausing and rebuilding the domain. Clients used by ingestors still require a domain pause
+/// and rebuild so their source sessions restart against the new mount.
+pub(in crate::registry) fn models_support_live_client_mount_reload<'a>(
+    models: impl IntoIterator<Item = &'a Model>,
+    client: &ClientName,
+) -> bool {
+    !models.into_iter().any(|model| {
+        let Model::Ingestor(ingestor) = model else {
+            return false;
+        };
+        let IngestorInput::Transport(input) = &ingestor.input else {
+            return false;
+        };
+        matches!(
+            input.source.reference(),
+            IngestorReference::Client(referenced) if referenced == client
+        )
+    })
 }
 
 impl ScheduleDelta {
@@ -282,6 +304,13 @@ impl ScheduleDelta {
                     if aspects.dynamic_updates().is_empty() {
                         return Self::Rebuild;
                     }
+                    for update in aspects.dynamic_updates() {
+                        if let DynamicModelUpdate::ClientMountVersion { client } = update
+                            && !Self::client_supports_live_mount_reload(existing, desired, client)
+                        {
+                            return Self::Rebuild;
+                        }
+                    }
                     updates.extend(aspects.dynamic_updates().iter().cloned());
                 }
                 QuiesceLevel::EntityPause => {
@@ -309,6 +338,24 @@ impl ScheduleDelta {
             replica_changes: SortedSet::from_unsorted(replica_changes).into_vec(),
             dynamic_updates: updates,
         }
+    }
+
+    /// Whether `client` can reload its mounted resource version live on running emitters without
+    /// pausing and rebuilding the domain. Clients used by ingestors still require a domain pause
+    /// and rebuild so their source sessions restart against the new mount.
+    fn client_supports_live_mount_reload(
+        existing: &DomainSchedule,
+        desired: &DomainSchedule,
+        client: &ClientName,
+    ) -> bool {
+        models_support_live_client_mount_reload(
+            existing
+                .nodes
+                .values()
+                .chain(desired.nodes.values())
+                .map(|node| node.config.as_ref()),
+            client,
+        )
     }
 
     /// Whether `aspects` change what a record a correlator saved while it waited means: the relays
@@ -890,6 +937,119 @@ mod tests {
         assert_eq!(
             ScheduleDelta::classify(&existing, &vhost_schedule("other_tls", 1)),
             ScheduleDelta::Rebuild
+        );
+    }
+
+    #[test]
+    fn a_client_mount_version_change_is_dynamic_unless_an_ingestor_uses_the_client() {
+        use nervix_models::{
+            ClientConfig, ClientConfigEntry, ClientResourceMount, CreateClientHttp,
+        };
+
+        let http_client = |resource: &str, version: u64, endpoint: &str| {
+            NodeSchedule::new(
+                Model::ClientHttp(CreateClientHttp {
+                    labels: Default::default(),
+                    name: named("api"),
+                    max_requests: None,
+                    mount: Some(ClientResourceMount {
+                        resource: named(resource),
+                        version,
+                    }),
+                    config: ClientConfig::from(vec![ClientConfigEntry {
+                        key: "endpoint".to_string(),
+                        value: endpoint.to_string(),
+                    }]),
+                }),
+                SchemaFingerprint::from_digest([1; 32]),
+            )
+        };
+        let domain_with = |nodes: Vec<NodeSchedule>| {
+            ScheduledDomain::new(
+                DomainName::parse("testing").expect("valid domain"),
+                nodes,
+                Vec::new(),
+            )
+        };
+
+        let existing = domain_with(vec![http_client("api_auth", 1, "https://api.example")]);
+        let rotated = domain_with(vec![http_client("api_auth", 2, "https://api.example")]);
+        let delta = ScheduleDelta::classify(&existing, &rotated);
+        assert_eq!(
+            delta,
+            ScheduleDelta::Dynamic(vec![DynamicModelUpdate::ClientMountVersion {
+                client: named("api"),
+            }])
+        );
+        assert_eq!(delta.quiesce_level(), QuiesceLevel::Dynamic);
+        assert_eq!(
+            ScheduleDelta::classify(
+                &existing,
+                &domain_with(vec![http_client("other_auth", 1, "https://api.example")]),
+            ),
+            ScheduleDelta::Rebuild
+        );
+        assert_eq!(
+            ScheduleDelta::classify(
+                &existing,
+                &domain_with(vec![http_client("api_auth", 2, "https://next.example")]),
+            ),
+            ScheduleDelta::Rebuild
+        );
+
+        let ingestor_model = Model::Ingestor(CreateIngestor {
+            labels: Default::default(),
+            memory_request: None,
+            name: named("poller"),
+            output_routes: ProcessorOutputs::new(vec![ProcessorOutput {
+                relay: named("events"),
+                construction: RouteConstruction::default(),
+                flush_policy: Some(FlushPolicy::Immediate),
+                error_arms: nervix_models::ErrorArms::NONE,
+                parametrization: Some(RouteParametrization::Unparametrized),
+            }]),
+            input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
+                source: IngestorEntity::Http(HttpIngestor::Request(
+                    nervix_models::HttpRequestIngestor {
+                        client: named("api"),
+                        method: "GET".to_string(),
+                        headers: Vec::new(),
+                        max_body_size: None,
+                        responses: nervix_models::HttpResponseRules {
+                            body: None,
+                            arms: vec![nervix_models::HttpResponseArm {
+                                statuses: vec![nervix_models::HttpStatusPattern::Hundred(2)],
+                                condition: None,
+                                outcome: nervix_models::HttpResponseOutcome::Ok,
+                            }],
+                            any: nervix_models::HttpResponseOutcome::Retry,
+                        },
+                        every: nervix_models::DomainClockPeriod::from_nanos(nonzero!(
+                            1_000_000_000u64
+                        )),
+                        mode: nervix_models::HttpRequestIngestMode::NoAck,
+                        quiesce: nervix_models::IngestQuiesceMode::Suspend,
+                    },
+                )),
+                codec: named("events_codec"),
+            }),
+            timestamp_source: None,
+            error_arms: nervix_models::ErrorArms::NONE,
+            filter_where: None,
+        });
+        let ingestor = NodeSchedule::new(ingestor_model, SchemaFingerprint::from_digest([2; 32]));
+        let with_ingestor_v1 = domain_with(vec![
+            http_client("api_auth", 1, "https://api.example"),
+            ingestor.clone(),
+        ]);
+        let with_ingestor_v2 = domain_with(vec![
+            http_client("api_auth", 2, "https://api.example"),
+            ingestor,
+        ]);
+        assert_eq!(
+            ScheduleDelta::classify(&with_ingestor_v1, &with_ingestor_v2),
+            ScheduleDelta::Rebuild,
+            "a client referenced by an ingestor still pauses and rebuilds the domain"
         );
     }
 

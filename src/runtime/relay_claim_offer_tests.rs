@@ -92,7 +92,7 @@ struct ChangingUnit {
     offers: RelayOffers,
     writer: CheckpointWriter,
     commands: mpsc::Sender<RelayStateCommand>,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ReadersOnlyRelay,
 }
 
 impl ChangingRelay {
@@ -281,7 +281,7 @@ impl ChangingRelay {
             .runtime
             .spawn_materialized_stream_snapshot_task(assignment.persistence)
             .assured("a node with a state store writes the unit's checkpoints");
-        let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
+        let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
         let transition = self.transition(unit);
         let task = self.runtime.spawn_relay_state_task(
             &self.domain,
@@ -292,7 +292,7 @@ impl ChangingRelay {
                 state,
                 // No partition of the parametrizer runs here, so the unit follows none.
                 parametrizer: None,
-                receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+                receiver: input.new_reader(),
                 transition: Some(transition),
                 parked_capacity: 2,
             },

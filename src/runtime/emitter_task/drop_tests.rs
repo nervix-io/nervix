@@ -33,7 +33,7 @@ use crate::{
             FilledCpuPlace, assert_no_runtime_events, domain, emitter_context, input_batch_with,
             install_committed_test_domain_revision, install_unpaced_test_domain, named,
             node_worker_stack::on_a_node_worker_stack, nonzero_capacity, offloaded_vm_settings,
-            publish_state_identity, scheduled_model, single_worker_executor,
+            publish_state_identity, scheduled_model, single_worker_executor, test_services_of,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome},
@@ -42,6 +42,9 @@ use crate::{
 
 /// How long a test waits for something that happens as soon as the task runs.
 pub(super) const OBSERVATION: Duration = Duration::from_secs(10);
+
+/// How many batches the relay `orders` holds that its emitter has not taken.
+pub(super) const PLACES: usize = 4;
 
 /// The deadline of the stop a test asks for, which no drain a test ends reaches.
 const STOP_DEADLINE: Duration = Duration::from_secs(600);
@@ -93,9 +96,12 @@ pub(super) struct EmitterSetup<'a> {
 pub(super) struct RunningEmitter {
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
+    #[cfg(feature = "shuttle")]
+    pub(super) plan: EmitterExecutionPlan,
     executor: Executor,
     pub(super) schema: Arc<CompiledSchema>,
-    pub(super) orders: RelayBoundaryFanout,
+    /// The relay `orders`, which the node counts as it counts every relay it runs.
+    orders: Arc<RelayBoundaryServices>,
     counters: Arc<NodeQuiesceCounters>,
     /// What the emitter holds and has not finished, as its task publishes it for the node.
     held: Arc<EmitterHeldMessages>,
@@ -304,13 +310,15 @@ impl<'a> EmitterSetup<'a> {
             )
             .assured("the fixture's relay gives the emitter its input");
         let (shutdown, _) = watch::channel(false);
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(4));
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(PLACES));
         runtime.inner.relay_boundary_fanouts.insert(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, orders.clone()),
             fanout.clone(),
         );
-        let fan_in =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let fan_in = fanout.register_reader(
+            &NodeRef::new(ModelKind::Emitter, &emitter),
+            AckMode::Attached,
+        );
         let task = runtime
             .spawn_emitter_task(
                 EmitterTaskBuildDeps {
@@ -320,6 +328,9 @@ impl<'a> EmitterSetup<'a> {
                     endpoint_routes: &surfaces.endpoint_routes,
                     deps,
                 },
+                #[cfg(feature = "shuttle")]
+                plan.clone(),
+                #[cfg(not(feature = "shuttle"))]
                 plan,
                 Unit::SINGLE,
                 vec![EmitterInput {
@@ -346,9 +357,11 @@ impl<'a> EmitterSetup<'a> {
         RunningEmitter {
             runtime,
             domain,
+            #[cfg(feature = "shuttle")]
+            plan,
             executor,
             schema,
-            orders: fanout,
+            orders: test_services_of(fanout),
             counters,
             held,
             key,
@@ -362,16 +375,18 @@ impl RunningEmitter {
     /// Delivers `orders` as one batch, each row with a source of its own.
     pub(super) async fn deliver(&self, orders: &[Order]) -> Vec<DeliveredRow> {
         let (batch, rows) = self.batch_of(orders);
-        assert!(
-            self.orders
-                .consumers()
-                .runtime_consumer_broadcast_for_mode(AckMode::Attached)
-                .broadcast(batch)
-                .await
-                .is_ok(),
-            "the emitter reads the relay"
-        );
+        self.publish(batch).await;
         rows
+    }
+
+    /// Puts `batch` into the relay, waiting while no place is free there. Its producer is done with
+    /// it then, so a source hears from whoever reads the relay.
+    pub(super) async fn publish(&self, batch: RelayRecordBatch) {
+        self.runtime
+            .ingest_stream_boundary_message(&self.domain, &named("orders"), &self.orders, &batch)
+            .await
+            .assured("the emitter reads the relay");
+        batch.ack_success();
     }
 
     /// One batch of `orders`, each row with a source of its own.
@@ -455,10 +470,7 @@ impl RunningEmitter {
                 None
             }
             PublishStart::EndedRelay => {
-                self.orders
-                    .consumers()
-                    .runtime_consumer_broadcast_for_mode(AckMode::Attached)
-                    .close_receivers();
+                self.orders.fanout.end_execution(RelayEnd::Stopped);
                 None
             }
         }

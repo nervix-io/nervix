@@ -31,9 +31,9 @@ use super::{
 };
 use crate::runtime::{
     branch_checkpoint_catalog::BranchCheckpointCatalog,
-    branch_lifecycle_state::{ChangedBranches, LifecycleReach},
+    branch_lifecycle_state::ChangedBranches,
     branch_lru_state::decode_branch_lru_snapshot,
-    claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
+    claimed_lifecycle::{ClaimedLifecycleSave, DueSave, LifecycleSaveEnd},
     state_replication::tasks::FollowedEntity,
 };
 
@@ -226,10 +226,7 @@ impl CaughtUpReplica {
             .runtime
             .branch_lifecycle(&self.branch_lru)
             .expect("the owner keeps the entity's lifecycle");
-        ChangedBranches {
-            lifecycle: owner.offered().map(|offered| offered.revision()),
-            catalog: owner.catalog().cursor(),
-        }
+        owner.changed_branches()
     }
 
     /// Leave `offered`, which the owner offered of the entity's changes, with the replica's
@@ -349,6 +346,30 @@ async fn an_offer_of_the_entitys_changes_asks_only_for_what_the_replica_lacks() 
         ],
         "an offer of a newer catalog reads it and fetches the branch that changed, and asks for \
          no lifecycle the replica holds"
+    );
+}
+
+/// An owner can store the lifecycle without a branch only after it offered the branch's end. Its
+/// next offer then names a newer lifecycle, and changes among the branches that the replica knows
+/// already. The replica fetches the lifecycle and reads no catalog.
+#[nervix_primitives::test]
+async fn an_offer_of_a_newer_lifecycle_alone_fetches_it_and_reads_no_catalog() {
+    let mut replica = CaughtUpReplica::new(2);
+    replica.round().await;
+    replica
+        .owner
+        .runtime
+        .persist_branch_lru_snapshot(
+            replica.branch_lru.clone(),
+            branch_lifecycle_snapshot(LIFECYCLE + 1, &replica.branches[..1]),
+        )
+        .expect("the owner stores its lifecycle");
+    replica.offer_owner_changes();
+    assert_eq!(
+        replica.offered_round().await,
+        vec![OwnerRequest::Lifecycle {
+            after_lsm: Some(LIFECYCLE),
+        }]
     );
 }
 
@@ -855,9 +876,10 @@ async fn an_announced_branch_is_fetched_while_the_catalog_cannot_be_read() {
 }
 
 /// A replica drops its copy of a branch with the first lifecycle that no longer names it. A unit
-/// that gave the branch's key away stores such a lifecycle before it confirms the forget, and tells
-/// its replicas of it with its next regular save, as of every other branch that ended. A replica
-/// that asks before gets the lifecycle from before the forget, and keeps its copy.
+/// that forgets the branch's key so that an older record can go on stores such a lifecycle before it
+/// confirms the forget. Until the claim of the key settles, only its next regular save tells its
+/// replicas of it, as of every other branch that ended. A replica that asks before gets the
+/// lifecycle from before the forget, and keeps its copy.
 #[nervix_primitives::test]
 async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_regular_save() {
     let replica = CaughtUpReplica::new(2);
@@ -871,7 +893,7 @@ async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_re
         without_forgotten.lsm,
         decode_branch_lru_snapshot(&without_forgotten.payload).expect("the lifecycle decodes"),
         None,
-        LifecycleReach::Node,
+        DueSave::ForNode,
     );
     let saved = save.until_ended().await;
     assert!(
@@ -1161,10 +1183,8 @@ impl UnheardReplica {
             .runtime
             .branch_lifecycle(&list)
             .expect("the owner keeps the entity's lifecycle");
-        assert!(
-            lifecycle.claim_changed_branch_offers(),
-            "no branch runs here that makes the offers, so the test does"
-        );
+        // No branch runs here, so the test says what one would, and makes the owner's offers.
+        lifecycle.note_published_branch_state();
         Self {
             owner,
             replica,

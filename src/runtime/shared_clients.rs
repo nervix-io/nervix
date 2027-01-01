@@ -151,6 +151,42 @@ pub(in crate::runtime) struct SharedClientSlot {
     users: usize,
 }
 
+/// The registry key of a shared client instance on this node.
+///
+/// Pooled connector clients are isolated by their mounted resource version so a live mount rebind
+/// opens a fresh pool generation for reloaded emitters while any peer finishing an in-flight
+/// operation on the previous version keeps its old pool open until its lease drops. Shared
+/// `MAX REQUESTS` places stay keyed by client alone so concurrent generations share one limit.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(in crate::runtime) enum SharedClientKey {
+    Pooled {
+        client: DomainNodeRef,
+        mount_version: Option<u64>,
+    },
+    RequestPlaces(DomainNodeRef),
+}
+
+impl SharedClientKey {
+    pub(in crate::runtime) fn pooled(
+        domain: &DomainName,
+        name: &ClientName,
+        mount_version: Option<u64>,
+    ) -> Self {
+        Self::Pooled {
+            client: DomainNodeRef::node_in(domain.clone(), ModelKind::Client, name.clone()),
+            mount_version,
+        }
+    }
+
+    pub(in crate::runtime) fn request_places(domain: &DomainName, name: &ClientName) -> Self {
+        Self::RequestPlaces(DomainNodeRef::node_in(
+            domain.clone(),
+            ModelKind::Client,
+            name.clone(),
+        ))
+    }
+}
+
 /// One local user's interest in this node's shared instance of a client.
 ///
 /// A lease starts before its emitter waits for the pool to open and ends when startup is cancelled,
@@ -158,7 +194,7 @@ pub(in crate::runtime) struct SharedClientSlot {
 /// releases the connections and the resource mount together.
 pub(in crate::runtime) struct SharedClientLease {
     runtime: Runtime,
-    key: DomainNodeRef,
+    key: SharedClientKey,
     /// Retains this user's slot through initialization and its published pool through use.
     instance: StdArc<nervix_primitives::sync::OnceCell<StdArc<SharedClient>>>,
 }
@@ -306,7 +342,8 @@ impl Runtime {
         bounds: ClientPoolBounds,
     ) -> Result<LeasedPooledClient<K>, Report<SharedClientError>> {
         let name = &client.name;
-        let interest = self.retain_shared_client(domain, name);
+        let key = SharedClientKey::pooled(domain, name, client.config.mount_version());
+        let interest = self.retain_shared_client(key);
         let shared = interest
             .instance
             .get_or_try_init(|| self.open_shared_client::<K>(name, bounds, &client.config))
@@ -315,15 +352,17 @@ impl Runtime {
         Ok(LeasedPooledClient { pooled, interest })
     }
 
-    /// The node's shared request limit for a client. Client alterations fully drain local users
-    /// of the old definition before the new limit starts to serve requests.
+    /// The node's shared request limit for a client. Mount-only live reloads share this limit
+    /// across generations; structural client alterations still drain local users before changing
+    /// the maximum.
     pub(in crate::runtime) async fn lease_request_places(
         &self,
         domain: &DomainName,
         client: &ClientName,
         maximum: std::num::NonZeroU32,
     ) -> Result<LeasedPooledClient<ClientPlaces>, Report<SharedClientError>> {
-        let interest = self.retain_shared_client(domain, client);
+        let key = SharedClientKey::request_places(domain, client);
+        let interest = self.retain_shared_client(key);
         let shared = interest
             .instance
             .get_or_init(|| async {
@@ -359,7 +398,7 @@ impl Runtime {
         domain: &DomainName,
         client: &ClientName,
     ) -> Option<ClientPlacesUsed> {
-        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Client, client.clone());
+        let key = SharedClientKey::request_places(domain, client);
         let slot = self.inner.shared_clients.get(&key)?;
         let shared = slot.instance.get()?;
         let places = shared.instance.downcast_ref::<Arc<ClientPlaces>>()?;
@@ -376,13 +415,22 @@ impl Runtime {
         domain: &DomainName,
         client: &ClientName,
     ) -> Option<ClientPoolBounds> {
-        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Client, client.clone());
-        let slot = self.inner.shared_clients.get(&key)?;
-        slot.instance.get()?.pool
+        let target = DomainNodeRef::node_in(domain.clone(), ModelKind::Client, client.clone());
+        for entry in self.inner.shared_clients.iter() {
+            let SharedClientKey::Pooled { client, .. } = entry.key() else {
+                continue;
+            };
+            if client == &target
+                && let Some(shared) = entry.value().instance.get()
+                && let Some(pool) = shared.pool
+            {
+                return Some(pool);
+            }
+        }
+        None
     }
 
-    fn retain_shared_client(&self, domain: &DomainName, name: &ClientName) -> SharedClientLease {
-        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Client, name.clone());
+    fn retain_shared_client(&self, key: SharedClientKey) -> SharedClientLease {
         let instance = {
             let mut slot = self
                 .inner
@@ -459,7 +507,7 @@ impl Runtime {
             reason = "emitter teardown releases its exact shared-client lease"
         )
     )]
-    fn release_shared_client(&self, key: &DomainNodeRef) {
+    fn release_shared_client(&self, key: &SharedClientKey) {
         let Entry::Occupied(mut entry) = self.inner.shared_clients.entry(key.clone()) else {
             return;
         };
@@ -567,12 +615,8 @@ mod tests {
         }
     }
 
-    fn client_key(name: &str) -> DomainNodeRef {
-        DomainNodeRef::node_in(
-            domain("pool_wait"),
-            ModelKind::Client,
-            named::<ClientName>(name),
-        )
+    fn client_key(name: &str) -> SharedClientKey {
+        SharedClientKey::pooled(&domain("pool_wait"), &named::<ClientName>(name), None)
     }
 
     #[derive(Default)]
@@ -1088,5 +1132,116 @@ mod tests {
                 "the connector never saw the refused configuration"
             );
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn shared_pool_isolates_mount_versions_while_sharing_request_places() {
+        let runtime = Runtime::new();
+        let domain = domain("pool_wait");
+        let spec_for_version = |version: u64| EmitterClientSpec {
+            name: named("database"),
+            config: ResolvedClientConfig {
+                entries: Vec::new(),
+                mounts: Some(Arc::new(
+                    nervix_connector::ClientResourceMounts::with_version(
+                        tempfile::tempdir().assured("tempdir for mount version test"),
+                        std::collections::BTreeMap::new(),
+                        version,
+                    ),
+                )),
+            },
+        };
+        let v1_spec = spec_for_version(1);
+        let v2_spec = spec_for_version(2);
+        let bounds = ClientPoolBounds::new(1, nonzero_ext::nonzero!(1u32))
+            .assured("the maintenance pool has a fixed size of one");
+
+        let v1_first = runtime
+            .lease_shared_client::<MaintainedPool>(&domain, &v1_spec, bounds)
+            .await
+            .assured("the first v1 emitter opens generation 1");
+        let v1_second = runtime
+            .lease_shared_client::<MaintainedPool>(&domain, &v1_spec, bounds)
+            .await
+            .assured("a second v1 emitter shares generation 1");
+        assert!(Arc::ptr_eq(&v1_first.pooled, &v1_second.pooled));
+
+        let v2_first = runtime
+            .lease_shared_client::<MaintainedPool>(&domain, &v2_spec, bounds)
+            .await
+            .assured("a reloaded v2 emitter opens an isolated generation 2 pool");
+        assert!(
+            !Arc::ptr_eq(&v1_first.pooled, &v2_first.pooled),
+            "reloading to mount version 2 must isolate pooled connections from mount version 1"
+        );
+
+        let v1_signals = v1_first.pooled.signals.clone();
+        let v2_signals = v2_first.pooled.signals.clone();
+        let bound = Duration::from_secs(30);
+        nervix_primitives::time::timeout(bound, v1_signals.started.notified())
+            .await
+            .assured("generation 1 maintenance starts");
+        nervix_primitives::time::timeout(bound, v2_signals.started.notified())
+            .await
+            .assured("generation 2 maintenance starts");
+
+        let places_before = runtime
+            .lease_request_places(
+                &domain,
+                &named::<ClientName>("database"),
+                nonzero_ext::nonzero!(2u32),
+            )
+            .await
+            .assured("first request-places lease succeeds");
+        let places_after = runtime
+            .lease_request_places(
+                &domain,
+                &named::<ClientName>("database"),
+                nonzero_ext::nonzero!(2u32),
+            )
+            .await
+            .assured("second request-places lease succeeds");
+        assert!(
+            Arc::ptr_eq(&places_before.pooled, &places_after.pooled),
+            "MAX REQUESTS concurrency places remain shared across client mount generations"
+        );
+        drop(places_before);
+        drop(places_after);
+
+        drop(v1_first);
+        drop(v1_second);
+        nervix_primitives::time::timeout(bound, v1_signals.finished.notified())
+            .await
+            .assured("dropping the last generation 1 lease retires generation 1");
+        assert!(v1_signals.stopped.load(Ordering::SeqCst));
+        assert!(
+            !v2_signals.stopped.load(Ordering::SeqCst),
+            "retiring generation 1 must not disturb generation 2"
+        );
+        assert!(
+            !runtime
+                .inner
+                .shared_clients
+                .contains_key(&SharedClientKey::pooled(
+                    &domain,
+                    &named::<ClientName>("database"),
+                    Some(1),
+                ))
+        );
+        assert!(
+            runtime
+                .inner
+                .shared_clients
+                .contains_key(&SharedClientKey::pooled(
+                    &domain,
+                    &named::<ClientName>("database"),
+                    Some(2),
+                ))
+        );
+
+        drop(v2_first);
+        nervix_primitives::time::timeout(bound, v2_signals.finished.notified())
+            .await
+            .assured("dropping the last generation 2 lease retires generation 2");
     }
 }

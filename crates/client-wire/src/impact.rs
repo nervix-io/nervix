@@ -159,6 +159,7 @@ wire_enum!(ALL_MODEL_CHANGE_ASPECTS: ModelChangeAspect => wire::ModelChangeAspec
     ParametrizerPartitions,
     EntityLabels,
     MemoryRequest,
+    ClientMountVersion,
 });
 
 /// Encodes a complete transaction impact report.

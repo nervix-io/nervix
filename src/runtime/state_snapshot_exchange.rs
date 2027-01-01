@@ -3,19 +3,21 @@
 //! Layer: control plane.
 //!
 //! - **Owns.** Describing a sealed generation to a requester, streaming its bytes over the bulk
-//!   connection, and staging, verifying and opening one on the receiving side.
-//! - **Depends on.** The sealed snapshot form, the node's staging area, the interconnect's bulk
-//!   streams, and runtime state placements.
-//! - **Must not know.** How a snapshot was built or what installing it means to the state that
-//!   receives it.
+//!   connection, and receiving and verifying one on the other side: into a staged file, which it
+//!   opens for a node that only reads the rows, or into the state store of a node that keeps them.
+//! - **Depends on.** The sealed snapshot form, the node's staging area and state store, the
+//!   interconnect's bulk streams, and runtime state placements.
+//! - **Must not know.** How a snapshot was built, what installing it means to the state that
+//!   receives it, or when a copy in the store counts as this node's.
 //!
 //! Describing and transferring are separate steps. A requester that is already current learns so
 //! from the description and no scan or encoding happens for it. A requester that needs bytes takes
 //! them in bounded chunks backed by Transfer memory. A snapshot larger than the node's
 //! transfer ceiling moves without either side holding it whole.
 //!
-//! A full staging area holds a transfer back on the requester's side only. The owner answers from
-//! a file where it has one or room for one, and otherwise encodes the state while it is taken.
+//! A full staging area holds a transfer back on the requester's side only, and only one that is
+//! staged there. The owner answers from a file where it has one or room for one, and otherwise
+//! encodes the state while it is taken.
 
 #![cfg_attr(
     nervix_lint,
@@ -33,6 +35,8 @@
     )
 )]
 
+use std::future::Future;
+
 use error_stack::{Report, ResultExt as _};
 use futures_util::stream;
 use nervix_interconnect::{
@@ -42,15 +46,18 @@ use nervix_interconnect::{
 use nervix_models::ClusterNodeName;
 #[cfg(feature = "testing")]
 use nervix_models::DomainNodeRef;
+use nervix_primitives::sync::{Arc, StdArc};
 use thiserror::Error;
 
 use super::{
-    RestoredMaterializedSnapshot, Runtime, RuntimeStatePlacement, SealedSource,
+    CheckpointMetadata, RestoredMaterializedSnapshot, Runtime, RuntimeStatePlacement,
+    RuntimeStateStore, SealedSource,
     materialized_state::{MaterializedRelayStateRead, OfferedSource},
     remote_dispatch::RemoteDispatcher,
     state_snapshot_transfer::{
         DescribeStateSnapshot, DescribedStateSnapshot, FetchStateSnapshot, SealedSnapshotEnvelope,
     },
+    state_store::copies::{CopyReceiveError, CopyReceiver, ReceivedCopy},
 };
 
 #[derive(Debug, Error)]
@@ -113,7 +120,12 @@ pub(in crate::runtime) enum MaterializedSnapshotExchangeError {
         target: ClusterNodeName,
         placement: RuntimeStatePlacement,
     },
-    #[error("failed to verify staged {placement} from node '{target}'")]
+    #[error("failed to store {placement} from node '{target}'")]
+    Store {
+        target: ClusterNodeName,
+        placement: RuntimeStatePlacement,
+    },
+    #[error("failed to verify {placement} received from node '{target}'")]
     Verify {
         target: ClusterNodeName,
         placement: RuntimeStatePlacement,
@@ -181,6 +193,16 @@ impl MaterializedSnapshotExchangeError {
                 ..
             }
         )
+    }
+}
+
+/// What names and checks a stored copy of the generation `envelope` describes.
+fn metadata_of(envelope: SealedSnapshotEnvelope) -> CheckpointMetadata {
+    CheckpointMetadata {
+        lineage: envelope.lineage,
+        lsm: envelope.revision,
+        length: envelope.length,
+        digest: envelope.digest,
     }
 }
 
@@ -378,14 +400,7 @@ impl Runtime {
         after_revision: Option<nervix_models::CheckpointRevision>,
     ) -> error_stack::Result<Option<SealedSnapshotEnvelope>, MaterializedSnapshotExchangeError>
     {
-        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return Err(Report::new(
-                MaterializedSnapshotExchangeError::DispatcherUnavailable {
-                    target: target_node_id.clone(),
-                    placement: placement.clone(),
-                },
-            ));
-        };
+        let dispatcher = self.materialized_snapshot_dispatcher(target_node_id, placement)?;
         // The owner seals its generation behind its data-path semaphore before it answers: a busy
         // owner costs the description latency, and only its liveness ends the wait. When a
         // connection to a live owner breaks on the way, ask again over its replacement connection.
@@ -522,9 +537,202 @@ impl Runtime {
             .await
     }
 
-    /// Receive and verify exactly a described generation. When publication replaced it before
-    /// opening, re-describe and open the replacement while the owner lives. Return the envelope
-    /// actually verified so a retained read never caches new contents under a preceding identity.
+    /// Receive every chunk of one described generation straight into `store`, as a copy of
+    /// `placement` that the store holds and does not select yet, and check it against its
+    /// description. A connection to a live owner that is lost on the way costs the attempt, as it
+    /// does for a staged one.
+    ///
+    /// The one chunk the receiver keeps in memory is admitted together with the transfer's own
+    /// window, before the transfer opens, so the receive never waits for memory while the owner
+    /// waits for it. The bytes pass from that window into the store, and no staging room is taken.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a relay's replica stores each generation its owner offers and receives it \
+                      again on lost bulk connections"
+        )
+    )]
+    async fn store_described_materialized_snapshot(
+        &self,
+        dispatcher: &RemoteDispatcher,
+        target_node_id: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        store: &Arc<RuntimeStateStore>,
+        envelope: SealedSnapshotEnvelope,
+    ) -> error_stack::Result<ReceivedCopy, MaterializedSnapshotExchangeError> {
+        let store_refused = || MaterializedSnapshotExchangeError::Store {
+            target: target_node_id.clone(),
+            placement: placement.clone(),
+        };
+        let metadata = metadata_of(envelope);
+        dispatcher
+            .retry_stream::<FetchStateSnapshot>(target_node_id)
+            .until_answered(|| async {
+                let (mut body, buffer) = dispatcher
+                    .request_stream_with_buffer(
+                        target_node_id,
+                        FetchStateSnapshot {
+                            placement: placement.to_remote(),
+                            revision: envelope.checkpoint_revision(),
+                        },
+                        CopyReceiver::chunk_charge(&metadata),
+                    )
+                    .await
+                    .map_err(|error| {
+                        MaterializedSnapshotExchangeError::from_stream_opening(
+                            error,
+                            target_node_id,
+                            placement,
+                        )
+                    })?;
+                if body.content_length() != envelope.length {
+                    return Err(Report::new(
+                        MaterializedSnapshotExchangeError::TransferLength {
+                            target: target_node_id.clone(),
+                            placement: placement.clone(),
+                            declared: envelope.length,
+                            actual: body.content_length(),
+                        },
+                    ));
+                }
+                let mut copy =
+                    RuntimeStateStore::receive_copy_within(store, placement, metadata, buffer)
+                        .await
+                        .change_context_lazy(store_refused)?;
+                while let Some(chunk) = body.next_received().await.change_context_lazy(|| {
+                    MaterializedSnapshotExchangeError::Receive {
+                        target: target_node_id.clone(),
+                        placement: placement.clone(),
+                    }
+                })? {
+                    nervix_primitives::task::consume_budget().await;
+                    copy.write(chunk.as_ref())
+                        .await
+                        .change_context_lazy(store_refused)?;
+                }
+                // EOF ends transport ownership: what is left is this node's own work.
+                drop(body);
+                match copy.finish().await {
+                    Ok(received) => Ok(received),
+                    Err(error) => {
+                        let failure = match error.current_context() {
+                            CopyReceiveError::Truncated { .. }
+                            | CopyReceiveError::DigestMismatch => {
+                                MaterializedSnapshotExchangeError::Verify {
+                                    target: target_node_id.clone(),
+                                    placement: placement.clone(),
+                                }
+                            }
+                            CopyReceiveError::Storage => store_refused(),
+                        };
+                        Err(error.change_context(failure))
+                    }
+                }
+            })
+            .await
+    }
+
+    /// Take exactly a described generation with `receive`, which opens its transfer. When
+    /// publication replaced it before opening, re-describe and take the replacement while the
+    /// owner lives. Returns what was taken with the envelope that describes it, so nobody keeps new
+    /// contents under a preceding identity.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "materialized readers and replicas follow an owner to the generation it \
+                      seals now"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies where one described generation is received")
+    )]
+    async fn receive_current_generation<T, F, Fut>(
+        &self,
+        target_node_id: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        envelope: SealedSnapshotEnvelope,
+        receive: F,
+    ) -> error_stack::Result<(SealedSnapshotEnvelope, T), MaterializedSnapshotExchangeError>
+    where
+        F: Fn(SealedSnapshotEnvelope) -> Fut,
+        Fut: Future<Output = error_stack::Result<T, MaterializedSnapshotExchangeError>>,
+    {
+        #[cfg(feature = "testing")]
+        self.inner
+            .fault_injection
+            .pause_materialized_snapshot_opening_if_armed(DomainNodeRef::node_in(
+                placement.domain.clone(),
+                placement.kind,
+                &placement.identifier,
+            ))
+            .await;
+        // The opening and transfer wait for their owner for as long as the owner lives, retrying
+        // over replacement bulk connections when a link breaks on the way. A producer that
+        // replaced the generation it was asked for refuses the opening as a changed precondition:
+        // the fetch describes the owner again and opens the replacement, and ends as not ready
+        // only when no replacement exists.
+        let error = match receive(envelope).await {
+            Ok(received) => return Ok((envelope, received)),
+            Err(error) => error,
+        };
+        if !error
+            .downcast_ref::<RequestError>()
+            .is_some_and(RequestError::is_stream_precondition_change)
+        {
+            return Err(error);
+        }
+        // Keep the retry state off the ordinary read's inline future: its one allocation exists
+        // only after a producer refuses the first opening.
+        Box::pin(async {
+            let mut refused_revision = envelope.checkpoint_revision();
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let Some(envelope) = self
+                    .describe_materialized_snapshot_from(target_node_id, placement, None)
+                    .await?
+                else {
+                    return Err(Report::new(
+                        MaterializedSnapshotExchangeError::NoGeneration {
+                            target: target_node_id.clone(),
+                            placement: placement.clone(),
+                        },
+                    ));
+                };
+                if envelope.checkpoint_revision() == refused_revision {
+                    // The producer has not published a replacement for the refused generation.
+                    // Preserve the materialized dependency's WAIT/SKIP policy instead of turning
+                    // temporary absence into a record error.
+                    return Err(Report::new(
+                        MaterializedSnapshotExchangeError::RemoteFailure {
+                            target: target_node_id.clone(),
+                            placement: placement.clone(),
+                            failure: RemoteOperationFailure::not_ready(
+                                RemoteOperationSubject::state(&placement.to_remote()),
+                            ),
+                        },
+                    ));
+                }
+                match receive(envelope).await {
+                    Ok(received) => return Ok((envelope, received)),
+                    Err(error)
+                        if error
+                            .downcast_ref::<RequestError>()
+                            .is_some_and(RequestError::is_stream_precondition_change) =>
+                    {
+                        refused_revision = envelope.checkpoint_revision();
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+    }
+
+    /// Receive and verify exactly a described generation, or the one that replaced it, and return
+    /// it with the envelope that describes it.
     ///
     /// The copy waits for this node's staging room before it opens the transfer, and receives into
     /// that room without asking for anything more. An owner without staging room of its own encodes
@@ -547,100 +755,17 @@ impl Runtime {
         (SealedSnapshotEnvelope, RestoredMaterializedSnapshot),
         MaterializedSnapshotExchangeError,
     > {
-        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return Err(Report::new(
-                MaterializedSnapshotExchangeError::DispatcherUnavailable {
-                    target: target_node_id.clone(),
-                    placement: placement.clone(),
-                },
-            ));
-        };
-        #[cfg(feature = "testing")]
-        self.inner
-            .fault_injection
-            .pause_materialized_snapshot_opening_if_armed(DomainNodeRef::node_in(
-                placement.domain.clone(),
-                placement.kind,
-                &placement.identifier,
-            ))
-            .await;
-        // The opening and transfer wait for their owner for as long as the owner lives, retrying
-        // over replacement bulk connections when a link breaks on the way. A producer that
-        // replaced the generation it was asked for refuses the opening as a changed precondition:
-        // the fetch describes the owner again and opens the replacement, and ends as not ready
-        // only when no replacement exists.
-        let (envelope, staged) = match self
-            .receive_described_materialized_snapshot(
-                &dispatcher,
-                target_node_id,
-                placement,
-                envelope,
-            )
-            .await
-        {
-            Ok(staged) => (envelope, staged),
-            Err(error) => {
-                if !error
-                    .downcast_ref::<RequestError>()
-                    .is_some_and(RequestError::is_stream_precondition_change)
-                {
-                    return Err(error);
-                }
-                // Keep the retry state off the ordinary read's inline future: its one allocation
-                // exists only after a producer refuses the first opening.
-                Box::pin(async {
-                    let mut refused_revision = envelope.checkpoint_revision();
-                    loop {
-                        nervix_primitives::task::consume_budget().await;
-                        let Some(envelope) = self
-                            .describe_materialized_snapshot_from(target_node_id, placement, None)
-                            .await?
-                        else {
-                            return Err(Report::new(
-                                MaterializedSnapshotExchangeError::NoGeneration {
-                                    target: target_node_id.clone(),
-                                    placement: placement.clone(),
-                                },
-                            ));
-                        };
-                        if envelope.checkpoint_revision() == refused_revision {
-                            // The producer has not published a replacement for the refused
-                            // generation. Preserve the materialized dependency's WAIT/SKIP
-                            // policy instead of turning temporary absence into a record error.
-                            return Err(Report::new(
-                                MaterializedSnapshotExchangeError::RemoteFailure {
-                                    target: target_node_id.clone(),
-                                    placement: placement.clone(),
-                                    failure: RemoteOperationFailure::not_ready(
-                                        RemoteOperationSubject::state(&placement.to_remote()),
-                                    ),
-                                },
-                            ));
-                        }
-                        match self
-                            .receive_described_materialized_snapshot(
-                                &dispatcher,
-                                target_node_id,
-                                placement,
-                                envelope,
-                            )
-                            .await
-                        {
-                            Ok(staged) => return Ok((envelope, staged)),
-                            Err(error)
-                                if error
-                                    .downcast_ref::<RequestError>()
-                                    .is_some_and(RequestError::is_stream_precondition_change) =>
-                            {
-                                refused_revision = envelope.checkpoint_revision();
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                })
-                .await?
-            }
-        };
+        let dispatcher = self.materialized_snapshot_dispatcher(target_node_id, placement)?;
+        let (envelope, staged) = self
+            .receive_current_generation(target_node_id, placement, envelope, |envelope| {
+                self.receive_described_materialized_snapshot(
+                    &dispatcher,
+                    target_node_id,
+                    placement,
+                    envelope,
+                )
+            })
+            .await?;
         let staged = staged
             .finish(envelope.digest)
             .await
@@ -662,8 +787,64 @@ impl Runtime {
         Ok((envelope, restored))
     }
 
+    /// Receive into `store` what the owner of `placement` holds beyond `after_revision`. The copy
+    /// is complete and checked, and the store does not select it yet. `None` when the owner holds
+    /// nothing newer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a relay's replica fetches each generation its owner offers into its store"
+        )
+    )]
+    pub(in crate::runtime) async fn receive_materialized_copy(
+        &self,
+        target_node_id: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        after_revision: nervix_models::CheckpointRevision,
+        store: &Arc<RuntimeStateStore>,
+    ) -> error_stack::Result<Option<ReceivedCopy>, MaterializedSnapshotExchangeError> {
+        let Some(envelope) = self
+            .describe_materialized_snapshot_from(target_node_id, placement, Some(after_revision))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let dispatcher = self.materialized_snapshot_dispatcher(target_node_id, placement)?;
+        let (_, received) = self
+            .receive_current_generation(target_node_id, placement, envelope, |envelope| {
+                self.store_described_materialized_snapshot(
+                    &dispatcher,
+                    target_node_id,
+                    placement,
+                    store,
+                    envelope,
+                )
+            })
+            .await?;
+        Ok(Some(received))
+    }
+
+    /// What this node asks `target_node_id` for a generation of `placement` through.
+    fn materialized_snapshot_dispatcher(
+        &self,
+        target_node_id: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<StdArc<RemoteDispatcher>, MaterializedSnapshotExchangeError> {
+        self.inner.remote_dispatcher.load_full().ok_or_else(|| {
+            Report::new(MaterializedSnapshotExchangeError::DispatcherUnavailable {
+                target: target_node_id.clone(),
+                placement: placement.clone(),
+            })
+        })
+    }
+
     /// Refresh one materialized relay state from the node that owns it, installing whatever it
-    /// sealed. Reports whether a generation was installed.
+    /// sealed. Reports the revision installed, if any.
+    ///
+    /// The rows are in this node's memory alone, which suits the unit that starts here and saves
+    /// them itself. A replica stores what it copies first, through
+    /// [`Self::receive_materialized_copy`].
     pub(in crate::runtime) async fn install_materialized_snapshot_from(
         &self,
         target_node_id: &ClusterNodeName,

@@ -23,9 +23,8 @@ One live branch can hold the following at each graph node that belongs to the br
 
 - branch-local task and runtime-node state;
 - route buffers until the route's flush boundary;
-- the relay owner's shared buffer, bounded by `CAPACITY` across all branches of the
-  relay, or across the branches of one partition on each partition owner of a partitioned
-  relay;
+- the branch's part of each relay, up to `CAPACITY` batches on the relay's owner and as many on each
+  other node that runs consumers of the relay;
 - pending flush timers;
 - deduplication entries retained within `MAX TIME`;
 - open window state retained by `WIDTH` and advanced by `STEP`;
@@ -355,30 +354,34 @@ The claim does not itself resize executor pools or memory budgets.
   copy normally uses, in place of the most it can hold. See [Write Down What You
   Expect](memory-planning.md#write-down-what-you-expect).
 - Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
-  partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
-  scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
-  one node. Every node keeps routing state for each partition of a relay it produces into or
-  observes, so choose a count near the number of cluster nodes or a small multiple of it rather
-  than the largest the language accepts. See [Relay Partitions](relay.md#relay-partitions) and
-  [Partitioned Branches](partitioned-branches.md).
-- Relay `CAPACITY` trades burst absorption against Arrow batches in the owner buffer, which a
-  partitioned relay has once per partition. Smaller capacity applies backpressure sooner. In
-  addition to that buffer, each producer cluster node can hold one batch on its dispatch to the
-  owner and the owner can hold one batch on its dispatch to each remote consumer cluster node. Those
-  fixed slots do not resize with `CAPACITY` and do not multiply with consumers or subscriptions on
-  the same node; a partitioned relay has them for each partition.
+  partition of a relay has its own owner, dispatch gates and metric series, and the scheduler
+  spreads the partitions over the cluster, so a relay's records stop funnelling through one node.
+  Every node keeps routing state for each partition of a relay it produces into or observes, so
+  choose a count near the number of cluster nodes or a small multiple of it rather than the largest
+  the language accepts. See [Relay Partitions](relay.md#relay-partitions) and [Partitioned
+  Branches](partitioned-branches.md).
+- Relay `CAPACITY` trades burst absorption within one branch against the Arrow batches that branch
+  can hold. Every live branch has `CAPACITY` places of its own, on the relay's owner and on each
+  other node that runs consumers of the relay, so what a relay can hold grows with the number of its
+  live branches. Plan memory for the branches whose readers can be behind at the same time, up to
+  the parametrizer's `MAX BRANCHES`, each with `CAPACITY` batches of the route's `MAX BATCH SIZE`.
+  Beside its places, a branch can have one batch on its way from each producer cluster node to the
+  owner, and one from the owner to each other cluster node that reads the relay. None of this
+  multiplies with the consumers or subscriptions on a node. Smaller capacity applies backpressure
+  sooner.
 - Route `FLUSH EACH` interval and `MAX BATCH SIZE` bound how long rows wait and how much a route
   buffers. `MAX BATCH SIZE` only clamps a batch and never grows one: the batch a route emits is
   roughly arrival rate × interval, up to the byte cap. Larger batches reduce per-batch cost only
   at boundaries that work per batch; see the [flush tuning guidance](plexus-overview.md) for which
   emitters those are. `FLUSH IMMEDIATE` minimizes configured wait but still micro-batches.
-- Cluster interconnect carries each relay batch as one Arrow IPC body with a fixed 32 MiB limit.
-  It reserves one unadmitted batch and one terminal outcome per active logical channel. Channels
-  are branch local, so waiting work in one branch does not consume another branch's
-  ordering slot. A receiving node also keeps, for every peer, a watermark for each channel that
-  peer used within the channel's retention: twice the longest `REMOTE_RELAY_TOTAL_TIMEOUT` its
-  deliveries captured, ten minutes at the defaults. Each watermark is reserved in the node's total
-  while it is retained, about 180 bytes plus the text of a rejection reason it keeps, and no
+- Cluster interconnect carries each relay batch as one Arrow IPC body of at most
+  `--execution-relay-encoded-bytes`, 32 MiB at most by default, and a longer batch in parts. It
+  reserves one unadmitted batch and one terminal outcome per active logical channel. Channels are
+  branch local, so waiting work in one branch does not consume another branch's ordering slot. A
+  receiving node also keeps, for every peer, a watermark for each channel that peer used within the
+  channel's retention: twice the longest `REMOTE_RELAY_TOTAL_TIMEOUT` its deliveries captured, ten
+  minutes at the defaults. Each watermark is reserved in the node's total while it is retained,
+  about 180 bytes plus the text of a rejection reason it keeps, and no
   count limits them; the retired-channel floors that forgotten channels leave take 32 bytes for each
   budget they were kept for. Branches that end and return open new channels, so size the relay
   memory class for the channels two nodes use within that retention as well as for their batches: a
@@ -386,28 +389,27 @@ The claim does not itself resize executor pools or memory budgets.
   that delivery waits as a held delivery until watermarks expire or other relay work returns room;
   nothing forgets a watermark to make room, and the wait ends the delivery only once its own total
   admission budget has passed. Lowering `REMOTE_RELAY_TOTAL_TIMEOUT` shortens the retention of the
-  channels opened afterwards, and `nervix_interconnect_relay_channel_watermarks`
-  shows how many watermarks a node keeps. Management lanes give dedicated joint or ordered streams
-  (1 active plus 1 replacement each) to consensus, discovery, liveness, replaceable domain-clock and
-  application progress, drain exchanges, relay admission, cancellation, and the relay
-  acknowledgement stream even when shared management requests are busy.
-  Bulk gives dedicated joint streams to small typed bulk and snapshot requests while deriving
-  concurrent bulk transfer stream capacity from the windows Data and the Transfer Extra can back. A runtime state snapshot is described before it is fetched, so a node that
-  already holds the current revision causes no scan and no encoding on the node that owns it.
-  Consensus replication uses one ordered append stream per follower, bounded at 16 outstanding
-  batches and 16 MiB, and charges each batch against the shared command budget for as long as it
-  is unacknowledged. That stream reserves its own replication stream slot, so the ownership
-  handoff requests sharing the replication pool never wait behind it. A Raft snapshot is sealed
-  and moved one bounded section at a time, so neither construction nor transfer grows with the size
-  of the replicated state.
-  Keep each Iceberg staged batch within Data and the Emitting Extra. A commit waits for room
-  for the full batch before reading it. On a route whose
-  consumer may be scheduled on another node, a batch whose encoded body is longer than the sending
-  node's `--execution-relay-encoded-bytes`, 32 MiB at most by default, arrives all the same, in
-  smaller deliveries one right after another. The node finds that out while it encodes the batch, so
-  smaller batches spare it work it would do twice. A single row longer than that fails. Each node
-  publishes what its pools and budgets are actually holding; see the
-  [interconnection metrics](metrics-and-observability.md) for the series to size against.
+  channels opened afterwards, and `nervix_interconnect_relay_channel_watermarks` shows how many
+  watermarks a node keeps. Management lanes give dedicated joint or ordered streams (1 active plus 1
+  replacement each) to consensus, discovery, liveness, replaceable domain-clock and application
+  progress, drain exchanges, relay admission, cancellation, and the relay acknowledgement stream
+  even when shared management requests are busy. Bulk gives dedicated joint streams to small typed
+  bulk and snapshot requests while deriving concurrent bulk transfer stream capacity from the
+  windows Data and the Transfer Extra can back. A runtime state snapshot is described before it is
+  fetched, so a node that already holds the current revision causes no scan and no encoding on the
+  node that owns it. Consensus replication uses one ordered append stream per follower, bounded at
+  16 outstanding batches and 16 MiB, and charges each batch against the shared command budget for as
+  long as it is unacknowledged. That stream reserves its own replication stream slot, so the
+  ownership handoff requests sharing the replication pool never wait behind it. A Raft snapshot is
+  sealed and moved one bounded section at a time, so neither construction nor transfer grows with
+  the size of the replicated state. Keep each Iceberg staged batch within Data and the Emitting
+  Extra. A commit waits for room for the full batch before reading it. On a route whose consumer may
+  be scheduled on another node, a batch whose encoded body is longer than the sending node's
+  `--execution-relay-encoded-bytes`, 32 MiB at most by default, arrives all the same, in smaller
+  deliveries one right after another. The node finds that out while it encodes the batch, so smaller
+  batches spare it work it would do twice. A single row longer than that fails. Each node publishes
+  what its pools and budgets are actually holding; see the [interconnection
+  metrics](metrics-and-observability.md) for the series to size against.
 - A batch of very many small rows goes to another cluster node in parts. Before a node sends a
   batch, it describes every row to the receiver in one message: when the row was ingested and where
   its acknowledgement goes. That takes at least 48 bytes a row, and each of the two nodes limits the
@@ -424,18 +426,18 @@ The claim does not itself resize executor pools or memory budgets.
 - The node that sends a batch keeps a record of about 100 bytes for each row until the receiver has
   reported the row's outcome. The rows of an ingestor in `MODE NO ACK` need a record too; rows
   handed to a `DETACHED` consumer, and those it passes on, need none. A batch whose records do not
-  fit the node's transfer room (Data plus the Transfer Extra), also goes in parts.
-  With 1 GiB of memory a part has about 87,000 rows, and with 3 GiB or more about 260,000. Two parts
-  are out at once, and the node sends the next one once the receiver has reported every row of
-  either. So such a batch takes as long as its rows take to be processed, a part or two at a time,
-  and what follows it waits as long. The ingestors hear all that time that the batch's own rows are
-  still under way, but not about the rows that wait behind it on the same node. Where batches of
-  this size follow each other, set the ingestors' `ACK TIMEOUT` longer than that wait. When the
-  receiver reports no row of the two parts for a whole `REMOTE_RELAY_TOTAL_TIMEOUT`, five minutes by
-  default, the rest of the batch fails: an ingestor with acknowledgements reads it again, and one
-  without loses it. An emitter with a longer flush interval, or rows that wait that long for
-  materialized state, can cause that. Set the parameter longer than your graph holds rows, or give
-  the sending node more room in Data and the Transfer Extra (`--execution-graph-memory-bytes`,
+  fit the node's transfer room (Data plus the Transfer Extra), also goes in parts. With 1 GiB of
+  memory a part has about 87,000 rows, and with 3 GiB or more about 260,000. Two parts are out at
+  once, and the node sends the next one once the receiver has reported every row of either. So such
+  a batch takes as long as its rows take to be processed, a part or two at a time, and what follows
+  it waits as long. The ingestors hear all that time that the batch's own rows are still under way,
+  but not about the rows that wait behind it on the same node. Where batches of this size follow
+  each other, set the ingestors' `ACK TIMEOUT` longer than that wait. When the receiver reports no
+  row of the two parts for a whole `REMOTE_RELAY_TOTAL_TIMEOUT`, five minutes by default, the rest
+  of the batch fails: an ingestor with acknowledgements reads it again, and one without loses it. An
+  emitter with a longer flush interval, or rows that wait that long for materialized state, can
+  cause that. Set the parameter longer than your graph holds rows, or give the sending node more
+  room in Data and the Transfer Extra (`--execution-graph-memory-bytes`,
   `--execution-data-memory-bytes`, or `--execution-transfer-extra-bytes`), which lets it send larger
   batches whole.
 - A batch that fits the transfer room can still find it full of other work, such as rows from other
@@ -514,8 +516,9 @@ defaults.
   [What A Model Session Holds](#what-a-model-session-holds).
 - `nervix_branches` counts live branches per domain, parametrizer, and physical node.
 - `nervix_branch_evictions_total` shows LRU pressure and TTL churn through its `reason` label.
-- Sustained high `nervix_relay_buffer_len` percentiles show downstream backpressure at the relay
-  owner buffer; its `partition` label names the partition of a partitioned relay.
+- Sustained high `nervix_relay_buffer_len` percentiles show branches whose readers are behind: each
+  observation is what one branch's part holds on the relay's owner. The `partition` label names the
+  partition of a partitioned relay.
 - High `nervix_delivery_latency_seconds` percentiles show downstream lag between graph nodes.
 - `DESCRIBE RELAY <relay> WHERE (...)` confirms whether one branch-local relay exists and
   reports its buffer metrics when available.

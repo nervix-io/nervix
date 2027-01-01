@@ -387,21 +387,8 @@ fn wait_on(
 
 /// A branch task's handle, as a unit's registry keeps it, and the commands that task receives.
 fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchCommand>) {
-    let (input, _input) = mpsc::channel(1);
     let (commands, received) = mpsc::channel(1);
-    let branch = ProcessorBranchTask {
-        input,
-        commands,
-        delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
-        task: Mutex::new(None),
-        continued_copy: None,
-        claimed: None,
-        wasm_generation: None,
-        rest_tx: None,
-        claim_rest: None,
-        claimed_copy: None,
-    };
-    (branch, received)
+    (ProcessorBranchTask::answering_through(commands), received)
 }
 
 /// What a test unit runs. A branch that ends changes it before its task goes away, as the unit

@@ -53,25 +53,26 @@ use super::{
 use crate::{
     runtime::{
         BranchKey, DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorRuntimeContext,
-        RelayBroadcast, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RuntimeEnvironment,
-        RuntimeSettings, RuntimeState, RuntimeStatePlacement, TaskStopWait, UnitCheckpointPurpose,
-        WasmCompiledBranchProcessor,
+        RelayPartitioning, RelayRecordBatch, RuntimeEnvironment, RuntimeSettings, RuntimeState,
+        RuntimeStatePlacement, TaskStopWait, UnitCheckpointPurpose, WasmCompiledBranchProcessor,
         entity_gate::shuttle_tests::held_drain,
         materialized_partition_moves::{RowHolderRequest, RowHolderStep},
         materialized_state::{MaterializedRelayStateOriginator, MaterializedRelayStateRead},
         parametrizer_partition::{BranchTableView, TestBranchPartition},
         partition_holdings::ask_holder,
         processor_branch_task::{
-            ProcessorBranchCommand, ProcessorBranchStopMode,
-            spawn_processor_node_runtime_with_handoffs,
+            ProcessorBranchCommand, ProcessorBranchStopMode, ProcessorUnitStart,
+            spawn_processor_unit,
         },
+        processor_parts::ProcessorParts,
         processor_unit_steps::deduplicator_branch_removal_tests::{
-            DeduplicatorUnit, deduplicator, unique_users, user_schema, users,
+            DeduplicatorUnit, deduplicator, record, unique_users, users,
         },
         processors::{
             RelayProcessorOperationTemplate, RelayProcessorOutputTemplate,
             RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate,
         },
+        relay_readers::ReadersOnlyRelay,
         relay_state_task::{RelayStateTask, RelayStateTaskSpec},
         scheduled_node::ScheduledNodeTask,
         state_memory,
@@ -80,8 +81,8 @@ use crate::{
         test_fixtures::{
             apply_test_domain_status, counting_guest::compiled_wasm_guest, domain,
             install_test_domain_execution, install_unpaced_test_domain, junction_branch_template,
-            named, nonzero_capacity, publish_state_identity, scheduled_model, string_branch_key,
-            test_relay_boundary_services, test_schema,
+            named, nonzero_capacity, processor_feed::ProcessorFeed, publish_state_identity,
+            scheduled_model, string_branch_key, test_relay_boundary_services, test_schema,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
@@ -313,13 +314,13 @@ struct BranchStatement {
 
 impl BranchStatement {
     fn at(unit: &DeduplicatorUnit, key: &Option<BranchKey>) -> Self {
-        let slot = unit.instances.get(key).assured("the branch runs");
+        let slot = unit.stepped.parts.get(key).assured("the branch runs");
         let task = slot.live().assured("the branch runs");
         let runtime = unit.runtime();
         Self {
             commands: task.commands.clone(),
             counters: runtime.unit_quiesce_counters(
-                &unit.context.domain,
+                &unit.stepped.context.domain,
                 NodeUnitRef::new(
                     NodeRef::new(ModelKind::Deduplicator, deduplicator()),
                     Unit::SINGLE,
@@ -390,13 +391,14 @@ fn shuttle_a_branch_forgets_the_chosen_key_and_none_that_arrives_beside_the_chan
             let statement = BranchStatement::at(&unit, &acme);
             let changing = spawn(async move { statement.forget(CHOSEN).await });
 
-            let arriving = unit.record(&acme, ARRIVING);
-            assert!(
-                unit.dispatch(arriving.input).await.is_none(),
+            let (arriving, answer) = record(&acme, ARRIVING);
+            unit.orders.publish(arriving).await;
+            unit.checkpoint(&acme).await;
+            assert_eq!(
+                answer.wait().await,
+                AckOutcome::Ack,
                 "a change holds no input back from its branch"
             );
-            unit.checkpoint(&acme).await;
-            assert_eq!(arriving.answer.wait().await, AckOutcome::Ack);
             assert_eq!(
                 changing.await.assured(MODEL_TASK_JOINS),
                 Some(ChangeEnd::Applied(1)),
@@ -504,11 +506,13 @@ struct DeduplicatorNode {
     runtime: Runtime,
     domain: DomainName,
     partition: TestBranchPartition,
+    /// The relay the unit reads.
+    orders: ProcessorFeed,
 }
 
 /// The unit's running task with the relay it reads.
 struct RunningUnit {
-    orders: RelayBroadcast<RelayRecordBatch>,
+    orders: ProcessorFeed,
     shutdown: watch::Sender<bool>,
     task: ScheduledNodeTask,
 }
@@ -539,10 +543,12 @@ impl DeduplicatorNode {
             Unit::SINGLE,
             named("node-1"),
         );
+        let orders = ProcessorFeed::of_tenants(&runtime, &domain, &named("orders"), 2);
         let node = Self {
             runtime,
             domain,
             partition,
+            orders,
         };
         for key in [acme(), beta()] {
             let key = key.assured("a tenant forms a branch key");
@@ -570,19 +576,20 @@ impl DeduplicatorNode {
     fn start(&self, handoffs: Vec<ProcessorBranchHandoff>) -> RunningUnit {
         let mut template = unique_users();
         template.parametrizer = Some(by_tenant());
-        let orders = RelayBroadcast::with_capacity(nonzero_capacity(2));
-        let input = RelayRuntimeFanIn::new(orders.new_receiver());
+        let parts =
+            ProcessorParts::over_test_partition(&self.runtime, &self.domain, &template.owner);
+        let input = self.orders.input(&template.owner);
         let (shutdown, _) = watch::channel(false);
-        let task = spawn_processor_node_runtime_with_handoffs(
+        let task = spawn_processor_unit(
             ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone()),
             &shutdown,
-            template,
-            vec![(named("orders"), input)],
+            ProcessorUnitStart { template, parts },
+            vec![input],
             handoffs,
             NEVER,
         );
         RunningUnit {
-            orders,
+            orders: self.orders.clone(),
             shutdown,
             task,
         }
@@ -747,14 +754,8 @@ impl RunningUnit {
     /// Hands the unit one record of `user` in the branch of `key`, and returns the completion of
     /// its acknowledgement.
     async fn offer(&self, key: Option<BranchKey>, user: i64) -> AckCompletion {
-        let (acks, answer) = AckSet::root();
-        let row = test_runtime_row([("user_id".to_string(), RuntimeValue::I64(user))]);
-        let batch = RelayRecordBatch::single(user_schema(), key, row, acks)
-            .assured("one test row forms a relay batch");
-        self.orders
-            .broadcast(batch)
-            .await
-            .assured("the unit reads its relay while the check runs");
+        let (batch, answer) = record(&key, user);
+        self.orders.publish(batch).await;
         answer
     }
 
@@ -1156,7 +1157,7 @@ struct RelayNode {
     /// The unit's part in a change of the partition count, while it has one.
     transition: Option<UnitPartitionTransition>,
     partition: TestBranchPartition,
-    profiles: RelayBroadcast<RelayRecordBatch>,
+    profiles: ReadersOnlyRelay,
     records: MaterializedRelayStateRead,
     task: RelayStateTask,
 }
@@ -1268,7 +1269,7 @@ impl RelayNode {
             None => RelayPartitioning::Whole,
         };
         let records = state.read().clone();
-        let profiles = RelayBroadcast::with_capacity(nonzero_capacity(2));
+        let profiles = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
         let task = runtime.spawn_relay_state_task(
             &domain,
             RelayStateTaskSpec {
@@ -1277,7 +1278,7 @@ impl RelayNode {
                 partitioning,
                 state,
                 parametrizer: Some(by_tenant()),
-                receiver: RelayRuntimeFanIn::new(profiles.new_receiver()),
+                receiver: profiles.new_reader(),
                 transition: transition.clone(),
                 parked_capacity: 1,
             },
@@ -1376,10 +1377,7 @@ impl RelayNode {
     async fn deliver(&self, key: Option<BranchKey>, value: i64) {
         let batch = RelayRecordBatch::single(relay_schema(), key, profile(value), AckSet::empty())
             .assured("one test row forms a relay batch");
-        self.profiles
-            .broadcast(batch)
-            .await
-            .assured("the state task reads its relay while the check runs");
+        self.profiles.publish(batch).await;
     }
 
     /// Hands the relay one record of `value` in the branch of `key` and waits until it is kept.
@@ -1794,16 +1792,15 @@ struct WasmNode {
     runtime: Runtime,
     domain: DomainName,
     partition: TestBranchPartition,
+    uncounted: ProcessorFeed,
     guest: WasmCompiledBranchProcessor,
     output_services: Arc<crate::runtime::RelayBoundaryServices>,
 }
 
 struct RunningWasmUnit {
-    uncounted: RelayBroadcast<RelayRecordBatch>,
+    uncounted: ProcessorFeed,
     shutdown: watch::Sender<bool>,
     task: ScheduledNodeTask,
-    _output_buffer: StdArc<crate::runtime::relay_boundary::RelayOwnerBuffer>,
-    output_drain: JoinHandle<()>,
 }
 
 impl WasmNode {
@@ -1847,10 +1844,12 @@ impl WasmNode {
             Unit::SINGLE,
             named("node-1"),
         );
+        let uncounted = ProcessorFeed::of_tenants(&runtime, &domain, &named("uncounted"), 4);
         let node = Self {
             runtime,
             domain,
             partition,
+            uncounted,
             guest,
             output_services,
         };
@@ -1876,37 +1875,7 @@ impl WasmNode {
     }
 
     fn start(&self) -> RunningWasmUnit {
-        let output_metrics = self.runtime.inner.metrics.resolve_relay_metrics(
-            &self.domain,
-            &named("chaos_counted"),
-            Unit::SINGLE,
-            None,
-            crate::runtime::relay_boundary::RELAY_BUFFER_DIRECTION_CONCRETE,
-            None,
-        );
-        let (mut output_rx, output_buffer) = self
-            .output_services
-            .activate_owner_buffer(Unit::SINGLE, output_metrics);
-        let (shutdown, mut drain_shutdown) = watch::channel(false);
-        let output_drain = spawn(async move {
-            loop {
-                consume_budget().await;
-                nervix_primitives::select! {
-                    biased;
-                    _ = drain_shutdown.changed() => break,
-                    received = output_rx.recv() => {
-                        match received {
-                            Some(batch) => {
-                                for ack in batch.acks.into_rows() {
-                                    ack.ack_success();
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-        });
+        let (shutdown, _) = watch::channel(false);
         let processor = wasm_processor_name();
         let mut template = junction_branch_template(processor.as_str(), "uncounted");
         template.owner = Self::unit_ref();
@@ -1944,22 +1913,21 @@ impl WasmNode {
             rejected_state_policy: nervix_models::WasmRejectedStatePolicy::Preserve,
             compiled: Some(self.guest.clone()),
         };
-        let uncounted = RelayBroadcast::with_capacity(nonzero_capacity(4));
-        let input = RelayRuntimeFanIn::new(uncounted.new_receiver());
-        let task = spawn_processor_node_runtime_with_handoffs(
+        let parts =
+            ProcessorParts::over_test_partition(&self.runtime, &self.domain, &template.owner);
+        let input = self.uncounted.input(&template.owner);
+        let task = spawn_processor_unit(
             ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone()),
             &shutdown,
-            template,
-            vec![(named("uncounted"), input)],
+            ProcessorUnitStart { template, parts },
+            vec![input],
             Vec::new(),
             NEVER,
         );
         RunningWasmUnit {
-            uncounted,
+            uncounted: self.uncounted.clone(),
             shutdown,
             task,
-            _output_buffer: output_buffer,
-            output_drain,
         }
     }
 
@@ -2075,10 +2043,7 @@ impl RunningWasmUnit {
             acks,
         )
         .assured("one WASM counter row forms a relay batch");
-        self.uncounted
-            .broadcast(batch)
-            .await
-            .assured("the WASM unit reads its relay while the check runs");
+        self.uncounted.publish(batch).await;
         answer
     }
 
@@ -2088,15 +2053,9 @@ impl RunningWasmUnit {
     }
 
     async fn end(self) {
-        let Self {
-            shutdown,
-            task,
-            output_drain,
-            ..
-        } = self;
+        let Self { shutdown, task, .. } = self;
         shutdown.send_replace(true);
         task.task.await.assured(MODEL_TASK_JOINS);
-        output_drain.await.assured(MODEL_TASK_JOINS);
     }
 }
 
@@ -2296,7 +2255,6 @@ fn a_wasm_state_change_beside_disturbance(
                         .assured("the WASM unit hands its branches over"),
                 );
                 unit.shutdown.send_replace(true);
-                unit.output_drain.await.assured(MODEL_TASK_JOINS);
                 let page = deleting.await.assured(MODEL_TASK_JOINS);
                 node.release(&hold).await;
 

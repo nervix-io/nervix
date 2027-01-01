@@ -570,6 +570,16 @@ Feature: Parametrizers inherit their external producers' partitions
       """
     Then the last cluster status lists <readers_after_growth> instances of ingestor "inherited_reader" on <reader_owners> distinct owners
     And the last cluster status lists <partitions_after> instances of emitter "inherited_writer" on <owners> distinct owners
+    # The producer has yet to write gamma again, so the change of the partition count goes on while a
+    # key that no server has seen before begins.
+    When Kafka message is published to topic "growing_input_{{test_id}}" partition 14
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"beta" | "seq":1
+      """
     When Kafka message is published to topic "growing_input_{{test_id}}" partition 13
       """
       {"tenant":"alpha","seq":1}
@@ -588,7 +598,7 @@ Feature: Parametrizers inherit their external producers' partitions
       "tenant":"gamma" | "seq":2
       """
     And the observed broker does not receive a payload within "500ms"
-    And within "30s" DESCRIBE INGESTOR "inherited_reader" metric "messages_total" "sent" relay "events" totals 6
+    And within "30s" DESCRIBE INGESTOR "inherited_reader" metric "messages_total" "sent" relay "events" totals 7
 
     Examples:
       | cluster_size | replicas | owners | partitioning | partitions_before | partitions_after | offset_mode                                                      | reader_instances        | readers_after_growth | reader_owners |

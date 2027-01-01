@@ -26,7 +26,7 @@ use cucumber::{gherkin::Step, given, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{sync::oneshot, time::timeout};
 use nervix_test_environment::elasticsearch::{
-    ApiKey, Fixture, OpenScope, RestClient,
+    ApiKey, Fixture, OpenScope, RestClient, ScopedUser, SecretValue,
     peer::{DelayStage, FaultProxy, ProxyAction, ReplyTime},
 };
 use reqwest::{Method, StatusCode};
@@ -42,6 +42,16 @@ pub(super) struct ElasticsearchEmission {
     proxy: FaultProxy,
     reader: RestClient,
     held_bulk: Option<HeldBulk>,
+    waiting_bulk_release: Option<oneshot::Sender<()>>,
+    writer_sign_in: Option<WriterSignIn>,
+}
+
+enum WriterSignIn {
+    Password(ScopedUser),
+    Bearer {
+        writer: ScopedUser,
+        previous_token: SecretValue,
+    },
 }
 
 struct HeldBulk {
@@ -65,6 +75,8 @@ impl fmt::Debug for ElasticsearchEmission {
 
 impl ElasticsearchEmission {
     pub(super) async fn close(self) -> io::Result<()> {
+        drop(self.held_bulk);
+        drop(self.waiting_bulk_release);
         let proxy_outcome = self.proxy.close().await;
         let scope_outcome = self.scope.close().await;
         proxy_outcome.and(scope_outcome)
@@ -172,7 +184,14 @@ async fn provision_elasticsearch_target(world: &mut ScenarioWorld, kind: TargetK
     let directory = scenario_fixture_root(world)
         .await
         .join("elasticsearch-identity");
-    write_identity(directory.clone(), authority, Some(writer.clone())).await;
+    let key = writer.clone();
+    write_identity(
+        directory.clone(),
+        authority,
+        "encoded-api-key",
+        move |file| key.write_encoded(file),
+    )
+    .await;
     world
         .placeholders
         .insert("es_identity".to_owned(), directory.display().to_string());
@@ -187,25 +206,57 @@ async fn provision_elasticsearch_target(world: &mut ScenarioWorld, kind: TargetK
         proxy,
         reader,
         held_bulk: None,
+        waiting_bulk_release: None,
+        writer_sign_in: None,
     });
 }
 
-async fn write_identity(directory: PathBuf, authority: Vec<u8>, key: Option<ApiKey>) {
+#[given("an Elasticsearch read-only resource is prepared")]
+async fn given_elasticsearch_read_only_resource(world: &mut ScenarioWorld) {
+    let root = scenario_fixture_root(world).await;
+    let index = world
+        .elasticsearch_emission
+        .as_ref()
+        .assured("the scenario provisioned an Elasticsearch target");
+    let read_only = index
+        .scope
+        .scope()
+        .create_reader_api_key(&[&index.target])
+        .await
+        .assured("the fixture grants a read-only key that can read index metadata");
+    let authority = index.proxy.authority().to_vec();
+    let directory = root.join("elasticsearch-readonly-identity");
+    write_identity(
+        directory.clone(),
+        authority,
+        "encoded-api-key",
+        move |file| read_only.write_encoded(file),
+    )
+    .await;
+    world.placeholders.insert(
+        "es_readonly_identity".to_owned(),
+        directory.display().to_string(),
+    );
+}
+
+async fn write_identity(
+    directory: PathBuf,
+    authority: Vec<u8>,
+    file_name: &'static str,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()> + Send + 'static,
+) {
     crate::common::runner_offload::off_the_runner(move || -> io::Result<()> {
         std::fs::create_dir(&directory)?;
         std::fs::write(directory.join("ca.pem"), authority)?;
         let mut credentials = tempfile::NamedTempFile::new_in(&directory)?;
-        match key {
-            Some(key) => key.write_encoded(&mut credentials)?,
-            None => credentials.write_all(b"invalid fixture credential")?,
-        }
+        write(credentials.as_file_mut())?;
         credentials
-            .persist_noclobber(directory.join("encoded-api-key"))
+            .persist_noclobber(directory.join(file_name))
             .map_err(|error| error.error)?;
         Ok(())
     })
     .await
-    .assured("the temporary resource contains its CA and the planned key file");
+    .assured("the temporary resource contains its CA and the planned credential file");
 }
 
 #[when("valid and invalid Elasticsearch writer replacements are prepared")]
@@ -224,8 +275,17 @@ async fn when_elasticsearch_replacements_are_prepared(world: &mut ScenarioWorld)
     let authority = index.proxy.authority().to_vec();
     let valid = root.join("elasticsearch-valid-replacement");
     let invalid = root.join("elasticsearch-invalid-replacement");
-    write_identity(valid.clone(), authority.clone(), Some(replacement)).await;
-    write_identity(invalid.clone(), authority, None).await;
+    write_identity(
+        valid.clone(),
+        authority.clone(),
+        "encoded-api-key",
+        move |file| replacement.write_encoded(file),
+    )
+    .await;
+    write_identity(invalid.clone(), authority, "encoded-api-key", |file| {
+        file.write_all(b"invalid fixture credential")
+    })
+    .await;
     world.placeholders.insert(
         "es_valid_replacement".to_owned(),
         valid.display().to_string(),
@@ -234,6 +294,196 @@ async fn when_elasticsearch_replacements_are_prepared(world: &mut ScenarioWorld)
         "es_invalid_replacement".to_owned(),
         invalid.display().to_string(),
     );
+}
+
+#[when("another valid Elasticsearch writer replacement is prepared")]
+async fn when_second_elasticsearch_replacement_is_prepared(world: &mut ScenarioWorld) {
+    let root = scenario_fixture_root(world).await;
+    let index = world
+        .elasticsearch_emission
+        .as_ref()
+        .assured("the scenario provisioned an index");
+    let replacement = index
+        .scope
+        .scope()
+        .create_writer_api_key(&[&index.target])
+        .await
+        .assured("the second replacement keeps exactly the original writer privileges");
+    let authority = index.proxy.authority().to_vec();
+    let valid = root.join("elasticsearch-second-valid-replacement");
+    write_identity(valid.clone(), authority, "encoded-api-key", move |file| {
+        replacement.write_encoded(file)
+    })
+    .await;
+    world.placeholders.insert(
+        "es_second_valid_replacement".to_owned(),
+        valid.display().to_string(),
+    );
+}
+
+#[given(expr = "an Elasticsearch writer has mounted {word} credentials")]
+async fn given_elasticsearch_writer_credentials(world: &mut ScenarioWorld, sign_in: String) {
+    let root = scenario_fixture_root(world).await;
+    let index = world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the scenario provisioned an index");
+    let scope = index.scope.scope();
+    let writer = scope
+        .create_writer_user(&[&index.target])
+        .await
+        .assured("the writer has only its index privileges");
+    let (settings, material, writer_sign_in) = match sign_in.as_str() {
+        "password" => (
+            format!(
+                "username = '{}', password_file = '{{{{ es_identity }}}}/credential'",
+                writer.username()
+            ),
+            writer.password().clone(),
+            WriterSignIn::Password(writer),
+        ),
+        "bearer" => {
+            let token = scope
+                .issue_bearer_token(&writer)
+                .await
+                .assured("an external issuer gives the writer a token");
+            (
+                "bearer_token_file = '{{ es_identity }}/credential'".to_owned(),
+                token.clone(),
+                WriterSignIn::Bearer {
+                    writer,
+                    previous_token: token,
+                },
+            )
+        }
+        _ => panic!("the scenario must choose password or bearer credentials"),
+    };
+    let authority = index.proxy.authority().to_vec();
+    let original = root.join("elasticsearch-original-credential");
+    let invalid = root.join("elasticsearch-invalid-credential");
+    write_identity(
+        original.clone(),
+        authority.clone(),
+        "credential",
+        move |file| material.write_to(file),
+    )
+    .await;
+    write_identity(invalid.clone(), authority, "credential", |file| {
+        file.write_all(b"bad\nsecond line\n")
+    })
+    .await;
+    world
+        .placeholders
+        .insert("es_writer_settings".to_owned(), settings);
+    world.placeholders.insert(
+        "es_original_credential".to_owned(),
+        original.display().to_string(),
+    );
+    world.placeholders.insert(
+        "es_invalid_credential".to_owned(),
+        invalid.display().to_string(),
+    );
+    index.writer_sign_in = Some(writer_sign_in);
+}
+
+#[given("the Elasticsearch client starts with read-only bearer credentials")]
+async fn given_elasticsearch_reader_credential(world: &mut ScenarioWorld) {
+    let root = scenario_fixture_root(world).await;
+    let index = world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the scenario provisioned an index");
+    let scope = index.scope.scope();
+    let original = root.join("elasticsearch-original-credential");
+    let authority = index.proxy.authority().to_vec();
+    let reader = scope
+        .create_reader_user(&[&index.target])
+        .await
+        .assured("the restricted user can read and inspect the target");
+    let writer = scope
+        .create_writer_user(&[&index.target])
+        .await
+        .assured("the writer can create documents");
+    let previous_token = scope
+        .issue_bearer_token(&reader)
+        .await
+        .assured("an external issuer gives the reader a token");
+    let credential = previous_token.clone();
+    write_identity(original.clone(), authority, "credential", move |file| {
+        credential.write_to(file)
+    })
+    .await;
+    index.writer_sign_in = Some(WriterSignIn::Bearer {
+        writer,
+        previous_token,
+    });
+    world.placeholders.insert(
+        "es_writer_settings".to_owned(),
+        "bearer_token_file = '{{ es_identity }}/credential'".to_owned(),
+    );
+    world.placeholders.insert(
+        "es_original_credential".to_owned(),
+        original.display().to_string(),
+    );
+}
+
+#[when("a new Elasticsearch writer credential is prepared")]
+async fn when_new_elasticsearch_credential(world: &mut ScenarioWorld) {
+    let root = scenario_fixture_root(world).await;
+    let index = world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the scenario provisioned an index");
+    let scope = index.scope.scope();
+    let replacement = root.join("elasticsearch-replacement-credential");
+    let authority = index.proxy.authority().to_vec();
+    match index
+        .writer_sign_in
+        .as_mut()
+        .assured("the writer has a credential")
+    {
+        WriterSignIn::Password(user) => {
+            scope
+                .rotate_password(user)
+                .await
+                .assured("the operator changes the user's password");
+            let password = user.password().clone();
+            write_identity(replacement.clone(), authority, "credential", move |file| {
+                password.write_to(file)
+            })
+            .await;
+        }
+        WriterSignIn::Bearer { writer, .. } => {
+            let token = scope
+                .issue_bearer_token(writer)
+                .await
+                .assured("an external issuer makes the new writer token");
+            write_identity(replacement.clone(), authority, "credential", move |file| {
+                token.write_to(file)
+            })
+            .await;
+        }
+    }
+    world.placeholders.insert(
+        "es_new_credential".to_owned(),
+        replacement.display().to_string(),
+    );
+}
+
+#[when("the previous Elasticsearch token is revoked if used")]
+async fn when_previous_elasticsearch_token_revoked(world: &mut ScenarioWorld) {
+    let index = world
+        .elasticsearch_emission
+        .as_ref()
+        .assured("the scenario provisioned an index");
+    if let Some(WriterSignIn::Bearer { previous_token, .. }) = &index.writer_sign_in {
+        index
+            .scope
+            .scope()
+            .invalidate_bearer_token(previous_token)
+            .await
+            .assured("the former bearer token is revoked");
+    }
 }
 
 #[when("the original Elasticsearch writer key is revoked")]
@@ -366,6 +616,38 @@ async fn when_elasticsearch_rolls_over_during_bulk(world: &mut ScenarioWorld) {
         .assured("the bulk exchange is still waiting for rollover");
 }
 
+#[then(expr = "within {string} the held Elasticsearch bulk exchange is waiting")]
+async fn then_held_elasticsearch_bulk_is_waiting(world: &mut ScenarioWorld, within: String) {
+    let within = nervix_models::parse_duration_text(&within)
+        .assured("the scenario wait duration is a valid duration expression");
+    let fixture = world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the test provisioned an Elasticsearch target");
+    let held = fixture.held_bulk.take().assured("one bulk is held");
+    timeout(within, held.received)
+        .await
+        .assured("the controlled proxy reached the held point in the bulk exchange")
+        .assured("the proxy notified the test while holding the bulk exchange");
+    fixture.waiting_bulk_release = Some(held.release);
+}
+
+#[when("the held Elasticsearch bulk exchange is released")]
+async fn when_held_elasticsearch_bulk_is_released(world: &mut ScenarioWorld) {
+    let fixture = world
+        .elasticsearch_emission
+        .as_mut()
+        .assured("the test provisioned an Elasticsearch target");
+    let release = fixture
+        .waiting_bulk_release
+        .take()
+        .assured("one bulk exchange is currently held and waiting for release");
+    world.background_plexus_unblocked_at = Some(nervix_primitives::time::Instant::now());
+    release
+        .send(())
+        .assured("the controlled proxy is still waiting to release the bulk exchange");
+}
+
 #[then(regex = r"^the Elasticsearch (?:index|data stream) contains exactly these documents$")]
 async fn then_elasticsearch_documents(world: &mut ScenarioWorld, #[step] step: &Step) {
     let expected: Vec<Value> = serde_json::from_str(docstring(step))
@@ -402,6 +684,19 @@ async fn then_elasticsearch_documents(world: &mut ScenarioWorld, #[step] step: &
 
 #[then("Elasticsearch received exactly these create attempts by document ID")]
 async fn then_elasticsearch_create_attempts(world: &mut ScenarioWorld, #[step] step: &Step) {
+    expect_create_attempts(world, step, "ApiKey").await;
+}
+
+#[then(expr = "Elasticsearch received exactly these create attempts by document ID using {word}")]
+async fn then_elasticsearch_create_attempts_using(
+    world: &mut ScenarioWorld,
+    scheme: String,
+    #[step] step: &Step,
+) {
+    expect_create_attempts(world, step, &scheme).await;
+}
+
+async fn expect_create_attempts(world: &mut ScenarioWorld, step: &Step, scheme: &str) {
     let expected: BTreeMap<String, usize> = serde_json::from_str(docstring(step))
         .assured("the expected attempts map document IDs to counts");
     let fixture = world
@@ -420,7 +715,7 @@ async fn then_elasticsearch_create_attempts(world: &mut ScenarioWorld, #[step] s
         {
             continue;
         }
-        assert_eq!(request.authorization_scheme.as_deref(), Some("ApiKey"));
+        assert_eq!(request.authorization_scheme.as_deref(), Some(scheme));
         assert_eq!(
             request.content_type.as_deref(),
             Some("application/x-ndjson")

@@ -34,6 +34,7 @@ impl TestBranchPartition {
     /// `version`, the way a publication from the owner reaches this node. Returns `false` when the
     /// service has already been superseded or its table no longer stands at the revision the
     /// publication follows.
+    #[cfg(test)]
     pub(in crate::runtime) fn try_publish(
         &self,
         version: u64,
@@ -58,6 +59,7 @@ impl TestBranchPartition {
 
     /// Applies the owner's next decisions about `changes`, as one publication of version
     /// `version`, the way a publication from the owner reaches this node.
+    #[cfg(test)]
     pub(in crate::runtime) fn publish(
         &self,
         version: u64,
@@ -71,6 +73,7 @@ impl TestBranchPartition {
 
     /// Has another partition take over the branch that `key` has in `incarnation`. The owner tells
     /// this node only that the branch left, as version `version` of its table.
+    #[cfg(test)]
     pub(in crate::runtime) fn give_away(&self, version: u64, key: &BranchKey, incarnation: u64) {
         let steps = [BranchDecisionKind::Release, BranchDecisionKind::Remove];
         self.publish(version, steps.map(|step| (key.clone(), incarnation, step)));
@@ -91,6 +94,7 @@ impl TestBranchPartition {
 
     /// Replaces this node's view with the owner's complete table holding `branches` at `version`,
     /// sharing branch work counts already held by `former` (as during a partition transition).
+    #[cfg(test)]
     pub(in crate::runtime) fn replace_with_former(
         &self,
         version: u64,
@@ -106,6 +110,7 @@ impl TestBranchPartition {
 
     /// The count that rows of `key`'s branch of `incarnation` get, when they reach this node before
     /// any table that names the branch and its owner cannot be asked.
+    #[cfg(test)]
     pub(in crate::runtime) fn count_ahead(&self, key: &BranchKey, incarnation: u64) -> BranchWork {
         self.service
             .count_ahead(key, incarnation, &FormerViews::default())
@@ -115,6 +120,7 @@ impl TestBranchPartition {
     /// Places `key` in the partition this node owns, as its owner does for a first record of the
     /// key accepted at `at`, and publishes the decision to this node's view. Returns the branch's
     /// incarnation.
+    #[cfg(test)]
     pub(in crate::runtime) async fn place(&self, key: &BranchKey, at: Timestamp) -> u64 {
         let mut guard = self.service.owner.lock().await;
         let owner = guard
@@ -132,6 +138,24 @@ impl TestBranchPartition {
             );
         }
         placed.incarnation
+    }
+
+    /// Replaces this partition's service on `runtime` with a successor service that carries over
+    /// its held parts and adopts `branches` at `version`.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::runtime) fn succeed(
+        &self,
+        runtime: &Runtime,
+        version: u64,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) -> Self {
+        let next = runtime.install_test_partition_service(
+            self.service.subject.clone(),
+            None,
+            self.service.scheduled_owner.clone(),
+        );
+        next.replace(version, branches);
+        next
     }
 }
 
@@ -175,23 +199,79 @@ pub(super) fn test_table(
     version: u64,
     branches: impl IntoIterator<Item = (BranchKey, u64)>,
 ) -> BranchTable {
-    BranchTable::from_wire(
-        tenant_order(),
-        version,
-        branches
-            .into_iter()
-            .map(|(key, incarnation)| BranchTableEntryWire {
-                key: BranchKey::to_remote_key(&Some(key)),
-                incarnation,
-                standing: BranchTableStanding::Living,
-                wasm: BranchWasmStates::none(),
-            })
-            .collect(),
-    )
-    .expect("the test table holds valid keys")
+    let entries: Vec<_> = branches
+        .into_iter()
+        .map(|(key, incarnation)| BranchTableEntryWire {
+            key: BranchKey::to_remote_key(&Some(key)),
+            incarnation,
+            standing: BranchTableStanding::Living,
+            wasm: BranchWasmStates::none(),
+        })
+        .collect();
+    let order = entries
+        .first()
+        .and_then(|entry| order_of_remote_key(&entry.key))
+        .unwrap_or_else(tenant_order);
+    BranchTable::from_wire(order, version, entries).expect("the test table holds valid keys")
+}
+
+/// The branch-key order inferred from a remote test key's field names and runtime value types.
+fn order_of_remote_key(key: &nervix_models::RemoteBranchKey) -> Option<BranchKeyOrder> {
+    let raw_fields = match key {
+        nervix_models::BranchKeyFields::Unparametrized => return None,
+        nervix_models::BranchKeyFields::Direct(fields) => fields.as_ref(),
+        nervix_models::BranchKeyFields::Inherited(inherited) => inherited.fields.as_ref(),
+    };
+    if raw_fields.is_empty() {
+        return None;
+    }
+    let fields: Vec<_> = raw_fields
+        .iter()
+        .map(|field| nervix_models::SchemaField {
+            name: nervix_models::FieldName::parse(&field.name).expect("valid test field"),
+            ty: parse_as_type_of_remote_value(&field.value),
+            optional: false,
+            sensitive: false,
+        })
+        .collect();
+    Some(BranchKeyOrder::of(&fields))
+}
+
+fn parse_as_type_of_remote_value(
+    value: &nervix_models::RemoteRuntimeValue,
+) -> nervix_models::ParseAsType {
+    use nervix_models::{ParseAsType, RemoteRuntimeValue};
+    match value {
+        RemoteRuntimeValue::U8(_) => ParseAsType::U8,
+        RemoteRuntimeValue::I8(_) => ParseAsType::I8,
+        RemoteRuntimeValue::U16(_) => ParseAsType::U16,
+        RemoteRuntimeValue::I16(_) => ParseAsType::I16,
+        RemoteRuntimeValue::U32(_) => ParseAsType::U32,
+        RemoteRuntimeValue::I32(_) => ParseAsType::I32,
+        RemoteRuntimeValue::U64(_) => ParseAsType::U64,
+        RemoteRuntimeValue::I64(_) => ParseAsType::I64,
+        RemoteRuntimeValue::Bool(_) => ParseAsType::Bool,
+        RemoteRuntimeValue::String(_) => ParseAsType::String,
+        RemoteRuntimeValue::Datetime(_) => ParseAsType::Datetime,
+        RemoteRuntimeValue::F32(_) => ParseAsType::F32,
+        RemoteRuntimeValue::F64(_) => ParseAsType::F64,
+        RemoteRuntimeValue::Duration(_) => ParseAsType::Duration,
+        RemoteRuntimeValue::Decimal(decimal) => ParseAsType::Decimal(
+            nervix_models::DecimalDigits::new(
+                u64::from(decimal.precision),
+                u64::from(decimal.scale),
+            )
+            .expect("valid test decimal digits")
+            .into(),
+        ),
+        RemoteRuntimeValue::Array(_) | RemoteRuntimeValue::Vec(_) => {
+            panic!("test_table keys carry scalar fields")
+        }
+    }
 }
 
 /// The view of a node that follows `owner`'s table of `branches`, at `version`.
+#[cfg(test)]
 pub(in crate::runtime) fn test_table_view(
     owner: ClusterNodeName,
     version: u64,
@@ -200,6 +280,7 @@ pub(in crate::runtime) fn test_table_view(
     BranchTableView::following_test_table(&owners_test_table(owner, version, branches))
 }
 
+#[cfg(test)]
 impl BranchTableView {
     /// The view of a node that follows `owner`'s table of `entries`, at version 1.
     pub(in crate::runtime) fn of_test_table(
@@ -293,6 +374,7 @@ impl Runtime {
     /// Installs the service of `parametrizer`'s partition `unit` in `domain` as this node, `owner`,
     /// owns it, with an empty registry of up to 64 branches, for a test whose units follow a
     /// partition this node decides.
+    #[cfg(test)]
     pub(in crate::runtime) fn install_test_owned_branch_partition(
         &self,
         domain: &DomainName,

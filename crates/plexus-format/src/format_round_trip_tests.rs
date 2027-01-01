@@ -13,7 +13,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_arbitrary::{Arbitrary, Domain};
+use nervix_arbitrary::{Arbitrary, Domain, StatementVariant};
 use nervix_models::Statement;
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statements};
 
@@ -125,6 +125,46 @@ fn bolero_formatted_documents_keep_their_statements() {
             let Document { text, comments } = document(&mut arbitrary);
             assert_formatting_keeps_meaning(&text, &comments);
         });
+}
+
+#[test]
+fn every_generated_state_change_target_formats_and_round_trips() {
+    use std::collections::BTreeSet;
+
+    let label = |kind: nervix_models::ModelKind| format!("{kind:?}");
+    let mut seen_kinds = BTreeSet::new();
+    for seed in 0..256_u64 {
+        let mut state = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut bytes = Vec::with_capacity(512);
+        for _ in 0..512 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            bytes.push(state.to_le_bytes()[3]);
+        }
+        let mut arbitrary = Arbitrary::new(&bytes, Domain::Plexus);
+        let statement = arbitrary.statement_of(StatementVariant::ChangeState);
+        if let Statement::ChangeState(ref change) = statement {
+            seen_kinds.insert(label(change.target.model_kind()));
+        }
+        let rendered = ClientStatement::Server(statement)
+            .to_canonical_plexus()
+            .unwrap_or_else(|error| panic!("generated ChangeState must render: {error:?}"));
+        assert_formatting_keeps_meaning(&rendered, &[]);
+    }
+    let expected: BTreeSet<String> = [
+        nervix_models::ModelKind::Relay,
+        nervix_models::ModelKind::Reorderer,
+        nervix_models::ModelKind::Correlator,
+        nervix_models::ModelKind::Deduplicator,
+        nervix_models::ModelKind::WindowProcessor,
+        nervix_models::ModelKind::Inferencer,
+        nervix_models::ModelKind::WasmProcessor,
+    ]
+    .into_iter()
+    .map(label)
+    .collect();
+    assert_eq!(seen_kinds, expected);
 }
 
 /// Characters an edit inserts or substitutes: the delimiters, quotes, comment markers and line

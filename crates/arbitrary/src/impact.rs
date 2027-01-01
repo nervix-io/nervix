@@ -100,7 +100,7 @@ const EXECUTION_FAMILIES: [ModelVariant; 13] = [
 
 /// Every aspect of a Model change, in declaration order. The vocabulary declares no iterator over
 /// the aspects, so the tests below read every archived aspect back to keep this list complete.
-const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
+const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 81] = [
     ModelChangeAspect::EntityLabels,
     ModelChangeAspect::MemoryRequest,
     ModelChangeAspect::RelayCapacity,
@@ -167,6 +167,7 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::WireSchemaDefinition,
     ModelChangeAspect::CodecDefinition,
     ModelChangeAspect::ClientConfig,
+    ModelChangeAspect::ClientMountVersion,
     ModelChangeAspect::VhostHostnames,
     ModelChangeAspect::VhostTls,
     ModelChangeAspect::VhostTlsVersion,

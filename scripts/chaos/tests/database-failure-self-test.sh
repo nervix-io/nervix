@@ -2,10 +2,11 @@
 set -euo pipefail
 
 # Self-test of the database-failure scenario: its option checks, the deployment overlays that
-# isolate one database of nervix-3 on a held tmpfs volume, the verdict of its storage fault
-# (verify-database-failure.sh) over recorded observations, and the expected failure a red run on an
-# image that keeps the failed node alive records. Rendering the overlays needs the Docker CLI's
-# Compose plugin but no daemon; nothing else needs Docker or a product image.
+# isolate one database of nervix-3 on a held tmpfs volume, what it observes of the state owner's
+# durable progress, the verdict of its storage fault (verify-database-failure.sh) over recorded
+# observations, and the expected failure a red run on an image that keeps the failed node alive
+# records. Rendering the overlays needs the Docker CLI's Compose plugin but no daemon; nothing else
+# needs Docker or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -112,6 +113,61 @@ jq -e '
     and .volumes["node-3-database"].driver_opts == null
 ' "${tmp_dir}/consensus-volume.json" >/dev/null \
     || fail 'the consensus-volume overlay does not isolate the consensus database of nervix-3 alone on a held tmpfs volume'
+
+# --- What the run observes of the durable progress -------------------------------------------------
+
+# shellcheck source=wasm-state-records-controls.sh
+source "${chaos_dir}/tests/wasm-state-records-controls.sh"
+(
+    script_dir="${chaos_dir}"
+    artifact_dir="${tmp_dir}/progress"
+    fault=node-volume
+    mkdir -p "${artifact_dir}/results"
+    # shellcheck source=../stateful-scenario.sh
+    source "${chaos_dir}/stateful-scenario.sh"
+    # shellcheck source=../database-failure-scenario.sh
+    source "${chaos_dir}/database-failure-scenario.sh"
+    stateful_source_end() { printf '131\n'; }
+    stateful_group_offset() { printf '104\n'; }
+    epoch_ms() { printf '30000\n'; }
+    domain_cli_command() {
+        case "$1" in
+            'DESCRIBE WASM PROCESSOR chaos_counter;') printf 'owner: node-3\nreplicas: node-1\n' ;;
+            'SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON;')
+                cat "${saves_answer}"
+                return "${saves_status}"
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    saves_answer="${tmp_dir}/saves-answer.json"
+    # Requires the observation to hold CHECKPOINTS and how many of them the disk does not hold yet.
+    expect_checkpoints() {
+        local case_name="$1"
+        database_failure_node_progress nervix-1 "${artifact_dir}/observed" || fail "${case_name}: no observation"
+        jq -e --argjson checkpoints "$2" --argjson awaiting "$3" '
+            . == {observed_ms: 30000, source_end: 131, committed_offset: 104, owner: "node-3",
+                  checkpoints_awaiting_storage: $awaiting, checkpoints: $checkpoints}' \
+            "${artifact_dir}/observed.json" >/dev/null || fail "${case_name}: $(cat "${artifact_dir}/observed.json")"
+    }
+    saves='[{"branch_name": "alpha", "published_revision": 9, "persisted_revision": 7},
+            {"branch_name": "beta", "published_revision": 9, "persisted_revision": 9},
+            {"branch_name": "gamma"}]'
+    wasm_header_answer "${saves}" >"${saves_answer}"
+    saves_status=0
+    expect_checkpoints 'the newest save of each branch in memory and on the disk' \
+        '[{"branch": "alpha", "published_revision": 9, "persisted_revision": 7},
+          {"branch": "beta", "published_revision": 9, "persisted_revision": 9},
+          {"branch": "gamma", "published_revision": null, "persisted_revision": null}]' 1
+    # An owner that does not answer, or not for every branch, leaves the checkpoints unknown.
+    saves_status=1
+    expect_checkpoints 'an owner that refuses the read' null null
+    saves_status=0
+    wasm_header_answer "${saves}" '.continuation = "more-branches"' >"${saves_answer}"
+    expect_checkpoints 'a table that left branches unread' null null
+    wasm_header_answer "${saves}" >"${saves_answer}"
+    check_unreadable_header_tables "${saves_answer}" database_failure_node_progress nervix-1 "${artifact_dir}/observed"
+) || exit 1
 
 # --- The verdict ---------------------------------------------------------------------------------
 

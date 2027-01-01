@@ -164,12 +164,11 @@ async fn running_mixed_domain() -> (Runtime, DomainName) {
     (runtime, domain)
 }
 
-/// The consumers one relay counts for its single unit, by acknowledgement mode.
+/// The graph nodes whose readers one relay hands its batches to on this node, with how each answers.
 #[derive(Debug, PartialEq, Eq)]
-struct CountedConsumers {
+struct RegisteredReaders {
     relay: RelayName,
-    attached: usize,
-    detached: usize,
+    readers: BTreeMap<NodeRef, AckMode>,
 }
 
 /// What a domain's execution runs on this node: the parts a restore must put back.
@@ -183,7 +182,7 @@ struct RunningParts {
     placement_units: BTreeSet<NodeUnitRef>,
     relay_state_units: Vec<RelayUnitRef>,
     relay_owner_units: Vec<RelayUnitRef>,
-    consumers: Vec<CountedConsumers>,
+    readers: Vec<RegisteredReaders>,
 }
 
 fn running_parts(runtime: &Runtime, domain: &DomainName) -> RunningParts {
@@ -201,7 +200,7 @@ fn running_parts(runtime: &Runtime, domain: &DomainName) -> RunningParts {
         parametrized_entrypoints.insert(name.clone(), runtimes.len());
     }
     let published = execution.routing.published_snapshot();
-    let mut consumers = Vec::new();
+    let mut readers = Vec::new();
     for relay in [
         "incoming",
         "unique",
@@ -214,9 +213,8 @@ fn running_parts(runtime: &Runtime, domain: &DomainName) -> RunningParts {
             .relay_services
             .get(&relay)
             .assured("the fixture relay has its boundary");
-        consumers.push(CountedConsumers {
-            attached: services.counted_unit_runtime_consumers(AckMode::Attached, Unit::SINGLE),
-            detached: services.counted_unit_runtime_consumers(AckMode::Detached, Unit::SINGLE),
+        readers.push(RegisteredReaders {
+            readers: services.fanout.registered_readers(Unit::SINGLE),
             relay,
         });
     }
@@ -228,8 +226,8 @@ fn running_parts(runtime: &Runtime, domain: &DomainName) -> RunningParts {
         parametrized_entrypoints,
         placement_units: execution.placement_tasks.keys().cloned().collect(),
         relay_state_units: execution.relay_state_tasks.keys().cloned().collect(),
-        relay_owner_units: execution.relay_owner_tasks.keys().cloned().collect(),
-        consumers,
+        relay_owner_units: execution.relay_unit_owners.keys().cloned().collect(),
+        readers,
     }
 }
 

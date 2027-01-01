@@ -171,7 +171,10 @@ impl RunningNode {
             sender.clone(),
         )
         .assured("the row matches the schema of the relay");
-        let taken = incoming.enqueue_owner_batch(&batch, RETURNED).await;
+        let taken = self
+            .runtime
+            .ingest_stream_boundary_message(&self.domain, &named("incoming"), &incoming, &batch)
+            .await;
         assert!(
             taken.is_ok(),
             "the owner of a running relay takes every row"

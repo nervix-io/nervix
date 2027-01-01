@@ -730,13 +730,13 @@ impl<'graph> GraphDeclarations<'graph> {
         } = relay;
         let capacity = NonZeroU64::try_from(*buffer)
             .assured("no supported target counts further than 64 bits");
+        let parametrizer = parametrization.parametrizer();
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add(
             PlannedHoldingKind::RelayBatches { capacity },
-            HeldPer::Unit,
+            held_per(parametrizer),
             self.relay(node, name)?.written.limit(),
         );
-        let parametrizer = parametrization.parametrizer();
         if materialized_state.is_some() {
             holdings.add(
                 PlannedHoldingKind::MaterializedRow,

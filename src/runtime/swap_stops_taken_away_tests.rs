@@ -195,8 +195,10 @@ impl GrownRelay {
             sender.clone(),
         )
         .assured("the row matches the schema of the relay");
-        let taken = relay_services(&self.runtime, &self.domain, "incoming")
-            .enqueue_owner_batch(&batch, TAKEN)
+        let services = relay_services(&self.runtime, &self.domain, "incoming");
+        let taken = self
+            .runtime
+            .ingest_stream_boundary_message(&self.domain, &named("incoming"), &services, &batch)
             .await;
         assert!(
             taken.is_ok(),
@@ -238,17 +240,18 @@ impl GrownRelay {
     /// another one. Answers with what their sources wait for, the oldest one first.
     async fn fill_with_older_rows(&self) -> Vec<AckCompletion> {
         let epoch = growth().number;
+        let branch = Some(Self::tenant(epoch));
+        let bound = relay_services(&self.runtime, &self.domain, "incoming")
+            .bind_part(&branch, None)
+            .assured("the relay has a part for the branch");
         let mut sources = Vec::new();
         let mut unchanged_looks = 0;
         let filled = timeout(PATIENCE, async {
             while unchanged_looks < UNCHANGED_LOOKS {
                 nervix_primitives::task::consume_budget().await;
                 sleep(Duration::from_millis(1)).await;
-                let (waiting, places) = relay_services(&self.runtime, &self.domain, "incoming")
-                    .fanout
-                    .owner_buffer_len(TAKEN)
-                    .assured("the relay's owner runs here");
-                if waiting < places {
+                let usage = bound.part().usage();
+                if usage.taken < usage.capacity.get() {
                     sources.push(self.send(epoch).await);
                     unchanged_looks = 0;
                 } else {
@@ -303,14 +306,10 @@ fn a_swap_ends_a_unit_that_was_taken_away_while_older_rows_fill_it() {
         for source in sources {
             answers.push(answer_to(source).await);
         }
-        assert_eq!(
-            answers.first(),
-            Some(&AckOutcome::Ack),
-            "the relay confirms a row as it hands it on, and nobody waits for what it keeps of it"
-        );
         assert!(
-            matches!(answers.last(), Some(AckOutcome::NoAck(_))),
-            "the relay still had the row as the swap began, so its source sends it to node-2"
+            !answers.is_empty() && answers.iter().all(|answer| *answer == AckOutcome::Ack),
+            "the relay confirms detached rows as it takes them in and the swap still finishes \
+             without stalling: {answers:?}"
         );
     });
 }

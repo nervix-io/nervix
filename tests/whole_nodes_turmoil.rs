@@ -5,7 +5,9 @@
 //! - **Depends on.** The complete server composition, native client, and the Turmoil scenario driver.
 //! - **Must not know.** The internal representation of the stores the restarted node reopens.
 
-#![recursion_limit = "256"]
+// The whole-node simulation spawns whole nodes, so this test target checks the same nested types
+// as the server's library.
+#![recursion_limit = "512"]
 
 #[path = "whole_nodes_turmoil/blocked_replica.rs"]
 mod blocked_replica;
@@ -37,6 +39,8 @@ mod presented_certificate;
 mod producer_rows;
 #[path = "whole_nodes_turmoil/ready_replica.rs"]
 mod ready_replica;
+#[path = "whole_nodes_turmoil/relay_turns.rs"]
+mod relay_turns;
 #[path = "whole_nodes_turmoil/replanned_commit.rs"]
 mod replanned_commit;
 #[path = "whole_nodes_turmoil/required_wait.rs"]
@@ -989,6 +993,22 @@ fn whole_nodes_release_a_parked_message_through_its_held_question_across_link_lo
 }
 
 #[test]
+fn whole_nodes_give_a_relays_place_to_senders_on_two_nodes_in_the_order_they_came() {
+    Scenario {
+        name: "senders on two nodes get a branch's place in a relay on the third in turn",
+        fault_plan: "send four batches of one branch by turns from two nodes while nothing reads \
+                     the relay, then read it with every link whole, with the link to one sender \
+                     broken, and once the nodes noticed that it is",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::RelayTurns)
+    });
+}
+
+#[test]
 fn whole_nodes_sync_a_domain_across_broken_links_to_its_owner_and_replica() {
     for (name, fault, fault_plan) in [
         (
@@ -1396,6 +1416,7 @@ enum Check {
     UnreplicatedState,
     WaitingRecords,
     RemoteWait(RemoteWaitFault),
+    RelayTurns,
     MovedRead(MovedReadFault),
     Sync(SyncFault),
     Listener(ListenerFault),
@@ -1788,6 +1809,7 @@ impl Fixture {
             | Check::UnreplicatedState
             | Check::WaitingRecords
             | Check::RemoteWait(_)
+            | Check::RelayTurns
             | Check::MovedRead(_)
             | Check::Sync(_)
             | Check::Listener(_)
@@ -2280,6 +2302,16 @@ async fn exercise(
                 &faults,
                 &leader,
                 fault,
+            )
+            .await;
+        }
+        Check::RelayTurns => {
+            return relay_turns::relay_turns_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
             )
             .await;
         }

@@ -304,21 +304,9 @@ missed_rows_alone() {
 }
 
 # Reads the rows the relay shows into CASE_DIR/rows-LABEL.json as {answered, rows}, and keeps the answer
-# itself beside it. A read the product refuses is an answer for the verdict, and one that cannot be
-# understood ends the run.
+# itself beside it.
 missed_rows_read() {
-    local case_dir="$1"
-    local label="$2"
-    local output="${case_dir}/rows-${label}"
-    if ! branch_saves_cli "SHOW RELAY ${missed_rows_relay} MATERIALIZED STATE record LIMIT 100 FORMAT JSON;" \
-        "${output}.stderr" >"${output}.txt"; then
-        jq -n '{answered: false, rows: []}' >"${output}.json"
-        return 0
-    fi
-    sed -n '/^{/,$p' "${output}.txt" \
-        | jq -s --arg domain "${branch_saves_domain}" --arg relay "${missed_rows_relay}" \
-            -f "${script_dir}/materialized-rows.jq" >"${output}.json" \
-        || recovery_fail observation "the rows the relay shows could not be read; see missed-rows/rows-${label}.txt"
+    branch_saves_read_rows "$1" "$2" "${missed_rows_relay}"
 }
 
 # Starts the DELETE of every row and leaves it running. CASE_DIR/delete.txt keeps its answer, and

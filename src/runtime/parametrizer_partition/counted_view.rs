@@ -433,8 +433,9 @@ impl ParametrizerPartitionService {
     }
 
     /// Tell the counts what the partition decided, then let readers load the changed view. The
-    /// caller holds the update of the view.
-    pub(super) fn store_view(&self, changed: ChangedView) {
+    /// caller holds the update of the view and notifies relay parts via the returned step after
+    /// releasing the lock.
+    pub(super) fn store_view(&self, changed: ChangedView) -> ViewStep {
         let ChangedView { view, decisions } = changed;
         for decision in decisions {
             match decision {
@@ -442,7 +443,16 @@ impl ParametrizerPartitionService {
                 CountDecision::Removed(work) => work.let_go(self.view_generation()),
             }
         }
-        self.view.store(StdArc::new(view));
+        let previous = self.view.load_full();
+        let next = StdArc::new(view);
+        self.view.store(next.clone());
+        let sequence = self.next_relay_decision();
+        ViewStep {
+            previous,
+            next,
+            sequence,
+            should_tell: !self.is_superseded(),
+        }
     }
 
     /// Tell the count `work` that this view's table holds its branch as `standing`.
@@ -530,11 +540,12 @@ impl ParametrizerPartitionService {
         )
     )]
     pub(super) fn resume(&self, installed: Option<&Arc<Self>>) {
-        let mut parts_adopted = false;
+        let mut step = None;
         self.superseded.store(false, Ordering::Release);
         {
             let mut used = self.view_updates.0.lock();
             *used = ViewUse::Followed;
+            self.superseded.store(false, Ordering::Release);
             let view = self.view.load_full();
             for entry in view.branches.values() {
                 if let Some(installed) = installed {
@@ -550,15 +561,24 @@ impl ParametrizerPartitionService {
                 }
             }
             if let Some(installed) = installed {
+                let installed_seq = installed.relay_decisions.load(Ordering::Acquire);
+                let sequence = self.advance_relay_decision_past(installed_seq);
                 let inherited = installed.view.load_full();
                 let mut next = BranchTableView::clone(&view);
                 if next.branches.adopt_parts(&inherited.branches) {
-                    self.view.store(StdArc::new(next));
-                    parts_adopted = true;
+                    let next = StdArc::new(next);
+                    self.view.store(next.clone());
+                    step = Some(ViewStep {
+                        previous: inherited,
+                        next,
+                        sequence,
+                        should_tell: true,
+                    });
                 }
             }
         }
-        if parts_adopted {
+        if let Some(step) = step {
+            step.tell_all_relay_parts();
             self.announce_view();
         }
         self.repeat_finished_branches();

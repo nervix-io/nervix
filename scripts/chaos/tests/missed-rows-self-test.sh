@@ -405,25 +405,8 @@ STEPS
 
 # Prints the document SHOW RELAY … STATE answers with, for ROWS, each {partition, record}.
 shown() {
-    jq -n --argjson rows "$1" '
-        def column($scope; $name; $type):
-            {scope: $scope, name: $name, display_name: (if $scope == "partition" then $name else "\($scope).\($name)" end),
-             type: $type, optional: false, sensitive: false};
-        def cell($type; $value): {type: $type, value: $value};
-        {scope: "domain_node", entity: {domain: "chaos_missed_rows", kind: "Relay", name: "kept_rows"},
-         outcome: "table", table: "record",
-         columns: [column("partition"; "partition"; "U32"), column("branch"; "branch_name"; "String"),
-                   column("state"; "event_id"; "String"), column("state"; "branch_name"; "String"),
-                   column("state"; "sequence"; "I64"), column("state"; "value"; "I64"),
-                   column("state"; "ingested_at_low_watermark"; "Datetime"),
-                   column("state"; "ingested_at_high_watermark"; "Datetime")],
-         frames: (if ($rows | length) == 0 then [] else
-                  [{branch_key: null,
-                    rows: [$rows[] | [cell("u32"; .partition), cell("string"; .record.branch_name),
-                                      cell("string"; .record.event_id), cell("string"; .record.branch_name),
-                                      cell("i64"; .record.sequence), cell("i64"; .record.value),
-                                      cell("datetime"; 1), cell("datetime"; 1)]]}] end),
-         rows: ($rows | length), continuation: null}'
+    jq -n --argjson rows "$1" --arg domain chaos_missed_rows --arg relay kept_rows \
+        -f "${chaos_dir}/tests/shown-rows-fixture.jq"
 }
 # The row of every branch: the last reading it sent.
 every_row="$(jq -sc 'group_by(.record.branch_name) | map(max_by(.record.sequence))' "${tmp_dir}/produced.ndjson")"

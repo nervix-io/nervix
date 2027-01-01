@@ -32,12 +32,13 @@
 //! total at its next timeout or `nervix_flush` in a new row that carries no
 //! input, to destinations whose one field is a required `I64` named `total`.
 //! When that field is named `period_total` instead, the total covers a period
-//! of six seconds in the domain's time, which begins with the first amount: the
-//! guest keeps it through every `nervix_flush`, reports it only at the timeout
-//! that ends the period, unless it is zero, and starts the next period from
-//! zero. A restored guest goes on with the total its state holds and asks for
-//! that timeout again with its next input, because a requested timeout ends
-//! with the instance.
+//! of six seconds in the domain's time (or the positive `I64` `period_secs`
+//! input field when present), which begins with the first amount: the guest
+//! keeps it through every `nervix_flush`, reports it only at the timeout that
+//! ends the period, unless it is zero, and starts the next period from zero.
+//! The host saves requested timeouts with the branch's state and restores them
+//! with their original deadline, so a restored guest keeps its open period and
+//! does not request a new timeout on subsequent input.
 
 use std::{sync::Arc, time::Duration};
 

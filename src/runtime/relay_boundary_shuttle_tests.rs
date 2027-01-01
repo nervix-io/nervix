@@ -1,64 +1,1308 @@
-//! Model checks for relay-owner fan-out while a consumer schedule changes.
+//! Races of a relay's senders and readers with each other and with what a change makes of the relay.
 //!
 //! Layer: test harness.
-//! - **Owns.** Owner-side ACK and delivery across registration, backpressure, and dispatch fences.
-//! - **Depends on.** The production relay boundary, dispatch gate, ACK tree, and Shuttle runner.
+//! - **Owns.** What the source of a batch hears, and which readers get the batch and how often,
+//!   while readers join, leave and end, senders wait for their turn, gates close, and the relay
+//!   changes its capacity or its owner or takes nothing more.
+//! - **Depends on.** The production relay with its gates and readers, the acknowledgement tree, and
+//!   the Shuttle runner.
 //! - **Must not know.** Plexus, placement policy, or connector internals.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "the test harness creates and ends independent production owners"
+    )
+)]
 
-use std::time::Duration;
+use std::num::{NonZeroU16, NonZeroU64};
 
-use nervix_model_harness::shuttle::{check_dfs, check_interleavings, check_random};
+use nervix_model_harness::shuttle::{check_interleavings, check_spinning_interleavings};
+use nervix_models::ResolvedParametrizerPartitions;
 use nervix_primitives::{
-    sync::{oneshot, watch},
-    time::Instant,
+    sync::oneshot,
+    task::{JoinHandle, spawn, yield_now},
 };
+use nervix_relay_channel::PlacesUsage;
 use nonzero_ext::nonzero;
 
-use super::*;
+use super::{
+    relay_sending::{Entering, Entrance, NotEntered, Reached, Sender},
+    tests::fixtures::{RelayUnderTest, routed_to},
+    *,
+};
 use crate::{
-    runtime::{
-        branch_buffering::RuntimeWake,
-        processor_branch_task::ProcessorNodeCommand,
-        relay_batch::CutRelayBatch,
-        relay_interaction::{RelayInteraction, RelayInteractionEvent, RelayInteractionInput},
-        relay_owner_order::RelayOwnerHandOnOutcome,
-    },
-    runtime_ack::AckOutcome,
+    runtime::entity_gate::NodeQuiesceCounters,
+    runtime_ack::{AckCompletion, AckOutcome},
 };
 
+const JOINS: &str = "Shuttle fails an execution when a model task panics";
+
+impl RelayUnderTest {
+    /// A relay parametrized by tenant and divided into `partitions`, with one place for the branch
+    /// of each of `tenants`.
+    fn of_tenants(partitions: NonZeroU16, tenants: &[&str]) -> Self {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let parametrizer = named("by_tenant");
+        let relay = named("orders");
+        let partitioning =
+            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(partitions));
+        for unit in partitioning.units() {
+            let mut branches = Vec::new();
+            for tenant in tenants {
+                let key = string_branch_key("tenant", tenant);
+                let holder = partitioning
+                    .unit_of(&key)
+                    .expect("a resolved partitioning places every key");
+                if holder == unit {
+                    branches.push((key.expect("one string field forms a key"), 1));
+                }
+            }
+            runtime.install_test_branch_partition(
+                &domain,
+                &parametrizer,
+                unit,
+                named("node-1"),
+                branches,
+            );
+        }
+        let fanout = RelayBoundaryFanout::parametrized_with_capacity(
+            &runtime,
+            &domain,
+            &parametrizer,
+            &relay,
+            NonZeroUsize::MIN,
+        );
+        Self {
+            runtime,
+            domain,
+            relay,
+            services: test_partitioned_services_of(fanout, partitioning),
+        }
+    }
+
+    /// Registers the graph node `name` as a reader of one partition of the relay.
+    fn unit_reader(&self, name: &str, mode: AckMode, unit: Unit) -> RelayRuntimeFanIn {
+        self.services
+            .fanout
+            .register_unit_reader(&test_reader(name), mode, unit)
+    }
+}
+
+/// A batch of `key` with `value`, and what its source hears.
+fn tracked(key: Option<BranchKey>, value: i64) -> (RelayRecordBatch, AckCompletion) {
+    let (acks, completion) = AckSet::root();
+    (valued_batch(key, value, acks), completion)
+}
+
+/// Sends `batch` as a producer on a task of its own, which completes its own share once the relay
+/// took the batch, and tells whether the relay did.
+fn producer(relay: &Arc<RelayUnderTest>, batch: RelayRecordBatch) -> JoinHandle<bool> {
+    let relay = relay.clone();
+    spawn(async move {
+        let taken = relay.send(&batch).await.is_ok();
+        if taken {
+            batch.ack_success();
+        }
+        taken
+    })
+}
+
+/// Sends batches with `values` one after another on a task of its own, for no acknowledgement.
+fn producer_of(relay: &Arc<RelayUnderTest>, values: &'static [i64]) -> JoinHandle<()> {
+    let relay = relay.clone();
+    spawn(async move {
+        for value in values {
+            nervix_primitives::task::consume_budget().await;
+            relay
+                .send(&valued_batch(None, *value, AckSet::empty()))
+                .await
+                .assured("nothing ends the relay or its sender");
+        }
+    })
+}
+
+/// Takes and completes what `reader` has now, and tells the values.
+fn complete_waiting(reader: &mut RelayRuntimeFanIn) -> Vec<i64> {
+    let mut values = Vec::new();
+    while let RelayTryRecv::Batch(batch) = reader.try_recv() {
+        values.push(value_of(&batch));
+        batch.ack_success();
+    }
+    values
+}
+
+/// Takes and completes one batch after another up to the one with `last`, and tells the values.
+async fn complete_through(reader: &mut RelayRuntimeFanIn, last: i64) -> Vec<i64> {
+    let mut values = Vec::new();
+    while values.last() != Some(&last) {
+        nervix_primitives::task::consume_budget().await;
+        let batch = reader
+            .recv()
+            .await
+            .assured("the relay keeps this reader until it has its last batch");
+        values.push(value_of(&batch));
+        batch.ack_success();
+    }
+    values
+}
+
+/// The next `count` batches of `reader`, completed, as their values.
+async fn complete_next(reader: &mut RelayRuntimeFanIn, count: usize) -> Vec<i64> {
+    let mut values = Vec::with_capacity(count);
+    while values.len() < count {
+        nervix_primitives::task::consume_budget().await;
+        let batch = reader
+            .recv()
+            .await
+            .assured("the relay keeps this reader until it has every batch");
+        values.push(value_of(&batch));
+        batch.ack_success();
+    }
+    values
+}
+
+/// Those of `values` a sender sent that numbers its batches from `first` to `last`.
+fn sent_between(values: &[i64], first: i64, last: i64) -> Vec<i64> {
+    let mut sent = Vec::new();
+    for value in values {
+        if (first..=last).contains(value) {
+            sent.push(*value);
+        }
+    }
+    sent
+}
+
+/// A relay with nothing inside and nobody waiting.
+fn idle(capacity: NonZeroUsize) -> PlacesUsage {
+    PlacesUsage {
+        capacity,
+        taken: 0,
+        waiting: 0,
+    }
+}
+
+/// A drop destroys a relay together with the reader of the batch it holds. The batch is reported
+/// once, whichever of the two the drop comes to first, and its source hears that it is done.
 #[test]
 fn shuttle_drop_captures_a_consumer_departure_racing_relay_destruction() {
-    check_dfs(
-        || {
-            shuttle::future::block_on(async {
-                let held = Arc::new(RelayHeldMessages::new(
-                    &super::relay_boundary::test_held_memory(),
-                ));
-                held.capture_departures();
-                let hold =
-                    RelayHeldMessages::admit_local(&held, 3, 0).expect("the relay is active");
-                let expected = hold.first().span(3).expect("the test span fits");
-                let consumer = nervix_primitives::task::spawn(async move {
-                    hold.record_departure();
-                    drop(hold);
-                });
-                assert_eq!(held.discard(), [expected]);
-                consumer.await.expect("the consumer finishes its departure");
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+            let mut reader = relay.reader("reader", AckMode::Attached);
+            let (batch, completion) = tracked(None, 1);
+            relay
+                .send(&batch)
+                .await
+                .assured("the relay has a free place");
+            batch.ack_success();
+            drop(batch);
+
+            let held = relay.services.fanout.held_messages().clone();
+            held.capture_departures();
+            let departing = spawn(async move { reader.depart_releasing().len() });
+            let reported = held.discard();
+            assert_eq!(
+                departing.await.assured(JOINS),
+                0,
+                "the relay reports what it held, so its reader has nothing to report"
+            );
+            assert_eq!(reported.len(), 1);
+            assert_eq!(reported[0].message_count(), Some(1));
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+        });
+    });
+}
+
+/// Another node counts a batch until this one reports that it admitted it. A drain that reads this
+/// node after the report, the relay first and its reader's node next, finds the batch until the
+/// reader has finished it.
+#[test]
+fn shuttle_a_routed_batch_is_counted_before_its_admission_is_reported() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut reader = relay.reader("reader", AckMode::Attached);
+            let counters = Arc::new(NodeQuiesceCounters::default());
+            let finished = Arc::new(AtomicBool::new(false));
+            let (batch, completion) = tracked(None, 1);
+            let (reported, report) = oneshot::channel();
+            let routing = spawn({
+                let relay = relay.clone();
+                async move {
+                    let named = [routed_to("reader", AckMode::Attached)];
+                    let reached = relay.route(&batch, &named).await;
+                    reported.send(()).assured("the drain waits for the report");
+                    batch.ack_success();
+                    reached
+                }
             });
-        },
-        Some(128),
+            let reading = spawn({
+                let counters = counters.clone();
+                let finished = finished.clone();
+                async move {
+                    let (batch, work) = std::future::poll_fn(|cx| {
+                        reader.poll_recv_with_quiesce(cx, Some(&counters))
+                    })
+                    .await
+                    .assured("the relay keeps its reader");
+                    batch.ack_success();
+                    finished.store(true, Ordering::SeqCst);
+                    drop(work);
+                }
+            });
+
+            report.await.assured("the batch is admitted");
+            let in_the_relay = relay.services.fanout.outstanding_work_len();
+            let at_the_reader = counters.outstanding_work();
+            assert!(
+                in_the_relay != 0 || at_the_reader != 0 || finished.load(Ordering::SeqCst),
+                "a drain missed a batch that its sender counts no longer and nobody finished"
+            );
+            assert_eq!(routing.await.assured(JOINS), Ok(Reached::All));
+            reading.await.assured(JOINS);
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+            assert_eq!(relay.services.fanout.outstanding_work_len(), 0);
+            assert_eq!(counters.outstanding_work(), 0);
+        });
+    });
+}
+
+/// A reader joins while a sender waits for the attached reader to make room. It gets the batch that
+/// sender waits with, once, and not the one that was inside before it came, whether it reads the
+/// whole relay or one partition.
+#[test]
+fn shuttle_a_detached_consumer_joins_during_attached_backpressure() {
+    for partitions in [nonzero!(1u16), nonzero!(2u16)] {
+        for reads_every_partition in [false, true] {
+            check_interleavings(move || {
+                joins_during_attached_backpressure(partitions, reads_every_partition)
+            });
+        }
+    }
+}
+
+fn joins_during_attached_backpressure(partitions: NonZeroU16, reads_every_partition: bool) {
+    shuttle::future::block_on(async {
+        let relay = Arc::new(RelayUnderTest::of_tenants(partitions, &["acme"]));
+        let key = string_branch_key("tenant", "acme");
+        let unit = relay
+            .services
+            .unit_of(&key)
+            .assured("the relay's partitions place every key");
+        let mut attached = relay.unit_reader("attached", AckMode::Attached, unit);
+        relay
+            .send(&valued_batch(key.clone(), 1, AckSet::empty()))
+            .await
+            .assured("the branch has a free place");
+        let sender = producer(&relay, valued_batch(key, 2, AckSet::empty()));
+        let joining = spawn({
+            let relay = relay.clone();
+            async move {
+                if reads_every_partition {
+                    relay.reader("detached", AckMode::Detached)
+                } else {
+                    relay.unit_reader("detached", AckMode::Detached, unit)
+                }
+            }
+        });
+
+        let mut detached = joining.await.assured(JOINS);
+        assert_eq!(complete_through(&mut attached, 2).await, [1, 2]);
+        assert!(sender.await.assured(JOINS));
+        assert_eq!(complete_waiting(&mut detached), [2]);
+    });
+}
+
+/// A move holds one partition of a relay. What enters that partition waits for the end of the move,
+/// while the sibling's batches keep flowing and complete.
+#[test]
+fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_its_sibling_flows()
+{
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::of_tenants(nonzero!(2u16), &["eta", "acme"]));
+            let eta = string_branch_key("tenant", "eta");
+            let acme = string_branch_key("tenant", "acme");
+            let moved = Unit::partition(0);
+            let stays = Unit::partition(1);
+            assert_eq!(
+                relay.services.unit_of(&eta).assured("eta has a partition"),
+                moved
+            );
+            assert_eq!(
+                relay
+                    .services
+                    .unit_of(&acme)
+                    .assured("acme has a partition"),
+                stays
+            );
+            let mut moving = relay.unit_reader("moving", AckMode::Attached, moved);
+            let mut sibling = relay.unit_reader("sibling", AckMode::Attached, stays);
+            let (held_back, held_back_completion) = tracked(eta, 1);
+            let sender = producer(&relay, held_back);
+
+            let hold = relay.held_in(Some(moved), RelayHold::Entries).await;
+            assert!(relay.services.dispatch_is_fenced(moved));
+            assert!(!relay.services.dispatch_is_fenced(stays));
+            let (flowing, flowing_completion) = tracked(acme, 2);
+            relay
+                .send(&flowing)
+                .await
+                .assured("the move of one partition holds no other");
+            flowing.ack_success();
+            assert_eq!(complete_waiting(&mut sibling), [2]);
+            assert_eq!(flowing_completion.wait().await, AckOutcome::Ack);
+            drop(hold);
+
+            assert!(
+                sender.await.assured(JOINS),
+                "the move refuses nothing it holds back"
+            );
+            assert_eq!(complete_waiting(&mut moving), [1]);
+            assert_eq!(held_back_completion.wait().await, AckOutcome::Ack);
+        });
+    });
+}
+
+/// One tenant of each partition, found by the routing of the relays.
+fn tenant_of_each_partition(partitions: NonZeroU16) -> BTreeMap<Unit, String> {
+    let partitioning = RelayPartitioning::of_partitions(
+        nervix_models::ResolvedParametrizerPartitions::Direct(partitions),
+    );
+    let mut tenants = BTreeMap::new();
+    for candidate in 0..1024 {
+        let tenant = format!("tenant-{candidate}");
+        let unit = partitioning
+            .unit_of(&string_branch_key("tenant", &tenant))
+            .assured("the partitions place every key");
+        tenants.entry(unit).or_insert(tenant);
+        if tenants.len() == usize::from(partitions.get()) {
+            return tenants;
+        }
+    }
+    panic!("1024 keys name every one of {partitions} partitions")
+}
+
+/// The number of the batch that each partition gets.
+fn batch_of(unit: Unit) -> i64 {
+    for number in 0..4 {
+        if unit == Unit::partition(number) {
+            return i64::from(number);
+        }
+    }
+    panic!("the relay has four partitions")
+}
+
+/// Two instances of an emitter read a relay of four partitions, one instance the even ones and the
+/// other the odd ones, each through one reader for each partition. While the second instance moves,
+/// with its partitions held and its readers replaced, the first gets exactly the batches of its own
+/// partitions, and each batch of the second reaches one reader of its partition, once.
+#[test]
+fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves() {
+    const PARTITIONS: NonZeroU16 = nonzero!(4u16);
+    const INSTANCES: NonZeroU64 = nonzero!(2u64);
+    let tenants = tenant_of_each_partition(PARTITIONS);
+    check_interleavings(move || {
+        let tenants = tenants.clone();
+        shuttle::future::block_on(async move {
+            let partitions = nervix_models::ResolvedParametrizerPartitions::Direct(PARTITIONS);
+            let staying = partitions.units_served_by(0, INSTANCES);
+            let moving = partitions.units_served_by(1, INSTANCES);
+            assert_eq!(staying, [Unit::partition(0), Unit::partition(2)]);
+            assert_eq!(moving, [Unit::partition(1), Unit::partition(3)]);
+            let mut names = Vec::new();
+            for tenant in tenants.values() {
+                names.push(tenant.as_str());
+            }
+            let relay = Arc::new(RelayUnderTest::of_tenants(PARTITIONS, &names));
+            let mut readers = BTreeMap::new();
+            for unit in staying.iter().chain(&moving) {
+                readers.insert(
+                    *unit,
+                    relay.unit_reader("emitter", AckMode::Attached, *unit),
+                );
+            }
+
+            // One producer sends a batch to every partition, one after another.
+            let mut completions = Vec::new();
+            let mut batches = Vec::new();
+            for (unit, tenant) in &tenants {
+                let (batch, completion) =
+                    tracked(string_branch_key("tenant", tenant), batch_of(*unit));
+                batches.push(batch);
+                completions.push(completion);
+            }
+            let sending = spawn({
+                let relay = relay.clone();
+                async move {
+                    for batch in batches {
+                        nervix_primitives::task::consume_budget().await;
+                        relay
+                            .send(&batch)
+                            .await
+                            .assured("the move refuses nothing it holds back");
+                        batch.ack_success();
+                    }
+                }
+            });
+
+            let mut leaving = Vec::new();
+            for unit in &moving {
+                let reader = readers.remove(unit).assured("each partition has a reader");
+                leaving.push((*unit, reader));
+            }
+            let mover = spawn({
+                let relay = relay.clone();
+                async move {
+                    let mut holds = Vec::new();
+                    for (unit, _) in &leaving {
+                        nervix_primitives::task::consume_budget().await;
+                        holds.push(
+                            relay
+                                .held_in(Some(*unit), RelayHold::EntriesAndArrivals)
+                                .await,
+                        );
+                    }
+                    let mut taken = Vec::new();
+                    let mut successors = Vec::new();
+                    for (unit, mut reader) in leaving {
+                        for value in complete_waiting(&mut reader) {
+                            taken.push((unit, value));
+                        }
+                        drop(reader);
+                        relay
+                            .services
+                            .fanout
+                            .withdraw_unit_reader(&test_reader("emitter"), unit);
+                        successors
+                            .push((unit, relay.unit_reader("emitter", AckMode::Attached, unit)));
+                    }
+                    drop(holds);
+                    (taken, successors)
+                }
+            });
+
+            let (mut taken, successors) = mover.await.assured(JOINS);
+            sending.await.assured(JOINS);
+            for (unit, mut reader) in readers {
+                assert_eq!(
+                    complete_waiting(&mut reader),
+                    [batch_of(unit)],
+                    "the instance that stays gets the batches of its own partitions"
+                );
+            }
+            for (unit, mut reader) in successors {
+                for value in complete_waiting(&mut reader) {
+                    taken.push((unit, value));
+                }
+            }
+            taken.sort_unstable();
+            let mut expected = Vec::new();
+            for unit in moving {
+                expected.push((unit, batch_of(unit)));
+            }
+            assert_eq!(
+                taken, expected,
+                "each batch of the moved instance reaches one reader of its partition"
+            );
+            for completion in completions {
+                assert_eq!(completion.wait().await, AckOutcome::Ack);
+            }
+        });
+    });
+}
+
+/// A swap takes one of two attached readers off this node while a producer sends. The batch is
+/// inside before the swap holds the gates and reaches both, or it waits for the swap and reaches the
+/// one that stays. It is never refused, and its source hears that it is done either way.
+#[test]
+fn shuttle_a_send_waits_for_an_attached_consumer_move_and_is_acknowledged() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut sibling = relay.reader("sibling", AckMode::Attached);
+            let mut moving = relay.reader("moving", AckMode::Attached);
+            let (batch, completion) = tracked(None, 1);
+            let sender = producer(&relay, batch);
+            let mover = spawn({
+                let relay = relay.clone();
+                async move {
+                    let hold = relay.held(RelayHold::EntriesAndArrivals).await;
+                    let taken = complete_waiting(&mut moving);
+                    drop(moving);
+                    relay
+                        .services
+                        .fanout
+                        .withdraw_reader(&test_reader("moving"));
+                    drop(hold);
+                    taken
+                }
+            });
+
+            assert!(
+                sender.await.assured(JOINS),
+                "the move refuses nothing it holds back"
+            );
+            let taken = mover.await.assured(JOINS);
+            assert!(taken.is_empty() || taken == [1]);
+            assert_eq!(complete_waiting(&mut sibling), [1]);
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+
+            let (next, next_completion) = tracked(None, 2);
+            assert!(producer(&relay, next).await.assured(JOINS));
+            assert_eq!(complete_waiting(&mut sibling), [2]);
+            assert_eq!(next_completion.wait().await, AckOutcome::Ack);
+        });
+    });
+}
+
+/// Who brings a batch into the relay on this node.
+#[derive(Debug, Clone, Copy)]
+enum Origin {
+    /// A producer here, for whoever reads the relay.
+    Producer,
+    /// The relay's owner on another node, for the two readers its revision names here.
+    Owner,
+}
+
+/// A reader joins while a batch enters. Every reader that gets the batch has a share of its
+/// acknowledgement, so the source never hears that the batch is done when one of them failed it. A
+/// batch the owner named that reader for is not done either when the reader came too late for it.
+#[test]
+fn shuttle_a_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery() {
+    for origin in [Origin::Producer, Origin::Owner] {
+        check_interleavings(move || races_a_joining_reader(origin));
+    }
+}
+
+fn races_a_joining_reader(origin: Origin) {
+    shuttle::future::block_on(async {
+        let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+        let mut sibling = relay.reader("sibling", AckMode::Attached);
+        let (batch, completion) = tracked(None, 1);
+        let bringing = spawn({
+            let relay = relay.clone();
+            async move {
+                let reached = match origin {
+                    Origin::Producer => {
+                        relay
+                            .send(&batch)
+                            .await
+                            .assured("nothing holds or ends the relay");
+                        Reached::All
+                    }
+                    Origin::Owner => relay
+                        .route(
+                            &batch,
+                            &[
+                                routed_to("sibling", AckMode::Attached),
+                                routed_to("joining", AckMode::Attached),
+                            ],
+                        )
+                        .await
+                        .assured("one of the named readers runs here all the time"),
+                };
+                // Whoever brought the batch answers its own share by whom the batch reached.
+                match reached {
+                    Reached::All => batch.ack_success(),
+                    Reached::SomeAreMissing => {
+                        for acks in &batch.acks {
+                            acks.no_ack("a reader named for the batch does not run here");
+                        }
+                    }
+                }
+                reached
+            }
+        });
+        let joining = spawn({
+            let relay = relay.clone();
+            async move { relay.reader("joining", AckMode::Attached) }
+        });
+
+        let reached = bringing.await.assured(JOINS);
+        let mut joined = joining.await.assured(JOINS);
+        assert_eq!(complete_waiting(&mut sibling), [1]);
+        let got_the_batch = match joined.try_recv() {
+            RelayTryRecv::Batch(batch) => {
+                for acks in &batch.acks {
+                    acks.no_ack("the joining reader fails the batch it got");
+                }
+                true
+            }
+            RelayTryRecv::Empty | RelayTryRecv::Closed => false,
+        };
+        let answered = completion.wait().await;
+        if got_the_batch || reached == Reached::SomeAreMissing {
+            assert_ne!(
+                answered,
+                AckOutcome::Ack,
+                "the source heard that a batch is done which one of its readers did not process"
+            );
+        } else {
+            assert_eq!(answered, AckOutcome::Ack);
+        }
+    });
+}
+
+/// How far a swap came with the relay's reader before it failed.
+#[derive(Debug, Clone, Copy)]
+enum FailedSwap {
+    /// The previous task handled what waited for it and ended. Its registration stayed.
+    StoppedTheReader,
+    /// The previous task ended without reading what waits for it.
+    LeftABatchUnread,
+    /// The new revision did not read the relay, so the previous registration was withdrawn too.
+    WithdrewTheReader,
+}
+
+/// A producer sends while a swap replaces the relay's reader, fails and restores it. The batch is
+/// read once, by the previous reader or by the restored one, which also finds what the previous one
+/// left. The hold refuses nothing, and the source hears that the batch is done.
+#[test]
+fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once() {
+    for partitions in [nonzero!(1u16), nonzero!(2u16)] {
+        for failed in [
+            FailedSwap::StoppedTheReader,
+            FailedSwap::LeftABatchUnread,
+            FailedSwap::WithdrewTheReader,
+        ] {
+            check_interleavings(move || holds_through_a_failed_swap(partitions, failed));
+        }
+    }
+}
+
+fn holds_through_a_failed_swap(partitions: NonZeroU16, failed: FailedSwap) {
+    shuttle::future::block_on(async {
+        let relay = Arc::new(RelayUnderTest::of_tenants(partitions, &["acme"]));
+        let key = string_branch_key("tenant", "acme");
+        let unit = relay
+            .services
+            .unit_of(&key)
+            .assured("the relay's partitions place every key");
+        let mut previous = relay.unit_reader("reader", AckMode::Attached, unit);
+        let (batch, completion) = tracked(key, 1);
+        let sender = producer(&relay, batch);
+
+        let kept = relay.kept_readers();
+        let hold = relay
+            .held_in(
+                (unit != Unit::SINGLE).then_some(unit),
+                RelayHold::EntriesAndArrivals,
+            )
+            .await;
+        let read_before = match failed {
+            FailedSwap::StoppedTheReader | FailedSwap::WithdrewTheReader => {
+                complete_waiting(&mut previous).len()
+            }
+            FailedSwap::LeftABatchUnread => 0,
+        };
+        drop(previous);
+        if let FailedSwap::WithdrewTheReader = failed {
+            relay
+                .services
+                .fanout
+                .withdraw_unit_reader(&test_reader("reader"), unit);
+        }
+        let mut restored = relay.unit_reader("reader", AckMode::Attached, unit);
+        drop(kept);
+        drop(hold);
+
+        assert!(
+            sender.await.assured(JOINS),
+            "the hold refuses nothing it holds back"
+        );
+        let read_later = complete_waiting(&mut restored).len();
+        assert_eq!(
+            read_before.checked_add(read_later),
+            Some(1),
+            "the batch is read once, before the swap or after it"
+        );
+        assert_eq!(completion.wait().await, AckOutcome::Ack);
+    });
+}
+
+/// Three producers want the relay's one place, and nobody reads before the swap that holds the
+/// relay is over. The swap still gets its gates: a producer waits for its turn outside of them. All
+/// three batches then reach the reader once and are done.
+#[test]
+fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_its_turn() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            // A relay declared without CAPACITY holds one batch.
+            let relay = Arc::new(RelayUnderTest::with_places(
+                nervix_models::default_relay_buffer(),
+            ));
+            let mut reader = relay.reader("reader", AckMode::Attached);
+            let mut completions = Vec::new();
+            let mut producers = Vec::new();
+            for value in 1..=3 {
+                let (batch, completion) = tracked(None, value);
+                completions.push(completion);
+                producers.push(producer(&relay, batch));
+            }
+
+            drop(relay.held(RelayHold::EntriesAndArrivals).await);
+
+            let mut taken = complete_next(&mut reader, 3).await;
+            taken.sort_unstable();
+            assert_eq!(taken, [1, 2, 3]);
+            for producer in producers {
+                assert!(producer.await.assured(JOINS), "the swap refuses no batch");
+            }
+            for completion in completions {
+                assert_eq!(completion.wait().await, AckOutcome::Ack);
+            }
+            assert_eq!(relay.places(), idle(nervix_models::default_relay_buffer()));
+        });
+    });
+}
+
+/// A phase of an alteration closes a relay and waits for it to empty. It counts exactly what entered
+/// before it, which the reader takes while the gates stay closed. Nothing enters meanwhile, and
+/// whoever came too late is let in afterwards.
+#[test]
+fn shuttle_an_owner_delivery_counts_from_its_admission_and_waits_at_a_hold_as_its_senders_do() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut reader = relay.reader("reader", AckMode::Attached);
+            let (first, first_completion) = tracked(None, 1);
+            let (second, second_completion) = tracked(None, 2);
+            let senders = [producer(&relay, first), producer(&relay, second)];
+
+            let hold = relay.held(RelayHold::Entries).await;
+            let fanout = &relay.services.fanout;
+            let counted = fanout.outstanding_work_len();
+            let mut taken = complete_waiting(&mut reader);
+            assert_eq!(counted, taken.len());
+            yield_now().await;
+            assert_eq!(
+                fanout.outstanding_work_len(),
+                0,
+                "nothing enters the relay while the hold waits for it to empty"
+            );
+            drop(hold);
+
+            let left = 2_usize
+                .checked_sub(taken.len())
+                .assured("two producers send one batch each");
+            taken.extend(complete_next(&mut reader, left).await);
+            taken.sort_unstable();
+            assert_eq!(taken, [1, 2]);
+            for sender in senders {
+                assert!(sender.await.assured(JOINS), "the hold refuses no batch");
+            }
+            assert_eq!(first_completion.wait().await, AckOutcome::Ack);
+            assert_eq!(second_completion.wait().await, AckOutcome::Ack);
+        });
+    });
+}
+
+/// A hold that empties the relay keeps the relay's own producers out for the whole check, while the
+/// batches its owner on another node counts go on to their reader here. A swap that replaces the
+/// reader keeps those out too, for exactly as long as it holds the gates, and wakes them after it.
+#[test]
+fn shuttle_routed_batches_pass_a_hold_that_empties_the_relay_and_wait_for_a_swap() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut reader = relay.reader("reader", AckMode::Detached);
+            let emptying = relay.held(RelayHold::Entries).await;
+            let mut routing = Vec::new();
+            for values in [[11, 12], [21, 22]] {
+                let relay = relay.clone();
+                routing.push(spawn(async move {
+                    for value in values {
+                        nervix_primitives::task::consume_budget().await;
+                        let batch = valued_batch(None, value, AckSet::empty());
+                        let named = [routed_to("reader", AckMode::Detached)];
+                        assert_eq!(relay.route(&batch, &named).await, Ok(Reached::All));
+                    }
+                }));
+            }
+            let swap = spawn({
+                let relay = relay.clone();
+                async move {
+                    let hold = relay.held(RelayHold::EntriesAndArrivals).await;
+                    let admitted = relay.services.fanout.transit().admissions();
+                    yield_now().await;
+                    assert_eq!(
+                        relay.services.fanout.transit().admissions(),
+                        admitted,
+                        "nothing reaches a reader the swap is replacing"
+                    );
+                    drop(hold);
+                }
+            });
+
+            let taken = complete_next(&mut reader, 4).await;
+            assert_eq!(sent_between(&taken, 11, 12), [11, 12]);
+            assert_eq!(sent_between(&taken, 21, 22), [21, 22]);
+            for routed in routing {
+                routed.await.assured(JOINS);
+            }
+            swap.await.assured(JOINS);
+            assert!(relay.services.dispatch_is_fenced(Unit::SINGLE));
+            drop(emptying);
+        });
+    });
+}
+
+/// Three senders stand in line for the one place when a swap closes the gates at some point and the
+/// second sender gives up at another. The batches enter in the order their senders came: neither the
+/// hold nor the one that gave up costs anybody the place in line, and no place stays taken.
+#[test]
+fn shuttle_senders_keep_their_turns_through_a_hold_and_past_one_that_gives_up() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut reader = relay.reader("reader", AckMode::Detached);
+            relay
+                .send(&valued_batch(None, 0, AckSet::empty()))
+                .await
+                .assured("the relay has a free place");
+            let mut in_line = Vec::new();
+            for value in [1, 2, 3] {
+                let sender = relay.clone();
+                let mut sending = Box::pin(async move {
+                    sender
+                        .send(&valued_batch(None, value, AckSet::empty()))
+                        .await
+                        .is_ok()
+                });
+                while relay.places().waiting == in_line.len() {
+                    nervix_primitives::task::consume_budget().await;
+                    assert!(futures_util::poll!(sending.as_mut()).is_pending());
+                }
+                in_line.push(spawn(sending));
+            }
+            let third = in_line.pop().assured("three senders stand in line");
+            let second = in_line.pop().assured("three senders stand in line");
+            let first = in_line.pop().assured("three senders stand in line");
+
+            let swap = spawn({
+                let relay = relay.clone();
+                async move { drop(relay.held(RelayHold::EntriesAndArrivals).await) }
+            });
+            let giving_up = spawn(async move {
+                second.abort();
+                second.await.is_ok()
+            });
+
+            let taken = complete_through(&mut reader, 3).await;
+            swap.await.assured(JOINS);
+            let sent_before_giving_up = giving_up.await.assured(JOINS);
+            assert!(
+                taken == [0, 1, 2, 3] || (taken == [0, 1, 3] && !sent_before_giving_up),
+                "the batches entered in another order than their senders came: {taken:?}"
+            );
+            assert!(first.await.assured(JOINS));
+            assert!(third.await.assured(JOINS));
+            assert_eq!(relay.places(), idle(NonZeroUsize::MIN));
+        });
+    });
+}
+
+/// The relay's owner changes while a batch waits for its turn or for the gates. The batch is inside
+/// before the change holds the gates, or it never enters here and its sender learns of the change, so
+/// it goes to the new owner. It takes no place with it either way.
+#[test]
+fn shuttle_a_batch_is_inside_before_its_relay_changes_the_owner_or_never_enters_here() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut reader = relay.reader("reader", AckMode::Detached);
+            relay
+                .send(&valued_batch(None, 0, AckSet::empty()))
+                .await
+                .assured("the relay has a free place");
+            let entering = spawn({
+                let relay = relay.clone();
+                let route = relay
+                    .services
+                    .unit(Unit::SINGLE)
+                    .assured("an unparametrized relay is one unit")
+                    .owner_route();
+                async move {
+                    let part = relay
+                        .services
+                        .bind_part(&None, None)
+                        .assured("an unparametrized relay has one part for every batch");
+                    let entered = Entrance {
+                        runtime: &relay.runtime,
+                        domain: &relay.domain,
+                        relay: &relay.relay,
+                        part: part.part(),
+                        batch: &valued_batch(None, 1, AckSet::empty()),
+                        entering: Entering::Relay { route: &route },
+                        sender: Sender::Producer(None),
+                    }
+                    .pass(&relay.services)
+                    .await?;
+                    Ok::<_, NotEntered>(entered.reached)
+                }
+            });
+            let changing = spawn({
+                let relay = relay.clone();
+                async move {
+                    let hold = relay.held(RelayHold::EntriesAndArrivals).await;
+                    let admitted = relay.services.fanout.transit().admissions();
+                    relay.services.replace_owner_routes(
+                        &RelayOwnerRoutes::single(named("node-2")),
+                        RouteChange::Planned,
+                    );
+                    drop(hold);
+                    admitted
+                }
+            });
+
+            let mut taken = complete_next(&mut reader, 1).await;
+            let entered = entering.await.assured(JOINS);
+            let admitted_before = changing.await.assured(JOINS);
+            taken.extend(complete_waiting(&mut reader));
+            match entered {
+                Ok(reached) => {
+                    assert_eq!(reached, Reached::All);
+                    assert_eq!(taken, [0, 1]);
+                    assert_eq!(admitted_before, 2);
+                }
+                Err(refused) => {
+                    assert_eq!(refused, NotEntered::RouteChanged);
+                    assert_eq!(taken, [0]);
+                    assert_eq!(admitted_before, 1);
+                }
+            }
+            assert_eq!(relay.places(), idle(NonZeroUsize::MIN));
+        });
+    });
+}
+
+/// A relay gets a smaller capacity while it is full and two producers wait. What it holds is read
+/// first and in its order, each producer's batches follow in theirs, and no producer is forgotten.
+#[test]
+fn shuttle_a_smaller_capacity_keeps_what_the_relay_holds_and_still_wakes_its_senders() {
+    const HELD: [i64; 3] = [1, 2, 3];
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(nonzero!(3usize)));
+            let mut reader = relay.reader("reader", AckMode::Detached);
+            for value in HELD {
+                relay
+                    .send(&valued_batch(None, value, AckSet::empty()))
+                    .await
+                    .assured("the relay has a place for each of these");
+            }
+            let first = producer_of(&relay, &[11, 12]);
+            let second = producer_of(&relay, &[21, 22]);
+            let shrinking = spawn({
+                let relay = relay.clone();
+                async move { relay.services.fanout.set_capacity(NonZeroUsize::MIN) }
+            });
+
+            let mut taken = Vec::new();
+            while taken.len() < 7 {
+                nervix_primitives::task::consume_budget().await;
+                assert!(relay.places().taken <= HELD.len());
+                taken.extend(complete_next(&mut reader, 1).await);
+            }
+            first.await.assured(JOINS);
+            second.await.assured(JOINS);
+            shrinking.await.assured(JOINS);
+            assert_eq!(taken[..HELD.len()], HELD);
+            assert_eq!(sent_between(&taken, 11, 12), [11, 12]);
+            assert_eq!(sent_between(&taken, 21, 22), [21, 22]);
+            assert_eq!(relay.places(), idle(NonZeroUsize::MIN));
+        });
+    });
+}
+
+/// Senders wait for the slowest reader, and only as long as it is there. One reader never reads, and
+/// a swap withdraws it at some point, which fails the batch it had and lets the next one in. Another
+/// joins at some point and gets, in order, every batch sent after that.
+#[test]
+fn shuttle_senders_wait_for_the_slowest_reader_and_never_for_one_that_left() {
+    const LAST: i64 = 3;
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut readers = Vec::new();
+            for name in ["first", "second"] {
+                readers.push(relay.reader(name, AckMode::Attached));
+            }
+            let lagging = relay.reader("lagging", AckMode::Attached);
+            let (failed, failed_completion) = tracked(None, 0);
+            relay
+                .send(&failed)
+                .await
+                .assured("the relay has a free place");
+            failed.ack_success();
+
+            let sender = producer_of(&relay, &[1, 2]);
+            let leaving = spawn({
+                let relay = relay.clone();
+                async move {
+                    let swap = relay.held(RelayHold::EntriesAndArrivals).await;
+                    relay
+                        .services
+                        .fanout
+                        .withdraw_reader(&test_reader("lagging"));
+                    drop(lagging);
+                    drop(swap);
+                }
+            });
+            let mut reading = Vec::new();
+            for mut reader in readers {
+                reading.push(spawn(
+                    async move { complete_through(&mut reader, LAST).await },
+                ));
+            }
+            let (joined, has_joined) = oneshot::channel();
+            let late = spawn({
+                let relay = relay.clone();
+                async move {
+                    let mut reader = relay.reader("late", AckMode::Attached);
+                    joined
+                        .send(())
+                        .assured("the last batch waits for this reader");
+                    complete_through(&mut reader, LAST).await
+                }
+            });
+
+            sender.await.assured(JOINS);
+            leaving.await.assured(JOINS);
+            has_joined.await.assured("the late reader joins");
+            let (last, last_completion) = tracked(None, LAST);
+            assert!(producer(&relay, last).await.assured(JOINS));
+            for reader in reading {
+                assert_eq!(reader.await.assured(JOINS), [0, 1, 2, LAST]);
+            }
+            let late = late.await.assured(JOINS);
+            assert!(
+                [1, 2, LAST].ends_with(&late),
+                "the late reader got other batches than those sent after it joined: {late:?}"
+            );
+            assert_ne!(
+                failed_completion.wait().await,
+                AckOutcome::Ack,
+                "a reader left without the batch it was given"
+            );
+            assert_eq!(last_completion.wait().await, AckOutcome::Ack);
+            assert_eq!(relay.places(), idle(NonZeroUsize::MIN));
+        });
+    });
+}
+
+/// Both readers of a full relay leave without reading while a producer waits, and another reader
+/// joins. The waiting batch enters once both are gone, and reaches the new reader once or nobody.
+/// Each source hears one answer.
+#[test]
+fn shuttle_a_sender_gets_its_turn_once_every_reader_of_a_full_relay_left() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut readers = Vec::new();
+            for name in ["first", "second"] {
+                readers.push((name, relay.reader(name, AckMode::Attached)));
+            }
+            let (failed, failed_completion) = tracked(None, 0);
+            relay
+                .send(&failed)
+                .await
+                .assured("the relay has a free place");
+            failed.ack_success();
+            let (batch, completion) = tracked(None, 1);
+            let sender = producer(&relay, batch);
+            let mut leaving = Vec::new();
+            for (name, reader) in readers {
+                let relay = relay.clone();
+                leaving.push(spawn(async move {
+                    relay.services.fanout.withdraw_reader(&test_reader(name));
+                    drop(reader);
+                }));
+            }
+            let joining = spawn({
+                let relay = relay.clone();
+                async move { relay.reader("late", AckMode::Attached) }
+            });
+
+            assert!(sender.await.assured(JOINS));
+            for left in leaving {
+                left.await.assured(JOINS);
+            }
+            let mut late = joining.await.assured(JOINS);
+            let taken = complete_waiting(&mut late);
+            assert!(taken.is_empty() || taken == [1]);
+            assert_ne!(failed_completion.wait().await, AckOutcome::Ack);
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+            assert_eq!(relay.places(), idle(NonZeroUsize::MIN));
+        });
+    });
+}
+
+/// A reader's task ends with a batch unread, and nobody reads after it. Of two producers that send
+/// meanwhile, one may find room and the other waits for it. Each source hears that its batch was not
+/// processed, whether or not the relay had taken it, and no producer waits for a reader that will
+/// not come.
+#[test]
+fn shuttle_a_reader_that_ends_holds_back_no_sender_and_its_batches_are_refused() {
+    const PLACES: NonZeroUsize = nonzero!(2usize);
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(PLACES));
+            let ending = relay.reader("ending", AckMode::Attached);
+            let (left, left_completion) = tracked(None, 1);
+            relay
+                .send(&left)
+                .await
+                .assured("the relay has a free place");
+            left.ack_success();
+            let mut sources = vec![left_completion];
+            let mut senders = Vec::new();
+            for value in [2, 3] {
+                let (batch, completion) = tracked(None, value);
+                senders.push(producer(&relay, batch));
+                sources.push(completion);
+            }
+            let end = spawn(async move { drop(ending) });
+
+            for sender in senders {
+                sender.await.assured(JOINS);
+            }
+            end.await.assured(JOINS);
+            for source in sources {
+                assert!(matches!(source.wait().await, AckOutcome::NoAck(_)));
+            }
+            assert_eq!(relay.places(), idle(PLACES));
+        });
+    });
+}
+
+/// A reader's task ends with a batch unread just as the one that replaces it registers, and nothing
+/// else holds the registration in between. The new task reads that batch, or its source hears that
+/// it was not processed. Later batches reach the new task either way.
+#[test]
+fn shuttle_a_reader_that_registers_as_the_one_before_it_ends_reads_on_or_starts_afresh() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let ending = relay.reader("reader", AckMode::Attached);
+            let (left, left_completion) = tracked(None, 1);
+            relay
+                .send(&left)
+                .await
+                .assured("the relay has a free place");
+            left.ack_success();
+            let end = spawn(async move { drop(ending) });
+            let joining = spawn({
+                let relay = relay.clone();
+                async move { relay.reader("reader", AckMode::Attached) }
+            });
+            end.await.assured(JOINS);
+            let mut successor = joining.await.assured(JOINS);
+
+            let (next, next_completion) = tracked(None, 2);
+            let sender = producer(&relay, next);
+            let read = complete_through(&mut successor, 2).await;
+            assert!(sender.await.assured(JOINS));
+            let reads_on = left_completion.wait().await == AckOutcome::Ack;
+            let expected: &[i64] = if reads_on { &[1, 2] } else { &[2] };
+            assert_eq!(read, expected);
+            assert_eq!(next_completion.wait().await, AckOutcome::Ack);
+            assert_eq!(relay.places(), idle(NonZeroUsize::MIN));
+        });
+    });
+}
+
+/// Lets a producer send a batch of `key` while a relay takes nothing more from some point on, as at
+/// its domain's teardown. The relay's reader looks once after that point, as a task does that ends.
+fn stop_taking_beside_a_sender(relay: fn() -> RelayUnderTest, key: fn() -> Option<BranchKey>) {
+    check_interleavings(move || {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(relay());
+            let mut reader = relay.reader("reader", AckMode::Attached);
+            let (batch, completion) = tracked(key(), 1);
+            let sender = producer(&relay, batch);
+            relay.services.stop_taking();
+            let read = complete_waiting(&mut reader);
+
+            let taken = sender.await.assured(JOINS);
+            let expected: &[i64] = if taken { &[1] } else { &[] };
+            assert_eq!(read, expected);
+            assert_eq!(completion.wait().await == AckOutcome::Ack, taken);
+        });
+    });
+}
+
+/// Once a relay takes nothing more, its readers have every batch it took, so a reader that looks
+/// once more and ends misses none. That holds for a branch that nothing used before as well.
+#[test]
+fn shuttle_a_relay_that_stops_taking_leaves_every_batch_it_took_to_its_readers() {
+    stop_taking_beside_a_sender(|| RelayUnderTest::with_places(NonZeroUsize::MIN), || None);
+    stop_taking_beside_a_sender(
+        || RelayUnderTest::of_tenants(nonzero!(1u16), &["acme"]),
+        || string_branch_key("tenant", "acme"),
     );
 }
 
-/// A DROP reads what its relay holds while the relay's owner cuts a batch in two and lets go of the
-/// rows that went first. Whichever holds the DROP finds, together they name every message of the
-/// batch once: all of them, or the later rows alone once the first ones are gone. A half cut after
-/// the DROP is held no more.
+/// A drop destroys one of two readers while a producer waits for the place that reader holds. Its
+/// batches are done with it, each once: those it had are given back to the drop, and the next one
+/// is given back as well or never reached it. The reader that stays gets every batch.
+#[test]
+fn shuttle_a_dropped_reader_racing_a_send_releases_each_share_once() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut staying = relay.reader("staying", AckMode::Attached);
+            let mut departing = relay.reader("departing", AckMode::Attached);
+            let (first, first_completion) = tracked(None, 1);
+            relay
+                .send(&first)
+                .await
+                .assured("the relay has a free place");
+            first.ack_success();
+            assert_eq!(complete_waiting(&mut staying), [1]);
+
+            let (second, second_completion) = tracked(None, 2);
+            let sender = producer(&relay, second);
+            let dropping = spawn({
+                let relay = relay.clone();
+                async move {
+                    let mut given_back = Vec::new();
+                    for batch in departing.depart_releasing() {
+                        given_back.push(value_of(&batch));
+                        batch.ack_success();
+                    }
+                    relay
+                        .services
+                        .fanout
+                        .withdraw_dropped_reader(&test_reader("departing"));
+                    given_back
+                }
+            });
+
+            assert!(sender.await.assured(JOINS));
+            let given_back = dropping.await.assured(JOINS);
+            assert!(given_back == [1] || given_back == [1, 2]);
+            assert_eq!(complete_waiting(&mut staying), [2]);
+            assert_eq!(first_completion.wait().await, AckOutcome::Ack);
+            assert_eq!(second_completion.wait().await, AckOutcome::Ack);
+            assert_eq!(relay.places(), idle(NonZeroUsize::MIN));
+        });
+    });
+}
+
+/// A DROP reads what its relay holds while the relay cuts a batch in two and lets go of the rows
+/// that went first. Whichever holds the DROP finds, together they name every message of the batch
+/// once: all of them, or the later rows alone once the first ones are gone. A half cut after the
+/// DROP is held no more.
 #[test]
 fn shuttle_a_drop_racing_a_cut_batch_counts_each_message_once() {
     check_interleavings(|| {
@@ -76,8 +1320,8 @@ fn shuttle_a_drop_racing_a_cut_batch_counts_each_message_once() {
                 .and_then(|second| second.span(2))
                 .expect("the test span fits");
             batch.relay_hold = Some(hold);
-            let cutting = nervix_primitives::task::spawn(async move {
-                let CutRelayBatch { first, rest } = batch.cut_after(1);
+            let cutting = spawn(async move {
+                let crate::runtime::relay_batch::CutRelayBatch { first, rest } = batch.cut_after(1);
                 drop(first);
                 rest
             });
@@ -86,1360 +1330,112 @@ fn shuttle_a_drop_racing_a_cut_batch_counts_each_message_once() {
                 discarded == [all] || discarded == [rest],
                 "the drop finds each message once: {discarded:?}"
             );
-            let rest = cutting.await.expect("the owner cuts its batch");
+            let rest = cutting.await.expect("the cutting task joins");
             assert_eq!(rest.message_count(), 2);
             assert!(held.discard().is_empty(), "nothing is held after the drop");
         });
     });
 }
 
-#[test]
-fn shuttle_a_routed_batch_is_counted_before_its_admission_is_reported() {
-    check_dfs(
-        || {
-            shuttle::future::block_on(async {
-                let services = test_relay_boundary_services();
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-                let (root, completion) = AckSet::root();
-                let mut batch = quiesce_test_batch();
-                batch.acks = vec![root].into();
-                let (admitted_tx, admitted_rx) = oneshot::channel();
-                let (release_tx, release_rx) = oneshot::channel();
-                let receiving = services.clone();
-                let routing = nervix_primitives::task::spawn(async move {
-                    let dispatch = receiving.inject_remote_message(Unit::SINGLE, &mut batch);
-                    admitted_tx.send(()).expect("the drain observes admission");
-                    release_rx
-                        .await
-                        .expect("the admission response is released");
-                    dispatch
-                        .await
-                        .expect("the attached consumer accepts the batch");
-                });
-
-                admitted_rx.await.expect("the receiver reports admission");
-                assert_eq!(
-                    services.fanout.transit().held(),
-                    1,
-                    "a drain sees the admitted batch before its dispatch future is polled"
-                );
-                release_tx
-                    .send(())
-                    .expect("the receiver awaits the response");
-                routing.await.expect("routing finishes");
-                assert_eq!(services.fanout.transit().held(), 0);
-                let mut completion = std::pin::pin!(completion.wait());
-                assert!(futures_util::poll!(&mut completion).is_pending());
-                consumer
-                    .recv()
-                    .await
-                    .expect("the consumer receives the batch")
-                    .ack_success();
-                assert_eq!(completion.await, AckOutcome::Ack);
-                services.remove_local_runtime_consumer(AckMode::Attached);
-
-                let mut batch = quiesce_test_batch();
-                let cancelled = services.inject_remote_message(Unit::SINGLE, &mut batch);
-                assert_eq!(services.fanout.transit().held(), 1);
-                drop(cancelled);
-                assert_eq!(services.fanout.transit().held(), 0);
-            });
-        },
-        Some(128),
-    );
-}
-
-#[test]
-fn shuttle_a_detached_consumer_joins_during_attached_backpressure() {
-    check_dfs(
-        || {
-            shuttle::future::block_on(async {
-                let partitioned = RelayPartitioning::of_partitions(
-                    nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(2u16)),
-                );
-                for partitioning in [RelayPartitioning::Whole, partitioned] {
-                    nervix_primitives::task::consume_budget().await;
-                    for common in [false, true] {
-                        nervix_primitives::task::consume_budget().await;
-                        let fanout = match partitioning {
-                            RelayPartitioning::Whole => {
-                                RelayBoundaryFanout::direct_with_capacity(nonzero!(1usize))
-                            }
-                            RelayPartitioning::Partitioned(_) => {
-                                RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize))
-                            }
-                            RelayPartitioning::AwaitingTopology => {
-                                panic!("the model selects whole or resolved direct partitions")
-                            }
-                        };
-                        let services = Arc::new(RelayBoundaryServices::new(
-                            fanout,
-                            0,
-                            0,
-                            Vec::new(),
-                            None,
-                            partitioning,
-                            Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                        ));
-                        let mut batch = quiesce_test_batch();
-                        batch.key = string_branch_key("tenant", "acme");
-                        let unit = partitioning
-                            .unit_of(&batch.key)
-                            .assured("the concrete key names its relay unit");
-                        let mut attached =
-                            services.add_local_unit_runtime_consumer(AckMode::Attached, unit);
-                        services
-                            .dispatch_local_runtime_consumers(unit, &batch)
-                            .await
-                            .assured("the initial delivery fills the attached queue");
-                        let publishing = services.clone();
-                        let owner = nervix_primitives::task::spawn(async move {
-                            publishing
-                                .dispatch_local_runtime_consumers(unit, &batch)
-                                .await
-                        });
-                        let registering = services.clone();
-                        let joining = nervix_primitives::task::spawn(async move {
-                            if common {
-                                registering.add_local_runtime_consumer(AckMode::Detached)
-                            } else {
-                                registering.add_local_unit_runtime_consumer(AckMode::Detached, unit)
-                            }
-                        });
-                        // Registration finishes before the attached queue is freed. The owner may
-                        // have started its attached publication before or after that registration.
-                        let mut detached = joining.await.assured("the detached consumer registers");
-                        assert!(matches!(attached.try_recv(), RelayTryRecv::Batch(_)));
-                        owner
-                            .await
-                            .assured("the publishing task finishes")
-                            .assured("the attached queue returned its admission");
-                        assert!(matches!(attached.try_recv(), RelayTryRecv::Batch(_)));
-                        assert!(
-                            matches!(detached.try_recv(), RelayTryRecv::Batch(_)),
-                            "a detached consumer registered before attached admission completes \
-                             receives that publication exactly once"
-                        );
-                        assert!(matches!(detached.try_recv(), RelayTryRecv::Empty));
-                    }
-                }
-            });
-        },
-        Some(128),
-    );
-}
-
-#[test]
-fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_its_sibling_flows()
-{
-    check_dfs(
-        || {
-            shuttle::future::block_on(async {
-                let partitioning = RelayPartitioning::of_partitions(
-                    nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(2u16)),
-                );
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize)),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    partitioning,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let first = Unit::partition(0);
-                let second = Unit::partition(1);
-                let mut moving = services.add_local_unit_runtime_consumer(AckMode::Attached, first);
-                let mut sibling =
-                    services.add_local_unit_runtime_consumer(AckMode::Attached, second);
-                let mut before = quiesce_test_batch();
-                before.key = string_branch_key("tenant", "eta");
-                assert_eq!(
-                    services
-                        .unit_of(&before.key)
-                        .assured("the key names a declared partition"),
-                    first
-                );
-                let (root, first_completion) = AckSet::root();
-                before.acks = vec![root].into();
-                let first_services = services.clone();
-                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
-                let owner = nervix_primitives::task::spawn(async move {
-                    first_services
-                        .fanout_owner_batch(
-                            &domain("default"),
-                            &named("orders"),
-                            first,
-                            &before,
-                            &ConfiguredFaultInjection::default(),
-                            &orders,
-                        )
-                        .await
-                });
-                let (held, is_held) = oneshot::channel();
-                let (release, may_release) = oneshot::channel();
-                let moving_services = services.clone();
-                let handoff = nervix_primitives::task::spawn(async move {
-                    let gate = moving_services
-                        .fanout
-                        .unit_dispatch_gate(first)
-                        .assured("a partition has a dispatch gate");
-                    let mut lease = RelayDispatchGateLease::engage(
-                        gate.clone(),
-                        Instant::now() + Duration::from_secs(86_400),
-                        "move partition zero",
-                    );
-                    assert!(lease.wait_quiescent().await);
-                    assert!(moving_services.dispatch_is_fenced(first));
-                    assert!(!moving_services.dispatch_is_fenced(second));
-                    // The parts that stop here may still read the state, until it changes hands.
-                    assert!(!moving_services.holds_state_reads(first));
-                    let state = RelayDispatchGateLease::engage_state_reads(
-                        gate,
-                        "move the state of partition zero",
-                    );
-                    assert!(moving_services.holds_state_reads(first));
-                    assert!(!moving_services.holds_state_reads(second));
-                    held.send(())
-                        .assured("the sibling waits for the selected partition fence");
-                    may_release
-                        .await
-                        .assured("the sibling releases the hold after delivery");
-                    drop(state);
-                    drop(lease);
-                });
-                is_held
-                    .await
-                    .assured("the handoff publishes its selected unit fence");
-                let mut after = quiesce_test_batch();
-                after.key = string_branch_key("tenant", "acme");
-                assert_eq!(
-                    services
-                        .unit_of(&after.key)
-                        .assured("the sibling key names its partition"),
-                    second
-                );
-                let (root, completion) = AckSet::root();
-                after.acks = vec![root].into();
-                services
-                    .fanout_owner_batch(
-                        &domain("default"),
-                        &named("orders"),
-                        second,
-                        &after,
-                        &ConfiguredFaultInjection::default(),
-                        &watch::channel(RelayOwnerOrder::Serve).1,
-                    )
-                    .await
-                    .assured("the sibling is never fenced by the moving partition");
-                let RelayTryRecv::Batch(delivered) = sibling.try_recv() else {
-                    panic!("the sibling receives its batch while the other unit is held");
-                };
-                assert_eq!(delivered.key, after.key);
-                delivered.ack_success();
-                assert_eq!(completion.wait().await, AckOutcome::Ack);
-                release
-                    .send(())
-                    .assured("the selected partition is held until sibling completion");
-                handoff.await.assured("the handoff releases its own gate");
-                let result = owner
-                    .await
-                    .assured("the first owner finishes its admitted attempt");
-                let received = match moving.try_recv() {
-                    RelayTryRecv::Batch(delivered) => {
-                        assert_eq!(delivered.key, string_branch_key("tenant", "eta"));
-                        delivered.ack_success();
-                        true
-                    }
-                    RelayTryRecv::Empty | RelayTryRecv::Closed => false,
-                };
-                // The held partition's batch waits for the hold instead of being refused: it is
-                // delivered before the fence or after the release, and acknowledged either way.
-                assert!(received && result.is_ok());
-                assert_eq!(first_completion.wait().await, AckOutcome::Ack);
-            });
-        },
-        Some(128),
-    );
-}
-
-/// One key of each partition of the relay `services` serve, found by the relay's own routing.
-fn keys_by_partition(
-    services: &RelayBoundaryServices,
-    partitions: u32,
-) -> std::collections::BTreeMap<Unit, Option<BranchKey>> {
-    let mut keys = std::collections::BTreeMap::new();
-    for candidate in 0..1024 {
-        let key = string_branch_key("tenant", &format!("tenant-{candidate}"));
-        let unit = services
-            .unit_of(&key)
-            .assured("a concrete key names a declared partition");
-        keys.entry(unit).or_insert(key);
-        if keys.len() == usize::try_from(partitions).assured("the fixture count fits usize") {
-            return keys;
-        }
-    }
-    panic!("1024 keys name every one of {partitions} partitions")
-}
-
-/// The batch a consumer received, acknowledged, or `None` when it received nothing.
-fn received_key(consumer: &mut RelayRuntimeFanIn) -> Option<Option<BranchKey>> {
-    match consumer.try_recv() {
-        RelayTryRecv::Batch(delivered) => {
-            let key = delivered.key.clone();
-            delivered.ack_success();
-            Some(key)
-        }
-        RelayTryRecv::Empty | RelayTryRecv::Closed => None,
-    }
-}
-
-/// The two instances of an emitter with `INSTANCES 2` read a relay of four partitions through one
-/// consumer of each partition they serve: instance 0 partitions 0 and 2, instance 1 partitions 1
-/// and 3. While instance 1 moves (its partitions fenced, its consumers removed and their
-/// successors registered), instance 0 receives exactly its own partitions' batches, and each batch
-/// of instance 1 reaches the consumer of its own partition at most once or ends unacknowledged.
-#[test]
-fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves() {
-    check_dfs(
-        || {
-            shuttle::future::block_on(async {
-                let partitions =
-                    nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(4u16));
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize)),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::of_partitions(partitions),
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let instances = nonzero!(2u64);
-                let staying = partitions.units_served_by(0, instances);
-                let moving = partitions.units_served_by(1, instances);
-                assert_eq!(staying, [Unit::partition(0), Unit::partition(2)]);
-                assert_eq!(moving, [Unit::partition(1), Unit::partition(3)]);
-                let keys = keys_by_partition(&services, 4);
-                let mut staying_consumers = Vec::new();
-                for unit in &staying {
-                    staying_consumers
-                        .push(services.add_local_unit_runtime_consumer(AckMode::Attached, *unit));
-                }
-                let mut moving_consumers = Vec::new();
-                for unit in &moving {
-                    moving_consumers
-                        .push(services.add_local_unit_runtime_consumer(AckMode::Attached, *unit));
-                }
-
-                // The relay owner publishes one batch to every partition, in partition order.
-                let mut completions = Vec::new();
-                let mut batches = Vec::new();
-                for (unit, key) in &keys {
-                    let mut batch = quiesce_test_batch();
-                    batch.key = key.clone();
-                    let (root, completion) = AckSet::root();
-                    batch.acks = vec![root].into();
-                    completions.push((*unit, completion));
-                    batches.push((*unit, batch));
-                }
-                let owner_services = services.clone();
-                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
-                let owner = nervix_primitives::task::spawn(async move {
-                    let mut results = Vec::new();
-                    for (unit, batch) in batches {
-                        let result = owner_services
-                            .fanout_owner_batch(
-                                &domain("default"),
-                                &named("orders"),
-                                unit,
-                                &batch,
-                                &ConfiguredFaultInjection::default(),
-                                &orders,
-                            )
-                            .await;
-                        results.push((unit, result.is_ok()));
-                    }
-                    results
-                });
-
-                // Instance 1 moves: each of its partitions is fenced until its consumer is
-                // replaced, and what the old consumer already took is handed over first.
-                let moving_services = services.clone();
-                let moving_units = moving.clone();
-                let mover = nervix_primitives::task::spawn(async move {
-                    let mut leases = Vec::new();
-                    for unit in &moving_units {
-                        let gate = moving_services
-                            .fanout
-                            .unit_dispatch_gate(*unit)
-                            .assured("a partition has a dispatch gate");
-                        let mut lease = RelayDispatchGateLease::engage(
-                            gate,
-                            Instant::now() + Duration::from_secs(86_400),
-                            "move an emitter instance",
-                        );
-                        assert!(lease.wait_quiescent().await);
-                        leases.push(lease);
-                    }
-                    let mut handed_over = Vec::new();
-                    for (unit, mut consumer) in moving_units.iter().zip(moving_consumers) {
-                        if let Some(key) = received_key(&mut consumer) {
-                            handed_over.push((*unit, key));
-                        }
-                        drop(consumer);
-                        moving_services
-                            .remove_local_unit_runtime_consumer(AckMode::Attached, *unit);
-                    }
-                    let mut successors = Vec::new();
-                    for unit in &moving_units {
-                        successors.push(
-                            moving_services
-                                .add_local_unit_runtime_consumer(AckMode::Attached, *unit),
-                        );
-                    }
-                    drop(leases);
-                    (handed_over, successors)
-                });
-
-                let (handed_over, mut successors) =
-                    mover.await.assured("the moving instance finishes its move");
-                let published = owner.await.assured("the relay owner finishes publishing");
-                for (unit, mut consumer) in staying.iter().zip(staying_consumers) {
-                    let key = received_key(&mut consumer);
-                    assert_eq!(
-                        key.as_ref(),
-                        Some(&keys[unit]),
-                        "instance 0 receives the batch of its partition {unit:?}"
-                    );
-                    assert!(
-                        received_key(&mut consumer).is_none(),
-                        "instance 0 receives nothing but its own partitions' batches"
-                    );
-                }
-                let mut delivered_moving = handed_over;
-                for (unit, consumer) in moving.iter().zip(successors.iter_mut()) {
-                    if let Some(key) = received_key(consumer) {
-                        delivered_moving.push((*unit, key));
-                    }
-                }
-                for (unit, key) in &delivered_moving {
-                    assert!(moving.contains(unit));
-                    assert_eq!(
-                        key, &keys[unit],
-                        "a moved partition receives only its own batch"
-                    );
-                }
-                for (unit, completion) in completions {
-                    let outcome = completion.wait().await;
-                    let deliveries = delivered_moving
-                        .iter()
-                        .filter(|(delivered, _)| *delivered == unit)
-                        .count();
-                    if staying.contains(&unit) {
-                        assert_eq!(outcome, AckOutcome::Ack);
-                        continue;
-                    }
-                    // The move holds the partition's batch back rather than refusing it, so it
-                    // reaches the old consumer before the fence or the successor after it.
-                    assert_eq!(
-                        deliveries, 1,
-                        "a moved partition's batch is delivered exactly once"
-                    );
-                    let admitted = published
-                        .iter()
-                        .any(|(published, ok)| *published == unit && *ok);
-                    assert!(admitted);
-                    assert_eq!(outcome, AckOutcome::Ack);
-                }
-            });
-        },
-        Some(128),
-    );
-}
-
-/// An owner's fan-out racing a swap that moves one of two attached consumers off this node either
-/// completes before the swap's fence, reaching both, or waits for the swap and reaches the sibling
-/// that stays. A source is acknowledged only once every consumer it reached acknowledged it, and
-/// the batch is never refused because the relay was being changed.
-#[test]
-fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged() {
-    check_random(
-        || {
-            shuttle::future::block_on(async {
-                let owner_domain = domain("default");
-                let relay = named("orders");
-                let services = test_relay_boundary_services();
-                let mut sibling = services.add_local_runtime_consumer(AckMode::Attached);
-                let mut moving = services.add_local_runtime_consumer(AckMode::Attached);
-                let gate = services.fanout.dispatch_gate();
-                let (root, completion) = AckSet::root();
-                let mut batch = quiesce_test_batch();
-                batch.acks = vec![root].into();
-                let owner_services = services.clone();
-                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
-                let owner = nervix_primitives::task::spawn(async move {
-                    owner_services
-                        .fanout_owner_batch(
-                            &owner_domain,
-                            &relay,
-                            Unit::SINGLE,
-                            &batch,
-                            &ConfiguredFaultInjection::default(),
-                            &orders,
-                        )
-                        .await
-                });
-
-                let moving_services = services.clone();
-                let move_consumer = nervix_primitives::task::spawn(async move {
-                    let mut lease = RelayDispatchGateLease::engage(
-                        gate,
-                        Instant::now() + Duration::from_secs(86_400),
-                        "move an attached consumer",
-                    );
-                    assert!(lease.wait_quiescent().await);
-                    let received = match moving.try_recv() {
-                        RelayTryRecv::Batch(delivered) => {
-                            delivered.ack_success();
-                            true
-                        }
-                        RelayTryRecv::Empty | RelayTryRecv::Closed => false,
-                    };
-                    drop(moving);
-                    moving_services.remove_local_runtime_consumer(AckMode::Attached);
-                    drop(lease);
-                    received
-                });
-
-                let owner_result = owner.await.assured("owner task completes");
-                // The moving consumer received the batch only when fan-out passed the fence first.
-                let moving_received = move_consumer.await.assured("consumer move completes");
-                let sibling_received = match sibling.try_recv() {
-                    RelayTryRecv::Batch(delivered) => {
-                        delivered.ack_success();
-                        true
-                    }
-                    RelayTryRecv::Empty | RelayTryRecv::Closed => false,
-                };
-                assert!(
-                    owner_result.is_ok(),
-                    "the batch is never refused by the move"
-                );
-                assert!(
-                    sibling_received,
-                    "the staying sibling always receives the batch"
-                );
-                assert_eq!(completion.wait().await, AckOutcome::Ack);
-                assert!(
-                    !moving_received || sibling_received,
-                    "a fan-out that passed the fence reached both attached consumers"
-                );
-
-                let (retry_root, retry_completion) = AckSet::root();
-                let mut retry = quiesce_test_batch();
-                retry.acks = vec![retry_root].into();
-                services
-                    .fanout_owner_batch(
-                        &domain("default"),
-                        &named("orders"),
-                        Unit::SINGLE,
-                        &retry,
-                        &ConfiguredFaultInjection::default(),
-                        &watch::channel(RelayOwnerOrder::Serve).1,
-                    )
-                    .await
-                    .assured("a released gate admits a retry to its live sibling");
-                sibling
-                    .recv()
-                    .await
-                    .expect("the sibling receives the retry")
-                    .ack_success();
-                assert_eq!(retry_completion.wait().await, AckOutcome::Ack);
-            });
-        },
-        1_000,
-    );
-}
-
-/// A batch another node routed here reaches this node's attached consumers while one more attached
-/// consumer of the relay registers here. Every consumer the batch is delivered to must hold a share
-/// of its acknowledgement, so the source is acknowledged only once each of them acknowledged it: a
-/// consumer that joins in time and fails the batch fails the ingestor acknowledgement.
-#[test]
-fn shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery() {
-    check_random(
-        || {
-            shuttle::future::block_on(async {
-                let services = test_relay_boundary_services();
-                let mut sibling = services.add_local_runtime_consumer(AckMode::Attached);
-                let (root, completion) = AckSet::root();
-                let mut batch = quiesce_test_batch();
-                batch.acks = vec![root].into();
-                let routing_services = services.clone();
-                let routing = nervix_primitives::task::spawn(async move {
-                    routing_services
-                        .inject_remote_message(Unit::SINGLE, &mut batch)
-                        .await
-                        .is_ok()
-                });
-                let joining_services = services.clone();
-                let joining = nervix_primitives::task::spawn(async move {
-                    joining_services.add_local_runtime_consumer(AckMode::Attached)
-                });
-                // The joining consumer is counted before it can take a batch, and a batch routed in
-                // between is refused.
-                let taken = routing
-                    .await
-                    .assured("the routing side only routes one batch");
-                let mut joined = joining
-                    .await
-                    .assured("the joining side only registers its consumer");
-
-                if let RelayTryRecv::Batch(delivered) = sibling.try_recv() {
-                    delivered.ack_success();
-                }
-                let joined_received = match joined.try_recv() {
-                    RelayTryRecv::Batch(delivered) => {
-                        for ack in delivered.acks.iter() {
-                            ack.no_ack("the joining consumer fails the batch it received");
-                        }
-                        true
-                    }
-                    RelayTryRecv::Empty | RelayTryRecv::Closed => false,
-                };
-                let outcome = completion.wait().await;
-                if joined_received || !taken {
-                    assert_ne!(
-                        outcome,
-                        AckOutcome::Ack,
-                        "the source was acknowledged although the batch was refused, or a \
-                         consumer that received it failed it"
-                    );
-                }
-            });
-        },
-        1_000,
-    );
-}
-
-/// Two batches owners on another node routed here race a swap that replaces the relay's one
-/// attached reader, whose queue holds one batch. The swap closes the relay's routed gate, lets the
-/// reader finish what it has, ends it and registers the replacement, and opens the gate again. A
-/// batch can be waiting for room at the reader by then, which takes nothing more before the gate
-/// has closed. Whatever the interleaving, the gate closes, each batch reaches one of the two
-/// readers exactly once, and none is refused.
-#[test]
-fn shuttle_routed_batches_racing_the_replacement_of_their_reader_reach_one_of_the_two_once() {
-    const BATCHES: usize = 2;
-    check_random(
-        || {
-            shuttle::future::block_on(async {
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::direct_with_capacity(nonzero!(1usize)),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::Whole,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let mut previous = services.add_local_runtime_consumer(AckMode::Attached);
-                let mut completions = Vec::with_capacity(BATCHES);
-                let mut deliveries = Vec::with_capacity(BATCHES);
-                for _ in 0..BATCHES {
-                    let (root, completion) = AckSet::root();
-                    completions.push(completion);
-                    let mut batch = quiesce_test_batch();
-                    batch.acks = vec![root].into();
-                    let receiving = services.clone();
-                    deliveries.push(nervix_primitives::task::spawn(async move {
-                        let handed_on = receiving
-                            .inject_remote_message(Unit::SINGLE, &mut batch)
-                            .await
-                            .is_ok();
-                        // The receiver's own share, which it resolves once the consumers here have
-                        // the batch, as remote dispatch does.
-                        if handed_on {
-                            batch.ack_success();
-                        }
-                        handed_on
-                    }));
-                }
-
-                let mut hold = RelayDispatchGateLease::engage_producers(
-                    services.fanout.routed_gate().clone(),
-                    Instant::now() + Duration::from_secs(86_400),
-                    "local scheduled node swap",
-                );
-                assert!(
-                    hold.wait_quiescent().await,
-                    "the gate closes while a batch waits for room at the reader"
-                );
-                let finished = received_batches(&mut previous);
-                drop(previous);
-                services.remove_local_runtime_consumer(AckMode::Attached);
-                let mut replacement = services.add_local_runtime_consumer(AckMode::Attached);
-                drop(hold);
-
-                for _ in finished..BATCHES {
-                    replacement
-                        .recv()
-                        .await
-                        .assured("each batch the previous reader did not get reaches the next one")
-                        .ack_success();
-                }
-                for delivery in deliveries {
-                    assert!(
-                        delivery.await.assured("every delivery finishes"),
-                        "the swap refuses no batch"
-                    );
-                }
-                assert!(
-                    matches!(replacement.try_recv(), RelayTryRecv::Empty),
-                    "each batch reaches one of the two readers exactly once"
-                );
-                for completion in completions {
-                    assert_eq!(completion.wait().await, AckOutcome::Ack);
-                }
-            });
-        },
-        1_000,
-    );
-}
-
-/// The batches a consumer's receiver holds, read, handled and counted.
-fn received_batches(consumer: &mut RelayRuntimeFanIn) -> usize {
-    let mut received = 0usize;
-    while let RelayTryRecv::Batch(delivered) = consumer.try_recv() {
-        delivered.ack_success();
-        received = received
-            .checked_add(1)
-            .assured("a check publishes one batch");
-    }
-    received
-}
-
-/// Sends the production handover command to a restoring processor's relay interaction. The
-/// model releases the restore's capacity after the first poll so the already captured cut must
-/// survive dropping that poll's wait. An empty cut can hand over while the restore still waits.
-async fn drain_restoring_processor(consumer: RelayRuntimeFanIn) -> usize {
-    let (shutdown, shutdown_rx) = watch::channel(false);
-    let (commands, commands_rx) = nervix_primitives::sync::mpsc::channel(1);
-    let (response, _handover) = oneshot::channel();
-    let queued = consumer.pending_len();
-    commands
-        .send(ProcessorNodeCommand::Handoff { response })
-        .await
-        .assured("the processor accepts its one handover command");
-    let mut interaction = RelayInteraction::with_commands(
-        vec![RelayInteractionInput::immediate(named("orders"), consumer)],
-        shutdown_rx,
-        None,
-        None,
-        commands_rx,
-    )
-    .assured("one input is a valid processor interaction");
-
-    {
-        let deferred =
-            interaction.next_with_command_drain(RuntimeWake::never(), false, |command| {
-                command.input_drain(true)
-            });
-        let mut deferred = std::pin::pin!(deferred);
-        if let std::task::Poll::Ready(result) = futures_util::poll!(&mut deferred) {
-            let (event, _) = result
-                .assured("the drain reports its next event")
-                .into_parts();
-            assert_eq!(
-                queued, 0,
-                "input waits for the processor's restored branches"
-            );
-            assert!(matches!(
-                event,
-                RelayInteractionEvent::Command(ProcessorNodeCommand::Handoff { .. })
-            ));
-            return 0;
-        }
-    }
-
-    // The unit's restore can make progress in its own select arm. Its next call allows the
-    // interaction to finish handing over the cut it already owns.
-    let mut deliveries = 0_usize;
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let (event, _) = interaction
-            .next_with_command_drain(RuntimeWake::never(), true, |command| {
-                command.input_drain(false)
-            })
-            .await
-            .assured("restored input can be drained")
-            .into_parts();
-        match event {
-            RelayInteractionEvent::Batch { batch, .. } => {
-                batch.ack_success();
-                deliveries = deliveries
-                    .checked_add(1)
-                    .assured("the model sends one batch");
-            }
-            RelayInteractionEvent::Command(ProcessorNodeCommand::Handoff { .. }) => break,
-            _ => panic!("a handover drain delivers its input and its command"),
-        }
-    }
-    drop(shutdown);
-    assert_eq!(
-        deliveries, queued,
-        "the handover drains its original cut exactly once"
-    );
-    deliveries
-}
-
-/// A batch the owner publishes across a failed entity swap's hold reaches the unit's consumer
-/// exactly once and is acknowledged: the previous consumer before the fence, or the restored one
-/// after the hold, for which the batch waits. The swap stops the unit's previous task after the
-/// fence and, when it got that far, moves the registration to a replacement; the restore puts the
-/// registration back and starts the previous consumer before the hold ends, so no publication
-/// meets a counted consumer without a receiver. The hold never refuses the batch.
-#[test]
-fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once() {
-    check_dfs(
-        || {
-            shuttle::future::block_on(async {
-                let partitioned = RelayPartitioning::of_partitions(
-                    nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(2u16)),
-                );
-                for partitioning in [RelayPartitioning::Whole, partitioned] {
-                    nervix_primitives::task::consume_budget().await;
-                    for replacement_attached in [false, true] {
-                        nervix_primitives::task::consume_budget().await;
-                        let fanout = match partitioning {
-                            RelayPartitioning::Whole => {
-                                RelayBoundaryFanout::direct_with_capacity(nonzero!(1usize))
-                            }
-                            RelayPartitioning::Partitioned(_) => {
-                                RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize))
-                            }
-                            RelayPartitioning::AwaitingTopology => {
-                                panic!("the model selects whole or resolved direct partitions")
-                            }
-                        };
-                        let services = Arc::new(RelayBoundaryServices::new(
-                            fanout,
-                            0,
-                            0,
-                            Vec::new(),
-                            None,
-                            partitioning,
-                            Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                        ));
-                        let mut batch = quiesce_test_batch();
-                        batch.key = string_branch_key("tenant", "acme");
-                        let (root, completion) = AckSet::root();
-                        batch.acks = vec![root].into();
-                        let unit = partitioning
-                            .unit_of(&batch.key)
-                            .assured("the concrete key names its relay unit");
-                        let gate = match partitioning {
-                            RelayPartitioning::Whole => services.fanout.dispatch_gate(),
-                            RelayPartitioning::Partitioned(_)
-                            | RelayPartitioning::AwaitingTopology => services
-                                .fanout
-                                .unit_dispatch_gate(unit)
-                                .assured("a partition has a dispatch gate"),
-                        };
-                        let previous =
-                            services.add_local_unit_runtime_consumer(AckMode::Attached, unit);
-                        let publishing = services.clone();
-                        let (owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
-                        let owner = nervix_primitives::task::spawn(async move {
-                            publishing
-                                .fanout_owner_batch(
-                                    &domain("default"),
-                                    &named("orders"),
-                                    unit,
-                                    &batch,
-                                    &ConfiguredFaultInjection::default(),
-                                    &orders,
-                                )
-                                .await
-                        });
-
-                        let mut lease = RelayDispatchGateLease::engage(
-                            gate,
-                            Instant::now() + Duration::from_secs(86_400),
-                            "failed entity swap",
-                        );
-                        assert!(lease.wait_quiescent().await);
-                        // The previous task may still be restoring. Its real interaction keeps
-                        // the cut at the receiver until the branch lifetimes can take it.
-                        let mut deliveries = drain_restoring_processor(previous).await;
-                        let mut restored = if replacement_attached {
-                            services.remove_local_unit_runtime_consumer(AckMode::Attached, unit);
-                            let replacement =
-                                services.add_local_unit_runtime_consumer(AckMode::Attached, unit);
-                            drop(replacement);
-                            services.remove_local_unit_runtime_consumer(AckMode::Attached, unit);
-                            services.add_local_unit_runtime_consumer(AckMode::Attached, unit)
-                        } else {
-                            services.registered_unit_runtime_fan_in(AckMode::Attached, unit)
-                        };
-                        drop(lease);
-
-                        let published = owner.await.assured("the owner task finishes");
-                        drop(owner_runs);
-                        deliveries = deliveries
-                            .checked_add(received_batches(&mut restored))
-                            .assured("a check publishes one batch");
-                        assert!(published.is_ok(), "the hold never refuses the batch");
-                        assert_eq!(
-                            deliveries, 1,
-                            "a batch published across a failed swap reaches the unit's consumer \
-                             exactly once"
-                        );
-                        assert_eq!(completion.wait().await, AckOutcome::Ack);
-                    }
-                }
-            });
-        },
-        Some(512),
-    );
-}
-
-/// A swap that holds a relay's producers and its owner's hand-on waits only for dispatches that
-/// can finish while it holds them. Three producers race into a relay whose owner buffer holds one
-/// batch, its owner takes and hands on one batch at a time, and a swap engages its hold among them.
-/// Whatever the interleaving, the swap's fence completes, and every batch then reaches the relay's
-/// consumer exactly once and is acknowledged: a producer that finds the owner's buffer full waits
-/// for room outside the gates, never inside them while the owner waits for the swap.
-#[test]
-fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer() {
-    const BATCHES: usize = 3;
-    check_random(
-        || {
-            shuttle::future::block_on(async {
-                let owner_domain = domain("default");
-                let relay = named::<RelayName>("events");
-                // A relay declared without CAPACITY keeps the default relay buffer of one batch.
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::Whole,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-                let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
-                    &owner_domain,
-                    &relay,
-                    Unit::SINGLE,
-                    None,
-                    RELAY_BUFFER_DIRECTION_CONCRETE,
-                    None,
-                );
-                let (mut owner_receiver, _owner_buffer) =
-                    services.activate_owner_buffer(Unit::SINGLE, metrics);
-
-                let mut completions = Vec::with_capacity(BATCHES);
-                let mut producers = Vec::with_capacity(BATCHES);
-                for _ in 0..BATCHES {
-                    let (root, completion) = AckSet::root();
-                    completions.push(completion);
-                    let mut batch = quiesce_test_batch();
-                    batch.acks = vec![root].into();
-                    let producing = services.clone();
-                    producers.push(nervix_primitives::task::spawn(async move {
-                        let admitted = producing.enqueue_owner_batch(&batch, Unit::SINGLE).await;
-                        // The producer's own share, as a route resolves it after its dispatch.
-                        batch.ack_success();
-                        admitted.is_ok()
-                    }));
-                }
-
-                // The owner takes one batch at a time from its buffer and hands it on, as its task
-                // does, waiting while the swap holds its hand-on back.
-                let handing_on = services.clone();
-                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
-                let owner = nervix_primitives::task::spawn(async move {
-                    for _ in 0..BATCHES {
-                        let batch = owner_receiver
-                            .recv()
-                            .await
-                            .assured("the owner buffer outlives the owner's loop");
-                        handing_on
-                            .fanout_owner_batch(
-                                &domain("default"),
-                                &named("events"),
-                                Unit::SINGLE,
-                                &batch,
-                                &ConfiguredFaultInjection::default(),
-                                &orders,
-                            )
-                            .await
-                            .assured("the relay keeps its one attached consumer");
-                    }
-                });
-
-                let swapping = services.clone();
-                let swap = nervix_primitives::task::spawn(async move {
-                    let mut hold = RelayDispatchGateLease::engage(
-                        swapping.fanout.dispatch_gate(),
-                        Instant::now() + Duration::from_secs(86_400),
-                        "local scheduled node swap",
-                    );
-                    let fenced = hold.wait_quiescent().await;
-                    drop(hold);
-                    fenced
-                });
-
-                for _ in 0..BATCHES {
-                    consumer
-                        .recv()
-                        .await
-                        .assured("each batch reaches the relay's consumer")
-                        .ack_success();
-                }
-                assert!(
-                    swap.await.assured("the swap's hold ends"),
-                    "the swap's fence completes while it holds the owner's hand-on"
-                );
-                owner.await.assured("the owner hands every batch on");
-                for producer in producers {
-                    assert!(
-                        producer.await.assured("every producer finishes"),
-                        "the hold refuses no batch"
-                    );
-                }
-                assert!(
-                    matches!(consumer.try_recv(), RelayTryRecv::Empty),
-                    "every batch reaches the relay's consumer exactly once"
-                );
-                for completion in completions {
-                    assert_eq!(completion.wait().await, AckOutcome::Ack);
-                }
-            });
-        },
-        1_000,
-    );
-}
-
-/// A swap holds a relay whose owner leaves this node with it, has the owner hand on what it holds
-/// and ends it, all while the hold stays engaged. The owner has accepted batches by then: one can
-/// be in its hands or wait at the hold, and the others rest in its buffer. Whatever the
-/// interleaving, the swap's fence completes, and the owner answers only once every batch is with
-/// the relay's consumer. An owner that went on waiting for the hold would never answer, one that
-/// answered too early would leave a batch behind, and one that gave a batch up would fail the
-/// batch's acknowledgement. Each batch reaches the relay's consumer exactly once.
-#[test]
-fn shuttle_an_owner_a_swap_ends_under_its_hold_hands_on_every_batch_it_accepted() {
-    const BATCHES: usize = 3;
-    check_random(
-        || {
-            shuttle::future::block_on(async {
-                let runtime = Runtime::default();
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::direct_with_capacity(nonzero!(3usize)),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::Whole,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-                let owner = runtime
-                    .spawn_relay_owner_task(
-                        &domain("default"),
-                        &named("events"),
-                        Unit::SINGLE,
-                        services.clone(),
-                        None,
-                    )
-                    .assured("a whole relay declares its one unit");
-                let mut completions = Vec::with_capacity(BATCHES);
-                for _ in 0..BATCHES {
-                    let (root, completion) = AckSet::root();
-                    completions.push(completion);
-                    let mut batch = quiesce_test_batch();
-                    batch.acks = vec![root].into();
-                    services
-                        .enqueue_owner_batch(&batch, Unit::SINGLE)
-                        .await
-                        .assured("the owner's buffer has room for every batch");
-                    // The producer's own share, as a route resolves it after its dispatch.
-                    batch.ack_success();
-                }
-
-                let swapping = services.clone();
-                let swap = nervix_primitives::task::spawn(async move {
-                    let mut hold = RelayDispatchGateLease::engage(
-                        swapping.fanout.dispatch_gate(),
-                        Instant::now() + Duration::from_secs(86_400),
-                        "local scheduled node swap",
-                    );
-                    assert!(
-                        hold.wait_quiescent().await,
-                        "the swap's fence completes while the owner has batches to hand on"
-                    );
-                    let owned = RelayUnitRef::new(named("events"), Unit::SINGLE);
-                    let (order, mut answers) =
-                        RelayOwnerOrder::to_hand_on(std::collections::BTreeSet::from([owned]));
-                    owner.follow(order);
-                    assert_eq!(
-                        answers.until_emptied(Duration::from_secs(86_400)).await,
-                        RelayOwnerHandOnOutcome::Emptied,
-                        "the owner hands on all it holds under the swap's hold"
-                    );
-                    assert_eq!(
-                        swapping.fanout.owner_buffer_len(Unit::SINGLE),
-                        Some((0, BATCHES)),
-                        "an owner that answered holds nothing any more"
-                    );
-                    owner
-                        .stop(TaskStopWait::Finish {
-                            report_after: Duration::from_secs(86_400),
-                        })
-                        .await
-                        .assured("the owner's task ends under the swap's hold");
-                    hold
-                });
-
-                for _ in 0..BATCHES {
-                    consumer
-                        .recv()
-                        .await
-                        .assured("each batch reaches the relay's consumer")
-                        .ack_success();
-                }
-                let hold = swap.await.assured("the swap ends the owner");
-                assert!(
-                    matches!(consumer.try_recv(), RelayTryRecv::Empty),
-                    "every batch reaches the relay's consumer exactly once"
-                );
-                // Every batch is acknowledged while the swap still holds the relay.
-                for completion in completions {
-                    assert_eq!(completion.wait().await, AckOutcome::Ack);
-                }
-                drop(hold);
-            });
-        },
-        1_000,
-    );
-}
-
-/// A batch another node delivered to the relay's owner here is the relay's work from before this
-/// node reports its admission, which ends the sender's count of it. A hold that waits for the relay
-/// to empty, as each phase of an alteration engages one, lets the batch into the owner's buffer as
-/// what the relay already accepted. Whatever the interleaving of the delivery, the hold's
-/// engagement and the owner's hand-on, a drain reading the relay after the report counts the batch
-/// until the relay's consumer has taken it, and the consumer takes it while the hold stays engaged.
-#[test]
-fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_hold() {
-    check_random(
-        || {
-            shuttle::future::block_on(async {
-                let owner_domain = domain("default");
-                let relay = named::<RelayName>("events");
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::Whole,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-                let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
-                    &owner_domain,
-                    &relay,
-                    Unit::SINGLE,
-                    None,
-                    RELAY_BUFFER_DIRECTION_CONCRETE,
-                    None,
-                );
-                let (mut owner_receiver, _owner_buffer) =
-                    services.activate_owner_buffer(Unit::SINGLE, metrics);
-
-                // The owner takes the batch from its buffer and hands it on, as its task does: the
-                // relay counts the batch until the owner has fanned it out.
-                let handing_on = services.clone();
-                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
-                let owner = nervix_primitives::task::spawn(async move {
-                    let batch = owner_receiver
-                        .recv()
-                        .await
-                        .assured("the owner buffer outlives the owner's loop");
-                    let _completion = handing_on.begin_owner_batch_completion(Unit::SINGLE);
-                    handing_on
-                        .fanout_owner_batch(
-                            &domain("default"),
-                            &named("events"),
-                            Unit::SINGLE,
-                            &batch,
-                            &ConfiguredFaultInjection::default(),
-                            &orders,
-                        )
-                        .await
-                        .assured("the relay keeps its one attached consumer");
-                });
-
-                // The alteration's hold engages among the delivery's steps and stays engaged until
-                // the consumer has the batch.
-                let holding = services.clone();
-                let (release_hold, released) = oneshot::channel::<()>();
-                let hold = nervix_primitives::task::spawn(async move {
-                    let mut hold = RelayDispatchGateLease::engage_producers(
-                        holding.fanout.dispatch_gate(),
-                        Instant::now() + Duration::from_secs(86_400),
-                        "a phase of an alteration's hold",
-                    );
-                    let fenced = hold.wait_quiescent().await;
-                    released.await.assured("the check releases the hold");
-                    drop(hold);
-                    fenced
-                });
-
-                let (root, completion) = AckSet::root();
-                let mut batch = quiesce_test_batch();
-                batch.acks = vec![root].into();
-                let receiving = services.clone();
-                let (reported, report) = oneshot::channel();
-                let delivery = nervix_primitives::task::spawn(async move {
-                    let entering = receiving.inject_owner_delivery(Unit::SINGLE, &batch);
-                    // This node reports admission to the sender, which counts the batch no longer.
-                    reported.send(()).assured("the check waits for the report");
-                    let entered = entering.await;
-                    // The sender's own share, as its delivery resolves it once admitted.
-                    batch.ack_success();
-                    entered.is_ok()
-                });
-
-                report.await.assured("the delivery reports its admission");
-                assert!(
-                    services.fanout.outstanding_work_len() >= 1,
-                    "a drain reading the relay after the report counts the batch until its \
-                     consumer has taken it"
-                );
-                consumer
-                    .recv()
-                    .await
-                    .assured("the batch reaches the relay's consumer under the hold")
-                    .ack_success();
-                // The hold is released only now, so a batch the hold kept out of the owner's buffer
-                // would leave the consumer waiting for good.
-                release_hold
-                    .send(())
-                    .assured("the hold waits for its release");
-                assert!(
-                    hold.await.assured("the hold ends"),
-                    "the hold's fence completes"
-                );
-                assert!(
-                    delivery.await.assured("the delivery finishes"),
-                    "the owner's buffer takes the delivery"
-                );
-                owner.await.assured("the owner hands the batch on");
-                assert_eq!(completion.wait().await, AckOutcome::Ack);
-                assert_eq!(services.fanout.outstanding_work_len(), 0);
-            });
-        },
-        1_000,
-    );
-}
-
+/// While a consumer of a relay is unplaced and then placed back onto this node under a swap gate
+/// hold, a concurrent sender never deadlocks the gate hold, never drops or falsely acknowledges
+/// its batch, and delivers it to exactly one of the two consumers.
 #[test]
 fn shuttle_unplaced_and_replaced_consumer_races_owner_fanout() {
-    check_dfs(
-        || {
-            shuttle::future::block_on(async {
-                let services = test_relay_boundary_services();
-                let mut old_consumer = services.add_local_runtime_consumer(AckMode::Attached);
-                let (root, completion) = AckSet::root();
-                let mut batch = quiesce_test_batch();
-                batch.acks = vec![root].into();
-                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
+    // Waiting on an unplaced consumer renews acknowledgements on a periodic timer, which yields
+    // without blocking under Shuttle, so explore with random and PCT schedules rather than DFS.
+    check_spinning_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(nonzero!(2usize)));
+            let mut old_consumer = relay.reader("sink", AckMode::Attached);
+            let (batch, completion) = tracked(None, 1);
 
-                let handing_on = services.clone();
-                let owner = nervix_primitives::task::spawn(async move {
-                    handing_on
-                        .fanout_owner_batch(
-                            &domain("default"),
-                            &named("events"),
-                            Unit::SINGLE,
-                            &batch,
-                            &ConfiguredFaultInjection::default(),
-                            &orders,
-                        )
-                        .await
-                        .assured("the batch reaches either the old consumer or the restored one");
-                });
-
-                let swapping = services.clone();
-                let swap = nervix_primitives::task::spawn(async move {
-                    // First schedule update retires the local consumer and leaves it unplaced.
-                    let mut unplace_lease = RelayDispatchGateLease::engage(
-                        swapping.fanout.dispatch_gate(),
-                        Instant::now() + Duration::from_secs(86_400),
-                        "consumer becomes unplaced",
-                    );
-                    assert!(unplace_lease.wait_quiescent().await);
-                    let old_received = match old_consumer.try_recv() {
-                        RelayTryRecv::Batch(batch) => Some(batch),
-                        RelayTryRecv::Empty | RelayTryRecv::Closed => None,
-                    };
-                    drop(old_consumer);
-                    swapping.remove_local_runtime_consumer(AckMode::Attached);
-                    let mut unplaced = UnplacedRuntimeConsumers::default();
-                    unplaced.record(None);
-                    swapping.replace_unplaced_runtime_consumers(unplaced);
-                    drop(unplace_lease);
-
-                    // Second schedule update places the consumer onto a node again.
-                    let mut place_lease = RelayDispatchGateLease::engage(
-                        swapping.fanout.dispatch_gate(),
-                        Instant::now() + Duration::from_secs(86_400),
-                        "consumer placed onto a node",
-                    );
-                    assert!(place_lease.wait_quiescent().await);
-                    let new_consumer = swapping.add_local_runtime_consumer(AckMode::Attached);
-                    swapping
-                        .replace_unplaced_runtime_consumers(UnplacedRuntimeConsumers::default());
-                    drop(place_lease);
-                    (old_received, new_consumer)
-                });
-
-                let (old_received, mut new_consumer) = swap
-                    .await
-                    .assured("schedule updates complete without deadlock");
-                owner.await.assured("owner fan-out completes");
-
-                let new_received = match new_consumer.try_recv() {
+            let sender = producer(&relay, batch);
+            let swapping = relay.clone();
+            let swap = spawn(async move {
+                // First schedule update retires the local consumer and leaves it unplaced.
+                let mut unplace_lease = RelayDispatchGateLease::engage(
+                    swapping.services.fanout.dispatch_gate(),
+                    Instant::now() + Duration::from_secs(86_400),
+                    "consumer becomes unplaced",
+                );
+                assert!(unplace_lease.wait_quiescent().await);
+                let old_received = match old_consumer.try_recv() {
                     RelayTryRecv::Batch(batch) => Some(batch),
                     RelayTryRecv::Empty | RelayTryRecv::Closed => None,
                 };
-                let delivered_count =
-                    usize::from(old_received.is_some()) + usize::from(new_received.is_some());
-                assert_eq!(
-                    delivered_count, 1,
-                    "the batch must be delivered to exactly one consumer and never dropped or \
-                     falsely acknowledged while unplaced"
+                drop(old_consumer);
+                swapping
+                    .services
+                    .fanout
+                    .withdraw_reader(&test_reader("sink"));
+                let mut unplaced = RemoteRuntimeConsumers::default();
+                unplaced.add(
+                    None,
+                    &test_reader("sink"),
+                    AckMode::Attached,
+                    ReadUnits::Every,
                 );
-                let mut completion = std::pin::pin!(completion.wait());
-                assert!(
-                    futures_util::poll!(&mut completion).is_pending(),
-                    "the batch must not be acknowledged before a consumer completes it"
+                swapping
+                    .services
+                    .replace_remote_runtime_consumers(
+                        &domain("default"),
+                        &named("orders"),
+                        &unplaced,
+                        RouteChange::Planned,
+                    )
+                    .await;
+                drop(unplace_lease);
+
+                // Second schedule update places the consumer onto this node again.
+                let mut place_lease = RelayDispatchGateLease::engage(
+                    swapping.services.fanout.dispatch_gate(),
+                    Instant::now() + Duration::from_secs(86_400),
+                    "consumer placed onto this node",
                 );
-                if let Some(delivered) = old_received {
-                    delivered.ack_success();
-                }
-                if let Some(delivered) = new_received {
-                    delivered.ack_success();
-                }
-                assert_eq!(completion.await, AckOutcome::Ack);
+                assert!(place_lease.wait_quiescent().await);
+                let new_consumer = swapping.reader("sink", AckMode::Attached);
+                swapping
+                    .services
+                    .replace_remote_runtime_consumers(
+                        &domain("default"),
+                        &named("orders"),
+                        &RemoteRuntimeConsumers::default(),
+                        RouteChange::Planned,
+                    )
+                    .await;
+                drop(place_lease);
+                (old_received, new_consumer)
             });
-        },
-        Some(256),
-    );
+
+            let (old_received, mut new_consumer) = swap
+                .await
+                .assured("schedule updates complete without deadlock");
+            assert!(sender.await.assured(JOINS));
+
+            let new_received = match new_consumer.try_recv() {
+                RelayTryRecv::Batch(batch) => Some(batch),
+                RelayTryRecv::Empty | RelayTryRecv::Closed => None,
+            };
+            let delivered_count =
+                usize::from(old_received.is_some()) + usize::from(new_received.is_some());
+            assert_eq!(
+                delivered_count, 1,
+                "the batch must be delivered to exactly one consumer and never dropped or falsely \
+                 acknowledged while unplaced"
+            );
+            let mut completion = std::pin::pin!(completion.wait());
+            assert!(
+                futures_util::poll!(&mut completion).is_pending(),
+                "the batch must not be acknowledged before a consumer completes it"
+            );
+            if let Some(delivered) = old_received {
+                delivered.ack_success();
+            }
+            if let Some(delivered) = new_received {
+                delivered.ack_success();
+            }
+            assert_eq!(completion.await, AckOutcome::Ack);
+        });
+    });
 }

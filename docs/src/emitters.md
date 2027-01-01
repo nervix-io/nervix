@@ -4458,9 +4458,12 @@ BigQuery clients always require `MAX REQUESTS <positive count>` and an `EMITTER`
 BigQuery REST API), `project`, `dataset`, `connect_timeout_ms`, the confidential mounted
 `token_file` carrying an OAuth access token, and an optional mounted `tls_ca_file` for a private
 trust root. Both `endpoint` and `write_endpoint` must be HTTPS origins with no userinfo, path,
-query or fragment; Nervix never follows redirects or `selfLink` URLs with credentials. Renew an
-access token by uploading a new resource version and running `REBIND RESOURCE`; a pending append
-finishes once across rotation and never falls back to another identity.
+query or fragment; Nervix never follows redirects or `selfLink` URLs with credentials. Renew an access token by uploading a new resource version and running `REBIND RESOURCE`. Because
+the client is emitter-only, rebinding its mounted version runs live (`DYNAMIC`): an in-flight or
+ambiguous append finishes under its original identity without falling back to another identity,
+while buffered appends that were unsent or definitely refused (such as after token expiry) stay
+preserved with their acknowledgements and retry under the replacement version without stopping
+the graph.
 
 The emitter writes only through the Storage Write API `_default` stream
 (`projects/{project}/datasets/{dataset}/tables/{table}/streams/_default`) using direct Arrow-to-proto2
@@ -4594,12 +4597,65 @@ CREATE ELASTICSEARCH INDEX EMITTER save_readings
   FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
-Create and map one open, ordinary index before starting the emitter. Give the mounted, encoded API
-key only `create_doc` and `view_index_metadata` on that index. The client connects to the HTTPS
-origin in `endpoint`. For a private service, mount the trust anchor and add `tls_ca_file` to
-`CONFIG`. The API key file can hold up to 4 KiB and the CA bundle up to 1 MiB. Keep mounted credentials and resource-inclusive archives under restricted access. To
-rotate the key, upload a new version of the resource and use `REBIND RESOURCE` to bind that version.
-Nervix checks the replacement files before switching. Client inspection redacts the key setting.
+Create and map one open, ordinary index before starting the emitter. Give the writer only
+`create_doc` and `view_index_metadata` on its destination. Use a dedicated identity and named
+client for each use. The same settings work for an index or a [data stream](#elasticsearch-data-streams).
+The client sends its credential only to the verified HTTPS origin in `endpoint`. For a private
+service, mount the trust anchor and add `tls_ca_file` to `CONFIG`. The CA bundle can hold up to 1 MiB.
+
+Choose one way to sign in. Each credential file comes from the pinned resource declared in
+`MOUNT`, can hold up to 4 KiB including its line ending, and may end in one LF or CRLF.
+
+| Sign-in method | CONFIG settings | Credential file |
+| --- | --- | --- |
+| Scoped Elasticsearch API key | `api_key_file` | Standard Base64 of the key ID, a colon, and the key secret |
+| Dedicated Elasticsearch user | `username` and `password_file` | One nonempty UTF-8 password without control characters. Spaces and colons are preserved. |
+| Externally issued bearer token | `bearer_token_file` | The token alone, as one nonempty line of visible ASCII without spaces |
+
+Write a Basic authentication username as a nonempty UTF-8 value of at most 4 KiB with no colon
+or control characters. The file holds the password itself. For bearer authentication, issue and
+renew tokens outside Nervix. A denied grant or expired token appears as destination
+misconfiguration on the emitter. Nervix backs off while the destination refuses writes.
+
+```plexus
+CREATE ELASTICSEARCH CLIENT readings_user MAX REQUESTS 4
+  MOUNT writer_identity VERSION 1
+  CONFIG {
+    endpoint = 'https://search.example.com',
+    username = 'readings_writer',
+    password_file = '{{ writer_identity }}/password',
+    connect_timeout_ms = 5000
+  }
+  EMITTER { timeout_ms = 30000 };
+
+CREATE ELASTICSEARCH CLIENT readings_token MAX REQUESTS 4
+  MOUNT writer_token VERSION 2
+  CONFIG {
+    endpoint = 'https://search.example.com',
+    bearer_token_file = '{{ writer_token }}/access-token',
+    connect_timeout_ms = 5000
+  }
+  EMITTER { timeout_ms = 30000 };
+```
+
+To rotate a mounted credential, upload the replacement as a new version and rebind the client.
+Nervix validates the replacement file before switching. A malformed file leaves the previous
+binding and pending writes intact. The emitter switches credentials while the graph runs
+(`DYNAMIC`). A request in progress settles under the credential it started with, using the
+configured `ON LOST IN FLIGHT` action if its reply is lost. Unsent writes and writes the server
+definitely refused, including HTTP 401 or 403, remain buffered with their acknowledgements and
+retry under the new credential. Rotation never resends a confirmed create.
+
+```plexus
+REBIND RESOURCE writer_token TO VERSION 3 FOR CLIENT readings_token;
+```
+
+Client inspection redacts credential file settings. [Resource-inclusive backups](./backup-and-restore.md)
+contain the credential files, including old versions that are still in the archive. Restrict
+access to the resource and archive, store the archive encrypted, and restore it only into a trusted
+cluster. Check the restored binding and replace any expired credential before starting the graph.
+Revoke obsolete credentials at their issuer when every client has switched, and retire archive
+copies that held them under your retention policy.
 
 `MAX REQUESTS` limits concurrent requests from this named client on each Nervix node.
 `connect_timeout_ms` covers DNS, connecting and TLS. `timeout_ms` covers sending the request and
@@ -4856,13 +4912,16 @@ Rotate a signing key (or an expiring token) without interrupting a pending write
 3. Rebind the client: `REBIND RESOURCE writer_identity TO VERSION 2 FOR CLIENT readings_writer;`
 4. Once `REBIND RESOURCE` returns, retire the previous public key (`UNSET RSA_PUBLIC_KEY` / swap to `RSA_PUBLIC_KEY`) or revoke the old token in Snowflake.
 
-Nervix checks the new files offline before it switches, and leaves the prior client untouched if
-they cannot be used. The rebind pauses the domain briefly so pending writes drain cleanly under
-their captured settings without changing their request ID, statement body or destination. If
-Snowflake already refuses the old credential, a grant is missing, or the node clock is skewed while
-rows are waiting, the rows are preserved and the emitter exposes the safe typed refusal cause;
-after repairing the grant/clock or stopping, rebinding and starting the domain, the emitter
-recovers and writes the rows.
+Nervix checks the new files offline before it switches, and leaves the prior client and buffered
+writes untouched if they cannot be used. Because the client is emitter-only, rebinding its mounted
+version runs live (`DYNAMIC`) without pausing the domain: any in-flight or unsettled insert
+finishes under its original identity without changing its request ID, statement body, or
+destination before the emitter adopts the new generation. If Snowflake already refuses the old
+credential while rows are waiting (and no insert is unsettled in flight), the emitter exposes the
+safe typed refusal cause, keeps the buffered rows and their acknowledgements, and delivers them
+under the replacement credential as soon as `REBIND RESOURCE` applies, without stopping the graph
+or resubmitting from the source. If a grant is missing or the node clock is skewed, repairing the
+grant or clock likewise lets the emitter recover on retry.
 
 The client sends credentials only to its own `endpoint` and follows no redirect. Inspection shows
 `private_key_file` and `token_file` as `********`, and no log, error, metric or console response
@@ -5008,10 +5067,11 @@ way may be in the table. Only an answer that states how many rows were added con
 number must be the number of rows sent. `nervix_emitter_records_unanswered_total` counts the rows of
 attempts without a clear answer.
 
-An `ALTER`, a `REBIND RESOURCE` and a move to another node wait until the insert is settled, so none
-of them repeats a row. They wait for at most 30 seconds by default (`ENTITY_GATE_DEADLINE` and
-`DOMAIN_DRAIN_TIMEOUT`). If the insert is still open then, they fail and change nothing, and you can
-try again.
+An `ALTER`, a live `REBIND RESOURCE` and a move to another node wait until the unsettled insert is
+settled under its original identity before swapping or moving the emitter, so none of them repeats
+a row. `ALTER` and moves wait for at most 30 seconds by default (`ENTITY_GATE_DEADLINE` and
+`DOMAIN_DRAIN_TIMEOUT`); a live `REBIND RESOURCE` waits until the unsettled insert settles or is
+given up before switching the emitter to the replacement credential.
 
 A refused question settles nothing. If the role loses its grant in the meantime, for example,
 Snowflake refuses the repeated request, but the first one may have stored the rows. The emitter

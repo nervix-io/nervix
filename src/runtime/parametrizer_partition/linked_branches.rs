@@ -51,14 +51,14 @@ pub(in crate::runtime) struct LinkedBranches<E: Clone> {
 }
 
 impl<E: Clone> LinkedBranches<E> {
-    /// An empty `entries` map. Under `shuttle`, uses a fixed hash seed so every replay of a
-    /// schedule visits branches in the exact same order.
+    /// An empty `entries` map. Under `shuttle` and `turmoil`, uses a fixed hash seed so every
+    /// replay of a schedule visits branches in the exact same order.
     fn empty_entries() -> GenericHashMap<BranchKey, E, ahash::RandomState, DefaultSharedPtr> {
-        #[cfg(feature = "shuttle")]
+        #[cfg(any(feature = "shuttle", feature = "turmoil"))]
         {
             GenericHashMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0))
         }
-        #[cfg(not(feature = "shuttle"))]
+        #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
         {
             GenericHashMap::default()
         }
@@ -261,11 +261,11 @@ pub(in crate::runtime) struct LinkedViewBranches {
 impl LinkedViewBranches {
     fn empty_entries()
     -> GenericHashMap<BranchKey, BranchViewEntry, ahash::RandomState, DefaultSharedPtr> {
-        #[cfg(feature = "shuttle")]
+        #[cfg(any(feature = "shuttle", feature = "turmoil"))]
         {
             GenericHashMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0))
         }
-        #[cfg(not(feature = "shuttle"))]
+        #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
         {
             GenericHashMap::default()
         }

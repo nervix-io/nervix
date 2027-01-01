@@ -450,9 +450,9 @@ impl SessionServiceImpl {
         self.inner.runtime.pause_entity_gate_if_armed(domain).await;
 
         // Engagement publishes a branch-selective gate and waits for every dispatch permit that
-        // entered that scope before publication. The processor command then drains its accepted
-        // mailbox before replacing selected branch tasks, so waiting on domain-wide counters here
-        // would unnecessarily stop sibling branches.
+        // entered that scope before publication. The processor's unit then lets each selected
+        // branch run what already waits for it before it replaces the branch's task, so waiting on
+        // domain-wide counters here would unnecessarily stop sibling branches.
         let closed = ClosedResetScope {
             gate: &gate,
             deadline,

@@ -91,7 +91,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         latency: 10,
     };
     fixture.store_window(&runtime, &domain, 1, &stored).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     let restored = processor.restored_lifecycle().await;
     assert_eq!(
@@ -102,9 +102,8 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
 
     let filled = HeldQuiesceMemory::hold(&executor);
     input
-        .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
-        .await
-        .expect("the input queues");
+        .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
+        .await;
     timeout(WAIT, async {
         while !filled.has_waiter() {
             sleep(Duration::from_millis(10)).await;
@@ -236,7 +235,7 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
         )
         .await;
     let filled = HeldQuiesceMemory::hold(&executor);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     let refusal = processor

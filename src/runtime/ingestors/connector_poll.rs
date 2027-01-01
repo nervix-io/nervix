@@ -157,7 +157,7 @@ impl RuntimeIngestorHost {
                 self.flush().await?;
             }
             // A paced ingestor's transport needs no service between polls.
-            if self.intake_unacknowledged_payload(payload, None).await? {
+            if self.intake_unacknowledged_payload(payload).await? {
                 entered = true;
             }
         }
