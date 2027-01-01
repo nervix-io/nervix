@@ -1,0 +1,15 @@
+[
+  {"scope": "partition", "name": "partition", "display_name": "partition", "type": "U32", "optional": false, "sensitive": false},
+  {"scope": "branch", "name": "branch_name", "display_name": "branch.branch_name", "type": "String", "optional": false, "sensitive": false},
+  {"scope": "state", "name": "branch_fingerprint", "display_name": "state.branch_fingerprint", "type": "String", "optional": true, "sensitive": false},
+  {"scope": "state", "name": "generation", "display_name": "state.generation", "type": "U64", "optional": false, "sensitive": false},
+  {"scope": "state", "name": "published_revision", "display_name": "state.published_revision", "type": "U64", "optional": true, "sensitive": false},
+  {"scope": "state", "name": "persisted_revision", "display_name": "state.persisted_revision", "type": "U64", "optional": true, "sensitive": false},
+  {"scope": "state", "name": "confirmed_replicas", "display_name": "state.confirmed_replicas", "type": "U64", "optional": false, "sensitive": false},
+  {"scope": "state", "name": "replica_count", "display_name": "state.replica_count", "type": "U64", "optional": false, "sensitive": false},
+  {"scope": "state", "name": "latest_save_failed", "display_name": "state.latest_save_failed", "type": "Bool", "optional": false, "sensitive": false},
+  {"scope": "state", "name": "state_bytes", "display_name": "state.state_bytes", "type": "U64", "optional": false, "sensitive": false},
+  {"scope": "state", "name": "recovery_generation", "display_name": "state.recovery_generation", "type": "U64", "optional": true, "sensitive": false},
+  {"scope": "state", "name": "recovery_rejection", "display_name": "state.recovery_rejection", "type": "String", "optional": true, "sensitive": false},
+  {"scope": "state", "name": "recovery_outcome", "display_name": "state.recovery_outcome", "type": "String", "optional": true, "sensitive": false}
+]

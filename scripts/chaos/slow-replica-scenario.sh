@@ -39,6 +39,8 @@
 source "${script_dir}/recovery-scenario.sh"
 # shellcheck source=burst-load.sh
 source "${script_dir}/burst-load.sh"
+# shellcheck source=wasm-state-records.sh
+source "${script_dir}/wasm-state-records.sh"
 
 slow_replica_domain=chaos_slow_replica
 slow_replica_group=chaos_slow_replica
@@ -175,30 +177,36 @@ slow_replica_delivered() {
 }
 
 # Reads what the processor's owner says about the saves of every branch into PREFIX.json, as
-# [{published, replicated}]: the revision of the branch's newest save and the one its replica holds,
-# null for none. Fails unless the answer lists every branch with its one replica.
+# {branches: [{published, copied}], replica: {node, revision}}: the revision of each branch's newest
+# save and whether the replica holds it, then the replica and the newest revision it holds of any
+# branch, null for none. The table tells the first, and only DESCRIBE the second. Fails unless the
+# table lists every branch with its one replica.
 slow_replica_checkpoints() {
     local prefix="$1"
-    slow_replica_cli "SHOW WASM PROCESSOR ${slow_replica_processor} STATE header FORMAT JSON;" "${prefix}.stderr" \
-        >"${prefix}.txt" || return 1
-    sed -n '/^{/,$p' "${prefix}.txt" | jq -c -n 'input' >"${prefix}-page.json" \
-        || return 1
-    jq -e '.outcome == "table" and .table == "header" and .continuation == null' "${prefix}-page.json" >/dev/null || return 1
-    jq -c -L "${script_dir}" 'include "wasm-state-records";
-        [wasm_header_rows[] | select((.replicas | length) == 1)
-         | {published: .published_revision, replicated: .replicas[0].replicated_revision}]' \
-        "${prefix}-page.json" >"${prefix}.json"
-    jq -e --argjson branches "${slow_replica_branches}" 'length == $branches' "${prefix}.json" >/dev/null
+    wasm_state_records_read slow_replica_cli "${slow_replica_processor}" "${prefix}-saves" || return 1
+    jq -e --argjson branches "${slow_replica_branches}" 'length == $branches and all(.[]; .replica_count == 1)' \
+        "${prefix}-saves.json" >/dev/null || return 1
+    slow_replica_cli "DESCRIBE WASM PROCESSOR ${slow_replica_processor};" "${prefix}-describe.stderr" \
+        >"${prefix}-describe.txt" || return 1
+    local replica
+    replica="$(sed -nE 's/^replica (.+) replicated revision: (.+)$/\1 \2/p' "${prefix}-describe.txt")"
+    [[ "${replica}" =~ ^([^[:space:]]+)\ ([0-9]+|unavailable)$ ]] \
+        || wasm_state_unreadable "the description of ${slow_replica_processor}" \
+            "it does not say which revision its one replica holds; see ${prefix}-describe.txt"
+    jq -c --arg node "${BASH_REMATCH[1]}" --arg revision "${BASH_REMATCH[2]}" '
+        {branches: map({published: .published_revision, copied: (.confirmed_replicas == 1)}),
+         replica: {node: $node, revision: (if $revision == "unavailable" then null else $revision | tonumber end)}}' \
+        "${prefix}-saves.json" >"${prefix}.json"
 }
 
 # True when the replica holds the newest save of every branch in FILE.
 slow_replica_complete() {
-    jq -e 'length > 0 and all(.[]; .published != null and .replicated == .published)' "$1" >/dev/null
+    jq -e 'all(.branches[]; .published != null and .copied)' "$1" >/dev/null
 }
 
 # True when every branch in FILE is ahead of its replica.
 slow_replica_behind() {
-    jq -e 'length > 0 and all(.[]; .published != null and (.replicated // 0) < .published)' "$1" >/dev/null
+    jq -e 'all(.branches[]; .published != null and (.copied | not))' "$1" >/dev/null
 }
 
 slow_replica_checkpoints_complete() {
@@ -210,7 +218,7 @@ slow_replica_checkpoints_behind() {
 }
 
 # Appends one look at the hold to CASE_DIR/held.ndjson: whether both branches are ahead of the
-# replica and which revisions it holds, how many records the output holds, and which offset the
+# replica and which revision it holds, how many records the output holds, and which offset the
 # source confirmed.
 slow_replica_observe_hold() {
     local case_dir="$1"
@@ -224,7 +232,7 @@ slow_replica_observe_hold() {
     committed="$(burst_load_committed "${slow_replica_group}" "${slow_replica_input}")" || return 1
     jq -c --argjson at_ms "$(epoch_ms)" --argjson behind "${behind}" --argjson output "${output}" \
         --argjson committed "${committed}" \
-        '{at_ms: $at_ms, behind: $behind, published: map(.published), replicated: map(.replicated),
+        '{at_ms: $at_ms, behind: $behind, published: [.branches[].published], replica: .replica,
           output_end: $output, committed: $committed}' \
         "${case_dir}/checkpoints-held.json" >>"${case_dir}/held.ndjson"
 }
@@ -283,12 +291,14 @@ slow_replica_settled() {
 
 # Summarizes in CASE_DIR/exercise.json what the run did to the replica: the placement before and
 # after, how long every look at the hold found both branches ahead of a replica that took no copy, and
-# whether every node stayed a member.
+# whether every node stayed a member. A replica reports the newest revision it holds of any branch. It
+# held the same revision of both when the run froze it, so a copy of either would have raised that.
 slow_replica_exercise() {
     local case_dir="$1"
     local members_proven="$2"
     jq -s --slurpfile before "${case_dir}/placement-before.json" \
         --slurpfile after "${case_dir}/placement-after.json" \
+        --slurpfile copied "${case_dir}/checkpoints-before.json" \
         --argjson ack_timeout "${slow_replica_ack_timeout}" --argjson hold "${slow_replica_hold}" \
         --argjson members "${members_proven}" '
         {owner: $before[0].owners[0], replica: $before[0].replica,
@@ -296,7 +306,8 @@ slow_replica_exercise() {
          ack_timeout_seconds: $ack_timeout, required_hold_seconds: $hold,
          looks: length, held_ms: (if length > 1 then .[-1].at_ms - .[0].at_ms else 0 end),
          always_behind: (length > 0 and all(.[]; .behind)),
-         replica_stood_still: ((map(.replicated) | unique | length) == 1),
+         replica_stood_still: ($copied[0].replica as $replica
+             | all($copied[0].branches[]; .published == $replica.revision) and all(.[]; .replica == $replica)),
          all_nodes_stayed_members: $members}' \
         "${case_dir}/held.ndjson" >"${case_dir}/exercise.json"
 }
@@ -375,7 +386,7 @@ run_slow_replica() {
         || recovery_fail product 'the graph or its replica is not where its placement rules put it; see slow-replica/placement-before.json'
     wait_for 'a copy of every newest save on the replica' "${slow_replica_checkpoint_bound}" \
         slow_replica_checkpoints_complete "${case_dir}/checkpoints-before" \
-        || recovery_fail product 'the replica did not hold the newest saves before the freeze; see slow-replica/checkpoints-before-page.json'
+        || recovery_fail product 'the replica did not hold the newest saves before the freeze; see slow-replica/checkpoints-before-saves.txt'
     local keeper_host="nervix-${slow_replica_keeper##*-}"
     slow_replica_counters "${case_dir}" before
 
@@ -393,7 +404,7 @@ run_slow_replica() {
     failure_category=injection
     wait_for 'both branches ahead of the replica' "${slow_replica_checkpoint_bound}" \
         slow_replica_checkpoints_behind "${case_dir}/checkpoints-first" \
-        || recovery_fail injection "the frozen ${slow_replica_keeper} still took copies; see slow-replica/checkpoints-first-page.json"
+        || recovery_fail injection "the frozen ${slow_replica_keeper} still took copies; see slow-replica/checkpoints-first-saves.txt"
     failure_category=observation
     : >"${case_dir}/held.ndjson"
     local held_ms=0
