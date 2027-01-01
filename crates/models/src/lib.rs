@@ -110,6 +110,7 @@ mod reset_wasm_state;
 mod resource;
 mod resource_binding;
 mod restore;
+mod run_admission;
 mod schedule;
 mod scheduled_domain;
 pub use mqtt_session_retirement::OwedSessionRetirements;
@@ -594,6 +595,12 @@ pub use restore::{
     ExistingUserPolicy, Restore, RestoreArchive, RestoreLifecycle, RestoreMode, RestoreReport,
     RestoreScope, RestoreState, RestoreStateAuthority, RestoreStep, RestoreStepOutcome,
     RestoreStepReport, RestoredDomain, RestoredUsers,
+};
+pub use run_admission::{
+    AdmissionGeneration, AdmissionGenerationExhausted, AuthorizedUnitAssignment,
+    AuthorizedUnitRole, CommittedRunAdmissionRequest, ProposeRunAdmissionDecision,
+    ProposeRunAdmissionRequest, RunAdmissionBasis, RunAdmissionDecision, RunAdmissionId,
+    RunAdmissionRejection, authorize_primary_under_move, validate_run_admission_boundaries,
 };
 pub use schedule::{
     ClusterSchedule, DomainNodeUnitRef, DomainSchedule, EntityGateTargets, NodeUnitRef,

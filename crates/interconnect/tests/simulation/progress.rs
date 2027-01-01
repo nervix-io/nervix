@@ -357,6 +357,7 @@ fn progress_through_partition_and_hold(run: ScenarioRun) -> Result<(), Simulatio
                         held_rx.borrow().get(&reporter_identity()),
                         Some(&ApplicationProgress {
                             identity: reporter_identity(),
+                            admission_generation: nervix_models::AdmissionGeneration::FIRST,
                             authoritative: Some(9),
                             runtime_prepared: Some(3),
                             runtime_ready: Some(3),
@@ -384,6 +385,7 @@ fn progress_through_partition_and_hold(run: ScenarioRun) -> Result<(), Simulatio
                         held_rx.borrow().get(&failing_identity()),
                         Some(&ApplicationProgress {
                             identity: failing_identity(),
+                            admission_generation: nervix_models::AdmissionGeneration::FIRST,
                             authoritative: Some(7),
                             runtime_prepared: Some(1),
                             runtime_ready: None,
@@ -417,6 +419,7 @@ fn progress_through_partition_and_hold(run: ScenarioRun) -> Result<(), Simulatio
                         held_rx.borrow().get(&failing_identity()),
                         Some(&ApplicationProgress {
                             identity: failing_identity(),
+                            admission_generation: nervix_models::AdmissionGeneration::FIRST,
                             authoritative: Some(7),
                             runtime_prepared: Some(2),
                             runtime_ready: None,

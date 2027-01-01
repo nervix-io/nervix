@@ -56,7 +56,12 @@ retains the branch conservatively until the table arrives and then reconciles. B
 how many branches each entry-point route currently holds.
 
 A node can't always tell that it missed something. A server that was paused, for example, does not
-know that it stood still. If the branch `beta` began meanwhile, and the server then takes over a
+know that it stood still. Before a returning run (or a re-admitted run whose earlier grant was
+revoked in consensus) restores branch state, runs passive recovery, publishes progress, or
+activates any branch-owned unit, it must receive a fresh run-bound scheduler admission decision
+after its own admission request, bound to its exact node identity, incarnation, and
+`AdmissionGeneration`. Progress reports carry that `AdmissionGeneration` so late reports from an
+earlier admission inside the same process cannot cross into the new admission. If the branch `beta` began meanwhile, and the server then takes over a
 window that holds rows of `beta`, its own table doesn't name `beta`. So a unit that restored
 branches asks the partition's owner first whether that table is current:
 

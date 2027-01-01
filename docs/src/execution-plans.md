@@ -370,8 +370,14 @@ it ([Planned Ownership Handoffs And Failover](control-plane.md#planned-ownership
 Should such an execution ever be found, application reports it as a warning and plans the domain
 as one the node does not run yet, so its next change replaces the execution
 ([Incremental Changes And Rebuilds](#incremental-changes-and-rebuilds)). A node starting after a
-forced ending first establishes its committed-state catch-up fence before installing execution;
-an earlier owner's local state cannot make it act under an obsolete assignment.
+forced ending — or re-establishing admission within the same process after its previous grant was
+revoked — first establishes its committed-state catch-up fence and waits for a matching run-bound
+scheduler admission decision after its admission request before publishing a registry view,
+installing execution routes, running passive recovery, reporting prepared or ready progress, or
+activating ingestors; an earlier owner's local state cannot make it act under an obsolete
+assignment. Every publication, installation, and activation step rechecks that its active
+admission grant is still committed in consensus, and remote statement entity gates wait until the
+returning server has prepared the statement's base `required_revision` before closing relays.
 
 A local installation, and the activation that starts a prepared revision's ingestors, runs to its
 end once it has begun. The runtime admission orders both through one turn: a caller waits for the

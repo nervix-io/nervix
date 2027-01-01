@@ -171,6 +171,91 @@ impl SessionServiceImpl {
             }
             self.require_leading_move_holder(&request.operation, &request.domain)?;
         }
+        // A returning server takes part in a statement's entity gate only after it is admitted
+        // and has completed its initial post-return installation through the statement's base
+        // revision, so it cannot close a relay while still running an ingestor that a change
+        // committed while it was away already dropped. An already-admitted server that has
+        // already prepared a revision in its current admission generation does not stall here
+        // if another domain fails an entity swap or its installation is transiently lagging.
+        if let Some(required_revision) = request.required_revision
+            && required_revision > 0
+            && (!self
+                .inner
+                .runtime_admission
+                .verify_still_admitted(&self.inner.consensus)
+                || self
+                    .inner
+                    .application_progress
+                    .local()
+                    .runtime_prepared
+                    .is_none())
+        {
+            let ready = async {
+                let mut admitted = self.inner.runtime_admission.subscribe_admitted();
+                let mut progress = self.inner.application_progress.subscribe_local();
+                loop {
+                    nervix_primitives::task::consume_budget().await;
+                    drop(admitted.borrow_and_update());
+                    let local = progress.borrow_and_update().clone();
+                    if self
+                        .inner
+                        .runtime_admission
+                        .verify_still_admitted(&self.inner.consensus)
+                        && local
+                            .runtime_prepared
+                            .is_some_and(|prepared| prepared >= required_revision)
+                    {
+                        return Ok(());
+                    }
+                    nervix_primitives::select! {
+                        biased;
+                        _ = self.inner.drain_support_shutdown.cancelled() => {
+                            return Err(RemoteOperationFailure::failed(
+                                RemoteOperationSubject::domain(&request.domain),
+                                "server stopped while waiting to install the base revision for \
+                                 entity gate engagement",
+                            ));
+                        }
+                        changed = admitted.changed() => {
+                            if changed.is_err() {
+                                return Err(RemoteOperationFailure::failed(
+                                    RemoteOperationSubject::domain(&request.domain),
+                                    "runtime admission watch closed before entity gate engagement",
+                                ));
+                            }
+                        }
+                        changed = progress.changed() => {
+                            if changed.is_err() {
+                                return Err(RemoteOperationFailure::failed(
+                                    RemoteOperationSubject::domain(&request.domain),
+                                    "application progress watch closed before entity gate engagement",
+                                ));
+                            }
+                        }
+                    }
+                }
+            };
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds waiting for a returning server to install the statement's base revision \
+                 by the entity gate lease",
+                timeout_at(lease.deadline, ready)
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(RemoteOperationFailure::failed(
+                        RemoteOperationSubject::domain(&request.domain),
+                        format!(
+                            "node '{}' has not yet installed base revision {required_revision} \
+                             required to engage the entity gate",
+                            self.inner.consensus.local_node_id()
+                        ),
+                    ));
+                }
+            }
+        }
         self.inner
             .runtime
             .engage_entity_gate_operation(

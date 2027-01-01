@@ -188,7 +188,7 @@ fn bolero_consensus_state_records_recover_every_stored_value() {
 
 /// The tag every keyed state-machine record family's keys begin with, in the order recovery loads
 /// them.
-const RECORD_TAGS: [u8; 26] = *b"sUdaucvronfCgxItPphijyklqe";
+const RECORD_TAGS: [u8; 28] = *b"sUdaucvronfCgADxItPphijyklqe";
 
 impl StateKeyspace {
     /// Every record the state-machine keyspace holds, keyed by its raw key.

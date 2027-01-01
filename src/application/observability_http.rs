@@ -81,7 +81,8 @@ impl ObservedNode {
         StartProgress {
             initialized: self.initialization.is_ready(),
             leader_known: self.consensus.current_leader().await.is_some(),
-            graphs_loaded: self.runtime_admission.has_loaded_graphs(),
+            graphs_loaded: self.runtime_admission.is_admitted()
+                && self.runtime_admission.has_loaded_graphs(),
         }
         .readiness()
     }

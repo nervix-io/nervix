@@ -144,7 +144,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "6bca24b44c7ae415", "_", $role)
+        concat!("raft_", "c4e91f3a8072bd56", "_", $role)
     };
 }
 
@@ -348,6 +348,7 @@ struct StateMetadata {
     last_applied_log_id: Option<LogIdOf>,
     last_membership: Arc<StoredMembershipOf>,
     runtime_revision: u64,
+    placement_generation: u64,
     parameters: Option<nervix_models::ClusterParameterRecord>,
     password_work: Option<nervix_models::PasswordCost>,
     user_directory_bootstrap: nervix_models::UserDirectoryBootstrap,
@@ -362,6 +363,7 @@ struct StateMetadataRecord {
     last_applied_log_id: Option<LogIdRecord>,
     last_membership: StoredMembershipRecord,
     runtime_revision: u64,
+    placement_generation: u64,
     parameters: Option<nervix_models::ClusterParameterRecord>,
     password_work: Option<nervix_models::PasswordCost>,
     user_directory_bootstrap: nervix_models::UserDirectoryBootstrap,
@@ -377,6 +379,7 @@ impl From<&StateMetadata> for StateMetadataRecord {
             last_applied_log_id: value.last_applied_log_id.clone().map(Into::into),
             last_membership: StoredMembershipRecord::from(value.last_membership.as_ref()),
             runtime_revision: value.runtime_revision,
+            placement_generation: value.placement_generation,
             parameters: value.parameters,
             password_work: value.password_work,
             user_directory_bootstrap: value.user_directory_bootstrap,
@@ -400,6 +403,7 @@ impl TryFrom<StateMetadataRecord> for StateMetadata {
                     .map_err(crate::durable_batch::storage_report_io)?,
             ),
             runtime_revision: value.runtime_revision,
+            placement_generation: value.placement_generation,
             parameters: value.parameters,
             password_work: value.password_work,
             user_directory_bootstrap: value.user_directory_bootstrap,
@@ -420,6 +424,7 @@ impl From<&StateMachineData> for StateMetadata {
             last_applied_log_id: state.last_applied_log_id.clone(),
             last_membership: state.last_membership.clone(),
             runtime_revision: state.runtime_revision,
+            placement_generation: state.placement_generation,
             parameters: state.parameters,
             password_work: state.password_work,
             user_directory_bootstrap: state.user_directory_bootstrap,
@@ -534,6 +539,7 @@ impl StateMachineData {
             last_applied_log_id,
             last_membership,
             runtime_revision,
+            placement_generation,
             parameters,
             password_work,
             user_directory_bootstrap,
@@ -560,6 +566,7 @@ impl StateMachineData {
             last_applied_log_id,
             last_membership,
             runtime_revision,
+            placement_generation,
             parameters,
             password_work,
             user_directory_bootstrap,
@@ -579,6 +586,8 @@ impl StateMachineData {
             node_admission_fences: Records::load(b'f', sm, failures)?,
             node_records: Records::load(b'C', sm, failures)?,
             node_losses: Records::load(b'g', sm, failures)?,
+            run_admission_requests: Records::load(b'A', sm, failures)?,
+            run_admission_decisions: Records::load(b'D', sm, failures)?,
             domain_mutations: Records::load(b'x', sm, failures)?,
             domain_restore_installations: Records::load(b'I', sm, failures)?,
             transactions: crate::transaction_records::TransactionRecords::load(sm, failures)?,
@@ -603,6 +612,7 @@ impl StateMachineData {
         self.schedule.check_recovered()?;
         self.check_recovered_entity_labels()?;
         self.check_recovered_node_losses()?;
+        self.check_recovered_run_admissions()?;
         self.check_recovered_password_work()?;
         // Every family above read only the keys under its own tag, so a record under any other
         // key would otherwise be left in place unread. The metadata record is the one other key.
@@ -646,6 +656,43 @@ impl StateMachineData {
                 .get(node)
                 .map(|committed| committed.record.identity().incarnation());
             if recorded != Some(loss.incarnation) {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that every recovered run-admission request and decision matches its node's
+    /// recovered record and satisfies log-index and loss invariants.
+    fn check_recovered_run_admissions(&self) -> io::Result<()> {
+        for (node, request) in self.run_admission_requests.iter() {
+            let Some(recorded) = self.node_records.get(node) else {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            };
+            if recorded.record.identity() != &request.admission.run {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        for (node, decision) in self.run_admission_decisions.iter() {
+            let Some(recorded) = self.node_records.get(node) else {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            };
+            if recorded.record.identity() != &decision.admission.run {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+            if self.node_losses.contains_key(node) {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+            if nervix_models::validate_run_admission_boundaries(
+                decision.admission.run.incarnation(),
+                decision.admission.generation,
+                decision.basis.request_log_index,
+                decision.admission.run.incarnation(),
+                decision.admission.generation,
+                decision.basis,
+            )
+            .is_err()
+            {
                 return Err(io::Error::other(StorageFailure::InvalidState));
             }
         }
@@ -696,6 +743,8 @@ impl StateMachineData {
             self.node_admission_fences.len(),
             self.node_records.len(),
             self.node_losses.len(),
+            self.run_admission_requests.len(),
+            self.run_admission_decisions.len(),
             self.domain_mutations.len(),
             self.domain_restore_installations.len(),
             self.transactions.len(),
@@ -713,11 +762,20 @@ impl StateMachineData {
     /// Apply one committed entry: its log position, the membership it carries and its command.
     fn apply_entry(&mut self, entry: &EntryOf<TypeConfig>) -> AppliedConsensusCommand {
         self.last_applied_log_id = Some(entry.log_id.clone());
-        if let Some(membership) = entry.get_membership() {
+        let membership_changed = if let Some(membership) = entry.get_membership() {
             self.last_membership = Arc::new(StoredMembership::new(
                 Some(entry.log_id.clone()),
                 membership,
             ));
+            true
+        } else {
+            false
+        };
+        if membership_changed {
+            self.placement_generation = self
+                .placement_generation
+                .checked_add(1)
+                .assured("placement generation cannot overflow u64 in a cluster lifetime");
         }
         let EntryPayload::Normal(command) = &entry.payload else {
             return AppliedConsensusCommand::applied(StateMachineChanges::default());
@@ -738,6 +796,24 @@ impl StateMachineData {
         let checkpoint_lineages_changed =
             earlier_lineages.is_some_and(|earlier| earlier != self.checkpoint_lineages());
         self.record_runtime_revision(entry.log_id.index, &applied, checkpoint_lineages_changed);
+        let is_run_admission_command = matches!(
+            command,
+            ConsensusCommand::RequestRunAdmission { .. }
+                | ConsensusCommand::CommitRunAdmissionDecision { .. }
+        );
+        if !membership_changed
+            && !is_run_admission_command
+            && (applied.schedule_changed
+                || applied.moves_changed
+                || applied.domains_changed
+                || applied.placement_changed
+                || checkpoint_lineages_changed)
+        {
+            self.placement_generation = self
+                .placement_generation
+                .checked_add(1)
+                .assured("placement generation cannot overflow u64 in a cluster lifetime");
+        }
         applied
     }
 
@@ -831,6 +907,18 @@ impl StateMachineData {
             .write_changes(&preceding.node_records, b'C', batch, sm)?;
         self.node_losses
             .write_changes(&preceding.node_losses, b'g', batch, sm)?;
+        self.run_admission_requests.write_changes(
+            &preceding.run_admission_requests,
+            b'A',
+            batch,
+            sm,
+        )?;
+        self.run_admission_decisions.write_changes(
+            &preceding.run_admission_decisions,
+            b'D',
+            batch,
+            sm,
+        )?;
         self.domain_restore_installations.write_changes(
             &preceding.domain_restore_installations,
             b'I',

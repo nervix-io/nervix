@@ -14,6 +14,8 @@ usage:
       --min-window-ms N --max-gap-ms N --output FILE
   verify-recovery-evidence.sh admission --log FILE --not-before-ns NS [--pre-admission FILE]
       --output FILE
+  verify-recovery-evidence.sh early-reaffirmation --samples FILE --prior-group FILE --address ADDRESS
+      --log FILE --not-before-ns NS --clock-log FILE --caught-up-index N --output FILE
   verify-recovery-evidence.sh ownership --before FILE --after FILE --samples FILE --output FILE
   verify-recovery-evidence.sh registry-reads --reads FILE --expected-reads N --expected-cut VALUE
       --log FILE --output FILE
@@ -415,6 +417,125 @@ ownership() {
     finish_verdict "${output}" 'whole-cluster restart ownership'
 }
 
+early_reaffirmation() {
+    local samples="" prior_group="" address="" log="" not_before_ns="" clock_log="" caught_up_index="" output=""
+    while [[ "$#" -gt 0 ]]; do
+        case "$1" in
+            --samples | --prior-group | --address | --log | --not-before-ns | --clock-log | --caught-up-index | --output)
+                [[ "$#" -ge 2 ]] || fail_usage "$1 requires a value"
+                case "$1" in
+                    --samples) samples="$2" ;;
+                    --prior-group) prior_group="$2" ;;
+                    --address) address="$2" ;;
+                    --log) log="$2" ;;
+                    --not-before-ns) not_before_ns="$2" ;;
+                    --clock-log) clock_log="$2" ;;
+                    --caught-up-index) caught_up_index="$2" ;;
+                    --output) output="$2" ;;
+                esac
+                shift 2
+                ;;
+            *) fail_usage "unknown early-reaffirmation argument: $1" ;;
+        esac
+    done
+    [[ -n "${output}" ]] || fail_usage '--output is required'
+    [[ "${address}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail_usage "invalid node address: ${address}"
+    [[ "${not_before_ns}" =~ ^[0-9]+$ ]] || fail_usage '--not-before-ns must be a nanosecond Unix time'
+    [[ "${caught_up_index}" =~ ^[0-9]+$ ]] || fail_usage '--caught-up-index must be an integer'
+    require_file "${samples}"
+    require_file "${prior_group}"
+    require_file "${log}"
+    [[ -f "${clock_log}" ]] || fail_usage "clock observer log is missing: ${clock_log}"
+    jq -e '(.members | type == "array")' "${prior_group}" >/dev/null 2>&1 \
+        || fail_usage "prior consumer group snapshot does not match its contract: ${prior_group}"
+    jq -s -e '
+        length > 0
+        and all(.[]; (.at_ms | type == "number")
+            and (.listeners | type == "object")
+            and (.members | type == "array")
+            and (.graph_messages | type == "number")
+            and (.emitter_messages | type == "number")
+            and (.admitted_logged | type == "boolean")
+            and (.scheduler_decision_logged | type == "boolean")
+            and (.last_applied | type == "number"))
+    ' "${samples}" >/dev/null 2>&1 \
+        || fail_usage "early-reaffirmation samples do not match their contract: ${samples}"
+
+    local admitted_ns request_index decision_index admission_gen
+    admitted_ns="$(first_log_ns "${log}" 'runtime execution admitted after linearizable consensus catch-up')"
+    request_index="$(grep -F -m 1 'runtime execution admitted after linearizable consensus catch-up' "${log}" \
+        | sed -n 's/.*request_log_index=\([0-9][0-9]*\).*/\1/p' || true)"
+    decision_index="$(grep -F -m 1 'runtime execution admitted after linearizable consensus catch-up' "${log}" \
+        | sed -n 's/.*scheduler_decision_log_index=\([0-9][0-9]*\).*/\1/p' || true)"
+    admission_gen="$(grep -F -m 1 'runtime execution admitted after linearizable consensus catch-up' "${log}" \
+        | sed -n 's/.*admission_generation=\([0-9][0-9]*\).*/\1/p' || true)"
+    local first_clock_tick_ns
+    first_clock_tick_ns="$(awk -v start="${not_before_ns}" '$1 >= start && index($0, "] tick: generation ") { print $1; exit }' "${clock_log}" || true)"
+
+    jq -s \
+        --slurpfile prior "${prior_group}" \
+        --arg address "${address}" \
+        --argjson not_before "${not_before_ns}" \
+        --argjson caught_up_index "${caught_up_index}" \
+        --argjson admitted "${admitted_ns:-null}" \
+        --argjson request_index "${request_index:-null}" \
+        --argjson decision_index "${decision_index:-null}" \
+        --argjson admission_gen "${admission_gen:-null}" \
+        --argjson first_clock_tick "${first_clock_tick_ns:-null}" '
+        sort_by(.at_ms) as $samples
+        | [$prior[0].members[] | select(.address == $address) | .consumer] as $prior_consumers
+        | [$samples[] | select(.scheduler_decision_logged | not)] as $before_decision
+        | [$before_decision[] | select(.last_applied >= $caught_up_index)] as $caught_up_waiting
+        | {
+            admitted_with_scheduler_decision: (
+                $admitted != null
+                and $admitted >= $not_before
+                and $request_index != null
+                and $decision_index != null
+                and $decision_index > $request_index
+                and $admission_gen != null
+                and $admission_gen >= 1
+            ),
+            observed_caught_up_before_decision: (($caught_up_waiting | length) > 0),
+            never_admitted_without_decision: all($before_decision[]; .admitted_logged | not),
+            zero_intake_before_decision: all($before_decision[]; .graph_messages == 0),
+            zero_output_before_decision: all($before_decision[]; .emitter_messages == 0),
+            no_kafka_membership_before_decision: all($before_decision[];
+                all(.members[]; .address != $address or (.consumer as $c | ($prior_consumers | index($c)) != null))
+            ),
+            no_clock_publication_before_decision: (
+                $decision_index != null
+                and $admitted != null
+                and ($first_clock_tick == null or $first_clock_tick >= $admitted)
+            ),
+            clock_published_after_decision: (
+                $decision_index != null
+                and $admitted != null
+                and $first_clock_tick != null
+                and $first_clock_tick >= $admitted
+            )
+          } as $checks
+        | {
+            verdict: (if all($checks[]; .) then "pass" else "fail" end),
+            address: $address,
+            prior_consumers: $prior_consumers,
+            samples: ($samples | length),
+            samples_before_decision: ($before_decision | length),
+            caught_up_samples_before_decision: ($caught_up_waiting | length),
+            caught_up_index: $caught_up_index,
+            not_before_ns: $not_before,
+            admitted_logged_ns: $admitted,
+            request_log_index: $request_index,
+            scheduler_decision_log_index: $decision_index,
+            admission_generation: $admission_gen,
+            first_clock_tick_ns: $first_clock_tick,
+            checks: $checks,
+            failures: [$checks | to_entries[] | select(.value | not) | .key]
+          }
+    ' "${samples}" >"${output}"
+    finish_verdict "${output}" 'early same-name restart reaffirmation'
+}
+
 mode="${1:-}"
 [[ -n "${mode}" ]] || { usage; exit 2; }
 shift
@@ -422,6 +543,7 @@ case "${mode}" in
     snapshot-catch-up) snapshot_catch_up "$@" ;;
     pre-admission) pre_admission "$@" ;;
     admission) admission "$@" ;;
+    early-reaffirmation) early_reaffirmation "$@" ;;
     ownership) ownership "$@" ;;
     registry-reads) registry_reads "$@" ;;
     -h | --help) usage ;;

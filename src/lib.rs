@@ -152,6 +152,20 @@ impl ConfiguredFaultInjection {
     ) {
     }
 
+    /// A node built without the test harness never holds a scheduler run-admission decision.
+    pub(crate) const fn is_run_admission_decision_held(
+        &self,
+        _node: &nervix_models::ClusterNodeName,
+    ) -> bool {
+        false
+    }
+
+    /// A node built without the test harness never releases a held scheduler run-admission
+    /// decision.
+    pub(crate) async fn wait_for_run_admission_decision_release(&self) {
+        std::future::pending::<()>().await;
+    }
+
     /// A node built without the test harness always has the product's largest membership.
     pub(crate) const fn lowered_membership(&self) -> Option<usize> {
         None

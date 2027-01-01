@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use admitted_connection::AdmittingListener;
-use ahash::{HashMap, HashMapExt, HashSet, RandomState};
+use ahash::{HashSet, RandomState};
 use authentication::{AuthenticationSalts, prepare_user_record};
 use automatic_schedule::AutomaticSchedulePublication;
 use background_task::{
@@ -59,10 +59,7 @@ use cli_values::{parse_human_bytes, parse_human_duration, parse_trace_sample_rat
 use client_consumers::ClientConsumerRouter;
 use client_endpoint_availability::ClientEndpointAvailability;
 use client_producers::ClientProducerRouter;
-use domain_clock::{
-    DomainClockAttachmentSenders, DomainClockRetirements, DomainClockTask,
-    reconcile_domain_clock_tasks, run_domain_clock_authority_reconciliation,
-};
+use domain_clock::{run_domain_clock_authority_reconciliation, run_domain_clock_reconciliation};
 use error_stack::{Report, ResultExt};
 use failure_detection::FailureDetection;
 use futures_util::{future::join_all, stream};
@@ -97,7 +94,7 @@ use nervix_interconnect::{
     Transport, TransportIdentity,
 };
 use nervix_models::{
-    DomainName, DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, PhysicalMemory, UserName,
+    DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, PhysicalMemory, UserName,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -213,6 +210,7 @@ mod placement_groups;
 mod preflight;
 mod prepared_takeovers;
 mod recorded_move;
+mod run_admission_decisions;
 mod user_inspection;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
@@ -801,7 +799,7 @@ impl Application {
         let application_progress =
             completion::ApplicationProgressState::new(local_health_identity.clone());
         let completion_exchanges = completion::CompletionExchanges::new();
-        let (domain_clock_attachments, mut clock_attachment_installation) =
+        let (domain_clock_attachments, clock_attachment_installation) =
             domain_clock::DomainClockAttachments::new(application_progress.identity());
         let branch_exchange_handlers = branch_ownership::register_branch_exchange_handlers(
             &interconnect,
@@ -980,7 +978,6 @@ impl Application {
         #[cfg(feature = "testing")]
         let fault_injection_for_reconcile = fault_injection.clone();
         let consensus_for_reconcile = consensus.proposer();
-        let runtime_admission_for_reconcile = runtime_admission.clone();
         let runtime_for_reconcile = runtime.clone();
         let reconcile_shutdown = shutdown.clone();
         let cluster_for_membership_reconcile = cluster.clone();
@@ -1644,13 +1641,9 @@ impl Application {
                             .iter()
                             .cloned()
                             .collect::<BTreeSet<_>>();
-                        // A node that has not installed an admitted revision yet has no graph to
-                        // plan from, and schedules nothing until it has.
-                        let Some(registry_view) = runtime_admission_for_reconcile.registry_view()
-                        else {
-                            break;
-                        };
-                        let active_graphs = registry_view.active_graphs();
+                        let active_graphs = service_for_reconcile
+                            .scheduling_active_graphs(current_schedule)
+                            .await;
                         let active_domains = active_graphs
                             .iter()
                             .map(|(domain, _)| domain.clone())
@@ -1829,6 +1822,12 @@ impl Application {
                             }
                         }
                         if !automatic_decision_published {
+                            if service_for_reconcile
+                                .reconcile_run_admission_decisions(&publication)
+                                .await
+                            {
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -1839,8 +1838,11 @@ impl Application {
                 #[cfg(feature = "testing")]
                 fault_injection_for_reconcile
                     .finish_relayed_voter_scheduling(consensus_for_reconcile.local_node_id());
+                let run_admission_released =
+                    service_for_reconcile.wait_for_run_admission_decision_release();
                 nervix_primitives::select! {
                     _ = reconcile_shutdown.cancelled() => break,
+                    _ = run_admission_released => {}
                     _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Leader scheduling pass re-reads consensus, run evidence and registry every second. https://app.clickup.com/t/86bd9guau", sleep(scheduling_interval)) => {}
                 }
             }
@@ -2548,57 +2550,12 @@ impl Application {
         let clock_service = service.clone();
         let clock_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            let mut domain_state_rx = clock_service.inner.runtime.subscribe_domain_state();
-            // The clock owner installs committed authority fences ahead of graph installation and
-            // attaches after each runtime revision its domain clocks match, so it follows committed
-            // domain and schedule changes itself.
-            let mut committed_domains_rx = clock_service.inner.consensus.subscribe_domains();
-            let mut committed_schedule_rx = clock_service.inner.consensus.subscribe_schedule();
-            let mut tasks: HashMap<DomainName, DomainClockTask> = HashMap::new();
-            let mut retirements = DomainClockRetirements::default();
-            let mut attachment_senders = DomainClockAttachmentSenders::default();
-
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let state = clock_service.inner.consensus.current_runtime_state().await;
-                clock_service.install_committed_domain_clocks(&state);
-                reconcile_domain_clock_tasks(
-                    &clock_service,
-                    &clock_shutdown,
-                    &state,
-                    &mut tasks,
-                    &mut retirements,
-                    &mut clock_attachment_installation,
-                )
-                .await;
-                attachment_senders.reconcile(&clock_service, &clock_shutdown, &state).await;
-                nervix_primitives::select! {
-                    _ = clock_shutdown.cancelled() => break,
-                    changed = domain_state_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    changed = committed_domains_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    changed = committed_schedule_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    _ = retirements.join_next(), if !retirements.is_empty() => {}
-                }
-            }
-
-            clock_attachment_installation.clear();
-            attachment_senders.stop_all().await;
-            for (_, task) in tasks {
-                task.task.stop().await;
-            }
-            retirements.stop_all().await;
+            run_domain_clock_reconciliation(
+                clock_service,
+                clock_shutdown,
+                clock_attachment_installation,
+            )
+            .await;
         }));
 
         let partition_topology_service = service.clone();

@@ -1078,7 +1078,9 @@ pub(in crate::application) async fn build_test_service_inner(
     );
     // The fixture's node leads its one-voter cluster and has applied all it committed, so it
     // publishes the registry view of that state, as runtime admission does at a node's first
-    // installation; a read before the test's first change would otherwise wait for one.
+    // installation; a read before the test's first change would otherwise wait for one. It does
+    // not spawn the full leader scheduling loop, so spawn a lightweight admission-decision watcher
+    // that answers any pending `RequestRunAdmission` through the production reconciler.
     let observer = consensus.observer();
     let parameters = observer
         .cluster_parameters()
@@ -1089,6 +1091,44 @@ pub(in crate::application) async fn build_test_service_inner(
         .install_registry_view(&observer.current_runtime_state().await, &parameters)
         .await
         .assured("the fixture's committed state holds no Models that fail to build");
+    let admission_service = service.clone();
+    service.inner.service_tasks.spawn(async move {
+        let mut placement = admission_service
+            .inner
+            .consensus
+            .subscribe_placement_inputs();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            drop(placement.borrow_and_update());
+            if !admission_service
+                .inner
+                .consensus
+                .pending_run_admissions()
+                .is_empty()
+                && let Ok(automatic_schedule_input) = admission_service
+                    .inner
+                    .consensus
+                    .automatic_schedule_input()
+                    .await
+            {
+                let run_evidence = admission_service.run_evidence().await;
+                let member_runs = super::member_runs::MemberRuns::of(
+                    automatic_schedule_input.topology(),
+                    &run_evidence,
+                );
+                let publication = super::automatic_schedule::AutomaticSchedulePublication {
+                    committed: &automatic_schedule_input,
+                    member_runs: &member_runs,
+                };
+                let _ = admission_service
+                    .reconcile_run_admission_decisions(&publication)
+                    .await;
+            }
+            if placement.changed().await.is_err() {
+                break;
+            }
+        }
+    });
     // The node's authoritative writer: the service's barriers read this incarnation's applied
     // revision from its progress record.
     service

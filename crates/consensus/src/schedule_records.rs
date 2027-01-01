@@ -266,6 +266,32 @@ impl ScheduleRecords {
             .flat_map(|units| units.iter())
     }
 
+    /// Every unit record across all domains, keyed by domain and unit identity.
+    pub(crate) fn all_unit_records(
+        &self,
+    ) -> BTreeMap<DomainName, BTreeMap<NodeUnitRef, UnitRecord>> {
+        self.units
+            .iter()
+            .map(|(domain, units)| {
+                let by_unit = units
+                    .iter()
+                    .map(|(unit, record)| (unit.clone(), record.clone()))
+                    .collect();
+                (domain.clone(), by_unit)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_unit_for_test(
+        &mut self,
+        domain: &DomainName,
+        unit: NodeUnitRef,
+        record: UnitRecord,
+    ) {
+        self.put_unit(domain, unit, record);
+    }
+
     /// Every move the units of every domain take part in.
     pub(crate) fn recorded_moves(&self) -> RecordedMoves {
         let mut moves = RecordedMoves::default();

@@ -548,8 +548,10 @@ Exactly-Once](#replay-duplicates-and-exactly-once) describes what a redelivered 
 
 ### Recovered And Moved Owners
 
-A restarted node executes nothing until a linearizable read proves it has applied the committed
-schedule, so a former owner cannot resume a branch the cluster moved while it was away. See
+A restarted node executes nothing — neither passive recovery, branch restoration, WASM state
+resets, nor guest activation — until a linearizable read and a matching post-return run-bound
+scheduler admission decision confirm this run's authorized units, so a former owner cannot resume a
+branch the cluster moved or switched while it was away. See
 [Recovered Ownership Is Fenced](./shutdown.md#recovered-ownership-is-fenced). During execution, the
 authority check before every save refuses a save whose placement or ownership moved on while its
 callback ran, and its inputs with it.

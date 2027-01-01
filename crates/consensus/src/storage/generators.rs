@@ -1647,6 +1647,7 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
     };
     let last_membership = Arc::new(stored_membership(arbitrary));
     let runtime_revision = arbitrary.entropy().any_u64();
+    let placement_generation = arbitrary.entropy().any_u64();
 
     let mut state = StateMachineData {
         cluster_identity: optional(arbitrary, crate::cluster_identity::tests::identity)
@@ -1656,6 +1657,7 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
         last_applied_log_id,
         last_membership,
         runtime_revision,
+        placement_generation,
         ..StateMachineData::default()
     };
     state.licensing = state
@@ -1728,12 +1730,50 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let committed = committed_node_record(arbitrary);
         let run = committed.record.identity().clone();
+        let node_record_revision = committed.revision;
         state.node_records.insert(run.node_id().clone(), committed);
         // A verdict is only ever about the run its node's record names.
-        if arbitrary.entropy().flag() {
+        let is_lost = arbitrary.entropy().flag();
+        if is_lost {
             let mut loss = arbitrary.node_loss();
             loss.incarnation = run.incarnation();
             state.node_losses.insert(run.node_id().clone(), loss);
+        }
+        if arbitrary.entropy().flag() {
+            let generation = nervix_models::AdmissionGeneration::new(arbitrary.positive_u64());
+            let request_log_index = arbitrary.entropy().boundary_biased(0..=u64::MAX - 2);
+            state.run_admission_requests.insert(
+                run.node_id().clone(),
+                nervix_models::CommittedRunAdmissionRequest {
+                    admission: nervix_models::RunAdmissionId::new(run.clone(), generation),
+                    strict_read_log_index: request_log_index,
+                    request_log_index,
+                    node_record_revision,
+                },
+            );
+        } else if !is_lost && arbitrary.entropy().flag() {
+            let generation = nervix_models::AdmissionGeneration::new(arbitrary.positive_u64());
+            let request_log_index = arbitrary.entropy().boundary_biased(0..=u64::MAX - 2);
+            let scheduler_basis_log_index = request_log_index;
+            let decision_log_index = request_log_index
+                .checked_add(1)
+                .assured("request_log_index is bounded below u64::MAX - 1");
+            state.run_admission_decisions.insert(
+                run.node_id().clone(),
+                nervix_models::RunAdmissionDecision {
+                    admission: nervix_models::RunAdmissionId::new(run.clone(), generation),
+                    basis: nervix_models::RunAdmissionBasis {
+                        request_log_index,
+                        scheduler_basis_log_index,
+                        decision_log_index,
+                        runtime_revision,
+                        placement_generation,
+                        leader_term: arbitrary.entropy().any_u64(),
+                    },
+                    assigned_units: Vec::new(),
+                    authorized_clock_domains: Vec::new(),
+                },
+            );
         }
     }
     for _ in 0..arbitrary.entropy().count(RECORDS) {
@@ -2168,6 +2208,8 @@ enum CommandVariant {
     FenceNodeAdmission,
     RecordNodeLoss,
     WithdrawNodeLoss,
+    RequestRunAdmission,
+    CommitRunAdmissionDecision,
     PayMqttSessionRetirement,
     OpenTransaction,
     QueueTransactionStatement,
@@ -2253,6 +2295,8 @@ impl CommandVariant {
             ConsensusCommand::FenceNodeAdmission { .. } => Self::FenceNodeAdmission,
             ConsensusCommand::RecordNodeLoss { .. } => Self::RecordNodeLoss,
             ConsensusCommand::WithdrawNodeLoss { .. } => Self::WithdrawNodeLoss,
+            ConsensusCommand::RequestRunAdmission { .. } => Self::RequestRunAdmission,
+            ConsensusCommand::CommitRunAdmissionDecision { .. } => Self::CommitRunAdmissionDecision,
             ConsensusCommand::PayMqttSessionRetirement { .. } => Self::PayMqttSessionRetirement,
             ConsensusCommand::OpenTransaction { .. } => Self::OpenTransaction,
             ConsensusCommand::QueueTransactionStatement { .. } => Self::QueueTransactionStatement,
@@ -2575,6 +2619,40 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             run: arbitrary.node_identity(),
             tenure: leader_tenure(arbitrary),
         },
+        CommandVariant::RequestRunAdmission => ConsensusCommand::RequestRunAdmission {
+            request: Box::new(nervix_models::ProposeRunAdmissionRequest {
+                admission: nervix_models::RunAdmissionId::new(
+                    arbitrary.node_identity(),
+                    nervix_models::AdmissionGeneration::new(arbitrary.positive_u64()),
+                ),
+                strict_read_log_index: arbitrary.entropy().any_u64(),
+            }),
+        },
+        CommandVariant::CommitRunAdmissionDecision => {
+            let request_log_index = arbitrary.entropy().boundary_biased(0..=u64::MAX - 2);
+            let runtime_revision = arbitrary.entropy().any_u64();
+            let placement_generation = arbitrary.entropy().any_u64();
+            ConsensusCommand::CommitRunAdmissionDecision {
+                fence: crate::RunAdmissionDecisionFence {
+                    leader_tenure: leader_tenure(arbitrary),
+                    expected_placement_generation: placement_generation,
+                    expected_runtime_revision: runtime_revision,
+                    expected_node_record_revision: arbitrary.entropy().any_u64(),
+                },
+                decision: Box::new(nervix_models::ProposeRunAdmissionDecision {
+                    admission: nervix_models::RunAdmissionId::new(
+                        arbitrary.node_identity(),
+                        nervix_models::AdmissionGeneration::new(arbitrary.positive_u64()),
+                    ),
+                    request_log_index,
+                    scheduler_basis_log_index: request_log_index,
+                    runtime_revision,
+                    placement_generation,
+                    assigned_units: Vec::new(),
+                    authorized_clock_domains: Vec::new(),
+                }),
+            }
+        }
         CommandVariant::PayMqttSessionRetirement => ConsensusCommand::PayMqttSessionRetirement {
             domain: arbitrary.rule_name(),
             unit: nervix_models::NodeUnitRef::new(

@@ -1860,3 +1860,32 @@ The independent deadline timer and normal due polling continue while the stream
 is silent or reconnecting. [Cluster Licensing](node-settings.md#cluster-licensing) owns the public
 contract and settings; [Shared Licensing Protocol](licensing-protocol.md#notification-payloads)
 owns the hint payloads.
+
+## Run-Bound Scheduler Admission Decisions
+
+A returning server run — or an existing process whose previous admission grant was revoked after
+being recorded lost — cannot activate standing placement solely from its node name on disk after
+linearizable catch-up. After its own `NodeRecord` commits and a fresh strict quorum read applies
+locally, the node commits a `RequestRunAdmission` naming its exact `ClusterNodeIdentity`,
+non-zero `AdmissionGeneration`, and strict-read log index.
+
+The leader scheduling loop evaluates pending run-admission requests after reconciling schedules and
+server listener lists (building committed graphs directly from consensus inputs when the leader's
+own registry view is not yet published, so bootstrap, learners catching up, joint membership,
+single-voter clusters, and whole-cluster restarts always make progress). Before proposing
+`CommitRunAdmissionDecision`, the leader validates its leadership tenure, live run eligibility
+(excluding lost, terminating, or superseded runs), and canonical authorized units (honoring move
+phases so a `Switched` former source is never re-authorized). Commit-time fencing checks leader
+tenure, `placement_generation`, `runtime_revision`, and `node_record_revision`; if inputs moved,
+the scheduler immediately refreshes and retries. A returning server may be reaffirmed for identical
+placement, revision, and model digest, or authorized for zero units without rewriting unchanged
+Models.
+
+Every local publication and execution boundary — registry view publication, route installation,
+passive recovery, prepared and ready reports, ingestor activation, domain clock installation and
+tick publication, planned move activation, and WASM state resets — rechecks that the locally held
+decision still matches the committed consensus decision. Within a single process, revoking a grant
+advances `AdmissionGeneration` and resets `ApplicationProgress` so late progress reports from an
+earlier admission cannot satisfy a later barrier. Remote statement entity gates also carry the
+statement's base `required_revision` so a returning server waits until it has prepared that
+revision before closing relays.

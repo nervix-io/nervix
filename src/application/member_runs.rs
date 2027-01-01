@@ -149,6 +149,19 @@ impl MemberRuns {
         self.runs.contains_key(member)
     }
 
+    /// The current run identity of `member` if it counts.
+    pub(in crate::application) fn identity(
+        &self,
+        member: &ClusterNodeName,
+    ) -> Option<&ClusterNodeIdentity> {
+        self.runs.get(member).map(|run| &run.identity)
+    }
+
+    /// Whether `member` counts and advertised that it is terminating.
+    pub(in crate::application) fn is_terminating(&self, member: &ClusterNodeName) -> bool {
+        self.runs.get(member).is_some_and(|run| run.terminating)
+    }
+
     /// Every member that counts, voter or learner, in name order.
     pub(in crate::application) fn members(&self) -> impl Iterator<Item = &ClusterNodeName> {
         self.runs.keys()

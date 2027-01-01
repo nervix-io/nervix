@@ -696,4 +696,51 @@ EOF
     fi
 )
 
+# Early same-name restart reaffirmation: caught up before the post-return scheduler decision with
+# zero intake, zero output, zero Kafka membership and zero clock publication before admission, then
+# a matching scheduler decision with decision_log_index > request_log_index and ticks afterwards.
+early_dir="${tmp_dir}/early-reaffirmation"
+mkdir -p "${early_dir}"
+printf '{"members":[{"consumer":"rdkafka-prior","address":"10.0.0.12"}]}\n' >"${early_dir}/prior-group.json"
+cat >"${early_dir}/samples-pass.ndjson" <<'EOF'
+{"sample":"early-0","at_ms":10000,"listeners":{"session":true,"interconnect":true,"console":true,"observability":true,"status_route":true},"readyz":"unready","members":[{"consumer":"rdkafka-prior","address":"10.0.0.12"}],"graph_messages":0,"emitter_messages":0,"admitted_logged":false,"scheduler_decision_logged":false,"last_applied":42}
+{"sample":"early-1","at_ms":15000,"listeners":{"session":true,"interconnect":true,"console":true,"observability":true,"status_route":true},"readyz":"ready","members":[{"consumer":"rdkafka-new","address":"10.0.0.12"}],"graph_messages":4,"emitter_messages":2,"admitted_logged":true,"scheduler_decision_logged":true,"last_applied":44}
+EOF
+cat >"${early_dir}/node-pass.log" <<'EOF'
+2026-12-31T10:00:14.000000000Z INFO nervix: runtime execution admitted after linearizable consensus catch-up committed_log_index=43 request_log_index=43 scheduler_decision_log_index=44 admission_generation=1
+EOF
+admitted_pass_ns="$(date -d '2026-12-31T10:00:14.000000000Z' +%s%N)"
+restart_pass_ns="$(date -d '2026-12-31T10:00:10.000000000Z' +%s%N)"
+printf '%s [2026-12-31T10:00:14Z] tick: generation 1\n' "$((admitted_pass_ns + 500000000))" >"${early_dir}/clock-pass.log"
+"${verify}" early-reaffirmation \
+    --samples "${early_dir}/samples-pass.ndjson" \
+    --prior-group "${early_dir}/prior-group.json" \
+    --address 10.0.0.12 \
+    --log "${early_dir}/node-pass.log" \
+    --not-before-ns "${restart_pass_ns}" \
+    --clock-log "${early_dir}/clock-pass.log" \
+    --caught-up-index 40 \
+    --output "${early_dir}/pass.json" \
+    || fail "passing early-reaffirmation evidence was rejected: $(cat "${early_dir}/pass.json")"
+
+cat >"${early_dir}/node-no-decision.log" <<'EOF'
+2026-12-31T10:00:11.000000000Z INFO nervix: runtime execution admitted after linearizable consensus catch-up committed_log_index=43
+EOF
+cat >"${early_dir}/samples-fail.ndjson" <<'EOF'
+{"sample":"early-0","at_ms":11500,"listeners":{"session":true,"interconnect":true,"console":true,"observability":true,"status_route":true},"readyz":"ready","members":[{"consumer":"rdkafka-prior","address":"10.0.0.12"},{"consumer":"rdkafka-new-early","address":"10.0.0.12"}],"graph_messages":3,"emitter_messages":1,"admitted_logged":true,"scheduler_decision_logged":false,"last_applied":43}
+EOF
+printf '%s [2026-12-31T10:00:10Z] tick: generation 1\n' "$((restart_pass_ns + 500000000))" >"${early_dir}/clock-early.log"
+expect_rejected 'early admission without scheduler decision is rejected' \
+    "${verify}" early-reaffirmation \
+    --samples "${early_dir}/samples-fail.ndjson" \
+    --prior-group "${early_dir}/prior-group.json" \
+    --address 10.0.0.12 \
+    --log "${early_dir}/node-no-decision.log" \
+    --not-before-ns "${restart_pass_ns}" \
+    --clock-log "${early_dir}/clock-early.log" \
+    --caught-up-index 40 \
+    --output "${early_dir}/fail.json"
+jq -e '(.failures | index("no_kafka_membership_before_decision")) != null' "${early_dir}/fail.json" >/dev/null \
+    || fail "new post-restart Kafka consumer was not caught: $(cat "${early_dir}/fail.json")"
+
 printf 'chaos recovery self-test passed\n'

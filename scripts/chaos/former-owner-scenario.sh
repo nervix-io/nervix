@@ -27,6 +27,11 @@ former_owner_delivery_bound=90
 former_owner_registry_read_bound=900
 # The second domain whose graph definitions the majority changes while the former owner is down.
 former_owner_registry_domain=chaos_registry
+# The paced domain whose clock ticks prove that an early-restarted former owner publishes no clock
+# progress before its post-return scheduler decision.
+former_owner_clock_domain=chaos_clock
+former_owner_early_pause_sample_interval=1
+former_owner_early_pause_max_seconds=35
 
 former_owner_entity() {
     case "$1" in
@@ -60,7 +65,9 @@ node_log_contains() {
     local container_id="$1"
     local since="$2"
     local text="$3"
-    run_bounded 20 docker logs --since "${since}" "${container_id}" 2>&1 | grep -Fq -- "${text}"
+    local logs
+    logs="$(run_bounded 20 docker logs --since "${since}" "${container_id}" 2>&1)" || return 1
+    grep -Fq -- "${text}" <<<"${logs}"
 }
 
 # True when every running peer of the stopped former owner carries exactly its planned rules.
@@ -116,6 +123,16 @@ sample_former_owner() {
     if grep -Fq 'runtime execution admitted after linearizable consensus catch-up' "${sample_dir}/node.log"; then
         admitted=true
     fi
+    local scheduler_decision=false
+    if grep -Fq 'scheduler_decision_log_index=' "${sample_dir}/node.log"; then
+        scheduler_decision=true
+    fi
+    local emitter_messages=-1
+    if [[ -s "${sample_dir}/metrics.txt" ]]; then
+        emitter_messages="$(metric_value "${sample_dir}/metrics.txt" nervix_messages_total \
+            'direction="received"' "physical_node_id=\"node-${host##*-}\"" 'target="chaos_emitter"' || true)"
+        [[ -n "${emitter_messages}" ]] || emitter_messages=0
+    fi
     # A metrics scrape that fails leaves the observability listener unanswered for this sample.
     jq -nc \
         --arg label "${label}" \
@@ -124,7 +141,9 @@ sample_former_owner() {
         --argjson status_route "${status_route}" \
         --argjson last_applied "${last_applied}" \
         --argjson graph_messages "${graph_messages}" \
+        --argjson emitter_messages "${emitter_messages}" \
         --argjson admitted "${admitted}" \
+        --argjson scheduler_decision "${scheduler_decision}" \
         --slurpfile group "${sample_dir}/consumer-group.json" '
         ($listeners | split("\n") | map(select(length > 0) | split(" ")) | map({key: .[0], value: .[1]})
          | from_entries) as $probe
@@ -136,8 +155,58 @@ sample_former_owner() {
            readyz: ($probe.readyz // "unobserved"),
            members: $group[0].members,
            graph_messages: (if $graph_messages < 0 then 0 else $graph_messages end),
-           admitted_logged: $admitted, last_applied: $last_applied}' \
-        >>"${case_dir}/pre-admission.ndjson"
+           emitter_messages: (if $emitter_messages < 0 then 0 else $emitter_messages end),
+           admitted_logged: $admitted, scheduler_decision_logged: $scheduler_decision,
+           last_applied: $last_applied}' \
+        >>"${case_dir}/${6:-pre-admission.ndjson}"
+}
+
+# Starts a clock-observer container following former_owner_clock_domain through HOST.
+former_owner_start_clock_observer() {
+    local host="$1"
+    local suffix="${2:-pre}"
+    local name="${project_name}-former-owner-clock-${host}-${suffix}"
+    run_bounded 20 docker rm -f "${name}" >/dev/null 2>&1 || true
+    compose run -d --no-deps --name "${name}" \
+        -e "CHAOS_CLOCK_DOMAIN=${former_owner_clock_domain}" \
+        -e "CHAOS_CLOCK_HOST=${host}" clock-observer >/dev/null
+    printf '%s\n' "${name}"
+}
+
+# Stops the clock-observer container and writes its timestamped log to DEST.
+former_owner_capture_clock_observer() {
+    local name="$1"
+    local dest="$2"
+    run_bounded 20 docker logs "${name}" >"${dest}" 2>&1 || true
+}
+
+# True when the clock observer container NAME has recorded a tick at or after SINCE_NS.
+former_owner_clock_ticked_since() {
+    local name="$1"
+    local since_ns="$2"
+    local logs
+    logs="$(run_bounded 20 docker logs "${name}" 2>&1)" || return 1
+    awk -v since="${since_ns}" '$1 >= since && index($0, "] tick: generation ") { found = 1; exit } END { exit !found }' <<<"${logs}"
+}
+
+# Waits until the leader's scheduling interval has just begun a fresh sleep window so an immediate
+# SIGKILL + docker start of the former owner catches up while the leader is still waiting for its
+# next scheduling pass.
+former_owner_align_scheduling_window() {
+    local leader_container="$1"
+    local interval_secs="${CHAOS_SCHEDULING_INTERVAL:-15s}"
+    interval_secs="${interval_secs%s}"
+    [[ "${interval_secs}" =~ ^[0-9]+$ ]] || interval_secs=15
+    local interval_ms=$((interval_secs * 1000))
+    local started_at started_ms now_ms phase_ms sleep_ms
+    started_at="$(docker inspect --format '{{.State.StartedAt}}' "${leader_container}")"
+    started_ms="$(date -d "${started_at}" +%s%3N)"
+    now_ms="$(epoch_ms)"
+    phase_ms=$(( (now_ms - started_ms) % interval_ms ))
+    if (( phase_ms > 2000 )); then
+        sleep_ms=$(( interval_ms - phase_ms + 500 ))
+        sleep "$((sleep_ms / 1000)).$(printf '%03d' $((sleep_ms % 1000)))"
+    fi
 }
 
 # Reads RELAY of DOMAIN through HOST in the background, as a read of PHASE: `isolated` while the
@@ -243,6 +312,14 @@ run_former_owner_restart() {
         >"${case_dir}/registry-relay.txt" 2>&1 \
         || recovery_fail product "creating the relay of ${former_owner_registry_domain} through ${leader_host} failed"
     label_registry_cut "${case_dir}" "${leader_host}" before
+    # A paced domain whose clock ticks verify that an early-restarted former owner publishes no
+    # domain clock progress before its post-return scheduler decision.
+    run_cli "" "CREATE PACED DOMAIN ${former_owner_clock_domain} WITH PERIOD 500ms SKEW 1s;" \
+        >"${case_dir}/clock-domain.txt" 2>&1 \
+        || recovery_fail product "creating paced domain ${former_owner_clock_domain} through ${leader_host} failed"
+    run_cli "${former_owner_clock_domain}" "START;" \
+        >"${case_dir}/clock-start.txt" 2>&1 \
+        || recovery_fail product "starting paced domain ${former_owner_clock_domain} through ${leader_host} failed"
 
     phase "former owner: moving the ingestor, relay and emitter onto ${owner_host}"
     local kind
@@ -268,6 +345,111 @@ run_former_owner_restart() {
     metric_is_positive "${case_dir}/owned/metrics-${owner_host}.txt" \
         'direction="received"' "physical_node_id=\"${owner_node}\"" 'target="chaos_emitter"' \
         || recovery_fail product "${owner_host} metrics do not show it emitting output"
+    check_support_containers
+    check_other_nodes ""
+
+    phase "former owner: same-name early restart before post-return scheduling decision"
+    local clock_observer_pre
+    clock_observer_pre="$(former_owner_start_clock_observer "${owner_host}" pre)"
+    wait_for "${owner_host} clock observer receives ticks before early restart" 30 \
+        former_owner_clock_ticked_since "${clock_observer_pre}" 0 \
+        || recovery_fail product "${owner_host} did not publish ticks for ${former_owner_clock_domain} before early restart"
+    former_owner_capture_clock_observer "${clock_observer_pre}" "${case_dir}/early-clock-before.log"
+    run_bounded 20 docker rm -f "${clock_observer_pre}" >/dev/null 2>&1 || true
+    cli_host="${leader_host}"
+    run_cli "" 'ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 60s;' \
+        >"${case_dir}/early-timeout-raise.txt" 2>&1 \
+        || recovery_fail product 'raising NODE_UNAVAILABILITY_TIMEOUT before early restart failed'
+    local early_container_id early_container_name leader_container_id
+    early_container_id="$(owned_service_container "${owner_host}")" || return 1
+    leader_container_id="$(owned_service_container "${leader_host}")" || return 1
+    inspect_target "${early_container_id}" "${case_dir}/early-selected.json"
+    early_container_name="$(jq -r '.[0].Name | ltrimstr("/")' "${case_dir}/early-selected.json")"
+    partition_node_status "${leader_host}" "${case_dir}/early-leader-before.txt" \
+        || recovery_fail product "reading ${leader_host} status before early restart failed"
+    local early_caught_up_index
+    early_caught_up_index="$(jq -r '.last_applied' "${case_dir}/early-leader-before.json")"
+    former_owner_align_scheduling_window "${leader_container_id}"
+    # Snapshot the pre-SIGKILL Kafka consumer IDs so stale broker entries from the killed process
+    # are distinguished from a new consumer opened by the restarted process before its decision.
+    consumer_group_snapshot "${case_dir}/early-before-group.json" \
+        || recovery_fail product 'reading source consumer group before early restart failed'
+    local early_fault_since early_fault_since_ns
+    early_fault_since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+    early_fault_since_ns="$(date -d "${early_fault_since}" +%s%N)"
+    failure_category=injection
+    recovery_node_stopped "${early_container_id}"
+    run_bounded 30 docker run --rm \
+        --label "io.nervix.chaos.run=${run_id}" \
+        --label io.nervix.chaos.role=fault \
+        --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+        "${pumba_image_id}" --log-level info \
+        --label "io.nervix.chaos.run=${run_id}" \
+        --label io.nervix.chaos.role=node \
+        kill --signal SIGKILL --limit 1 "${early_container_name}" \
+        >"${case_dir}/early-pumba.txt" 2>&1
+    grep -Fq "dryrun=false id=${early_container_id}" "${case_dir}/early-pumba.txt" \
+        || recovery_fail injection 'Pumba did not report the early-restarted former owner killed'
+    local early_restart_at early_restart_ns
+    early_restart_at="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+    early_restart_ns="$(date -d "${early_restart_at}" +%s%N)"
+    run_bounded 30 docker start "${early_container_id}" >"${case_dir}/early-docker-start.txt"
+    recovery_node_started "${early_container_id}"
+    failure_category=product
+    # Start a fresh clock observer pinned exclusively to the restarted node so a client session
+    # cannot fail over onto a survivor while the restarted node waits for its scheduler decision.
+    local clock_observer_name
+    clock_observer_name="$(former_owner_start_clock_observer "${owner_host}" post)"
+    : >"${case_dir}/early-samples.ndjson"
+    local early_sample=0 early_deadline_ms
+    early_deadline_ms=$(( $(epoch_ms) + former_owner_early_pause_max_seconds * 1000 ))
+    while (( $(epoch_ms) < early_deadline_ms )); do
+        sample_former_owner "${case_dir}" "${owner_host}" "${early_container_id}" \
+            "${early_restart_at}" "early-${early_sample}" early-samples.ndjson
+        early_sample=$((early_sample + 1))
+        if node_log_contains "${early_container_id}" "${early_restart_at}" \
+            'scheduler_decision_log_index='; then
+            break
+        fi
+        sleep "${former_owner_early_pause_sample_interval}"
+    done
+    wait_for "${owner_host} reported post-return scheduler admission" "${former_owner_admission_bound}" \
+        node_log_contains "${early_container_id}" "${early_restart_at}" \
+        'runtime execution admitted after linearizable consensus catch-up' \
+        || recovery_finding "${case_dir}" "${owner_host} reported no runtime admission after early restart"
+    wait_for "${owner_host} clock observer receives ticks after post-return admission" 30 \
+        former_owner_clock_ticked_since "${clock_observer_name}" "${early_restart_ns}" \
+        || recovery_finding "${case_dir}" "${owner_host} did not resume clock publication after early restart"
+    run_bounded 20 docker logs --since "${early_restart_at}" "${early_container_id}" \
+        >"${case_dir}/early-node.log" 2>&1
+    trim_file "${case_dir}/early-node.log" 2097152
+    former_owner_capture_clock_observer "${clock_observer_name}" "${case_dir}/early-clock.log"
+    run_bounded 20 docker rm -f "${clock_observer_name}" >/dev/null 2>&1 || true
+    "${script_dir}/verify-recovery-evidence.sh" early-reaffirmation \
+        --samples "${case_dir}/early-samples.ndjson" \
+        --prior-group "${case_dir}/early-before-group.json" \
+        --address "${owner_address}" \
+        --log "${case_dir}/early-node.log" \
+        --not-before-ns "${early_restart_ns}" \
+        --clock-log "${case_dir}/early-clock.log" \
+        --caught-up-index "${early_caught_up_index}" \
+        --output "${case_dir}/early-reaffirmation.json" \
+        || recovery_finding "${case_dir}" "${owner_host} activated standing placement before a matching post-return scheduler decision"
+    wait_for "${owner_host} keeps authorized ownership after early restart" "${former_owner_move_bound}" \
+        owners_are "${leader_host}" "${case_dir}/early-after" "${all_on_owner}" \
+        || recovery_finding "${case_dir}" "authorized owners changed unexpectedly after early restart"
+    wait_for "Kafka ingestion runs on ${owner_host} after early restart" 90 \
+        ingestion_on "${case_dir}/early-after" "${owner_node}" \
+        || recovery_finding "${case_dir}" "Kafka ingestion did not resume on ${owner_host} after early restart"
+    local early_output_after
+    early_output_after="$(topic_end_offset chaos_output)"
+    wait_for "emitter output advanced through ${owner_host} after early restart" 60 \
+        topic_progressed chaos_output "${early_output_after}" \
+        || recovery_finding "${case_dir}" "${owner_host} did not deliver forward output after early restart"
+    cli_host="${leader_host}"
+    run_cli "" 'ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 10s;' \
+        >"${case_dir}/early-timeout-restore.txt" 2>&1 \
+        || recovery_fail product 'restoring NODE_UNAVAILABILITY_TIMEOUT after early restart failed'
     check_support_containers
     check_other_nodes ""
 
@@ -575,6 +757,7 @@ run_former_owner_restart() {
         --argjson convergence_ms "${convergence_ms}" \
         --argjson delivery_ms "${delivery_ms}" \
         --slurpfile pre_admission "${case_dir}/pre-admission.json" \
+        --slurpfile early_reaffirmation "${case_dir}/early-reaffirmation.json" \
         --slurpfile admission "${case_dir}/admission.json" \
         --slurpfile registry_reads "${case_dir}/registry-reads.json" \
         '{former_owner: $owner, address: $address, leader_before: $leader, survivor_leader: $survivor_leader,
@@ -584,6 +767,7 @@ run_former_owner_restart() {
           restart_to_verified_isolation_ms: $install_ms, verified_isolation_window_ms: $isolation_window_ms,
           heal_ms: $heal_ms, convergence_after_heal_ms: $convergence_ms,
           delivery_after_heal_ms: $delivery_ms,
+          early_reaffirmation: $early_reaffirmation[0],
           pre_admission: $pre_admission[0], admission: $admission[0],
           registry_reads: $registry_reads[0],
           samples: "former-owner/pre-admission.ndjson",

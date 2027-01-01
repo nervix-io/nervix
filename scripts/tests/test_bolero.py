@@ -759,6 +759,8 @@ class InventoryTests(unittest.TestCase):
             "snowflake-keypair-malformed-pem",
             "snowflake-keypair-claim-window",
             "snowflake-table-emitter-plan",
+            "run-admission-boundaries",
+            "run-admissions",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
             "nervix-cli",

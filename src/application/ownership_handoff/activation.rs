@@ -54,6 +54,28 @@ impl SessionServiceImpl {
             self.wait_for_switch_to_this_node(request)
                 .await
                 .map_err(|error| OwnershipHandoffError::remote_rejection(&error))?;
+            // Wait until this run holds a valid scheduler admission decision before activating
+            // any moved unit copy. Checking the recorded move first lets a stale or unrecorded
+            // activation request be rejected immediately without waiting for admission.
+            let mut admitted = self.inner.runtime_admission.subscribe_admitted();
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                drop(admitted.borrow_and_update());
+                if self
+                    .inner
+                    .runtime_admission
+                    .verify_still_admitted(&self.inner.consensus)
+                {
+                    break;
+                }
+                if admitted.changed().await.is_err() {
+                    return Err(OwnershipHandoffError::remote_rejection(
+                        &OwnershipHandoffError::participant(
+                            "destination node stopped before receiving run admission".to_owned(),
+                        ),
+                    ));
+                }
+            }
             match self
                 .inner
                 .runtime
