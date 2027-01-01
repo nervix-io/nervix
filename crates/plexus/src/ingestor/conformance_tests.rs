@@ -759,7 +759,7 @@ fn every_declared_delivery_mode_takes_a_rate_limit_exactly_where_it_can_honor_on
                 let Some(refusal) =
                     declared
                         .rate_limit
-                        .behavior_refusal(kind, delivery.kind, behavior, measured)
+                        .behavior_refusal(kind, delivery.kind, behavior)
                 else {
                     let ingestor = generated.parse();
                     let text = generated.text();

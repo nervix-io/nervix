@@ -243,12 +243,7 @@ impl IngestorInput {
         let entity = self.entity_kind();
         let delivery = self.delivery_kind();
         for clause in self.rate_limits().clauses() {
-            if let Some(refusal) = declaration.behavior_refusal(
-                entity,
-                delivery,
-                clause.behavior,
-                clause.measure.is_some(),
-            ) {
+            if let Some(refusal) = declaration.behavior_refusal(entity, delivery, clause.behavior) {
                 return Some(refusal);
             }
         }

@@ -40,8 +40,8 @@ use nervix_connector::{
     IngestorBatch, IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities,
     IngestorConnector, IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage,
     IngestorIntakeResult, IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPoll,
-    IngestorRateLimitSplit, IngestorReadBudget, IngestorReadOutcome, IngestorResult,
-    IngestorResume, IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
+    IngestorRateLimitSplit, IngestorReadOutcome, IngestorResult, IngestorResume,
+    IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
     IngestorSettlementOutcome, IngestorSuspendCause, IngestorTransportReports,
     PacedIngestorConnector, ParsedRetryPolicy, SplitAcknowledgedIntake, SplitIndividualIntake,
     physical_time::actual_utc_now,
@@ -1910,13 +1910,6 @@ impl IngestorLoopServices for RuntimeIngestorHost {
         );
     }
 
-    fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
-        match &self.allowance {
-            Some(allowance) => allowance.read_budget(window),
-            None => IngestorReadBudget::Take(window),
-        }
-    }
-
     fn record_rate_limit_hold_started(&self) {
         if let Some(allowance) = &self.allowance {
             allowance.record_pause_started();
@@ -2314,7 +2307,7 @@ where
         acknowledgement,
         retry,
         position_class,
-        supports_rate_limit_return,
+        supports_rate_limit_return: _,
     } = policy;
     let connector_host = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -2574,41 +2567,7 @@ where
             host.mark_ready();
         }
 
-        // Entities that declare return support read their delivery mode's full window and return
-        // excess records on PAUSE; other entities keep the transitional pre-read budget.
-        let window = batch_request(acknowledgement, unacknowledged_poll_batch);
-        let request = if supports_rate_limit_return {
-            window
-        } else {
-            match host.read_budget(window.max_messages) {
-                IngestorReadBudget::Take(max_messages) => IngestorBatchRequest {
-                    max_messages,
-                    ..window
-                },
-                IngestorReadBudget::WaitUntil(until) => {
-                    let transport = service.held(connector, ready);
-                    match hold_for_allowance(transport, host, shutdown, until).await {
-                        AllowanceHoldEnd::Returned | AllowanceHoldEnd::Restarting => continue,
-                        AllowanceHoldEnd::Stopping => break,
-                        AllowanceHoldEnd::Failed(error) => {
-                            let delay = cadence.take_wait().after(&error);
-                            host.record_transport_failure(&error, delay);
-                            host.report_error(format!("{error:#}"));
-                            if !nervix_primitives::declare_timer!(
-                                retry,
-                                "Spaces retries after the held broker transport fails",
-                                setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(service.held(connector, ready), host, shutdown, delay)
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-        };
+        let request = batch_request(acknowledgement, unacknowledged_poll_batch);
         if !host.begin_read() {
             // Suspended since the loop last looked, which its next turn acts on.
             continue;
@@ -2666,7 +2625,6 @@ where
             match handled {
                 BatchDisposition::Accepted => cadence.reset(),
                 BatchDisposition::PauseUntil(until) => {
-                    cadence.reset();
                     if end.stops() || *shutdown.borrow_and_update() {
                         break;
                     }
@@ -2675,7 +2633,10 @@ where
                     }
                     let transport = service.held(connector, ready);
                     match hold_for_allowance(transport, host, shutdown, until).await {
-                        AllowanceHoldEnd::Returned | AllowanceHoldEnd::Restarting => continue,
+                        AllowanceHoldEnd::Returned | AllowanceHoldEnd::Restarting => {
+                            cadence.reset();
+                            continue;
+                        }
                         AllowanceHoldEnd::Stopping => break,
                         AllowanceHoldEnd::Failed(error) => {
                             let delay = cadence.take_wait().after(&error);

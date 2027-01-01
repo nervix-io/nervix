@@ -160,22 +160,9 @@ pub struct IngestorPlan<P> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IngestorBatchRequest {
     /// The most messages the read takes from its transport: the room the delivery mode's window
-    /// leaves, lowered to the host's [read budget](IngestorReadBudget) where a `RATE LIMIT`
-    /// allowance admits fewer now. A read never takes more, so an on-demand transport keeps every
-    /// message the allowance could not admit yet, and a gathering read stops once it holds this
-    /// many.
+    /// leaves. A gathering read stops once it holds this many.
     pub max_messages: NonZeroUsize,
     pub batch_timeout: Option<Duration>,
-}
-
-/// How much the host's next read may take from its transport, by the `RATE LIMIT` allowance of
-/// the execution unit it reads for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IngestorReadBudget {
-    /// The read may take up to this many messages.
-    Take(NonZeroUsize),
-    /// The allowance admits no payload before this instant, so the host takes nothing until then.
-    WaitUntil(Instant),
 }
 
 /// One ingestor poll result.
@@ -438,10 +425,10 @@ pub enum IngestorSettlement {
 )]
 pub trait IngestorReadHold: Send {
     /// Drives only session control, without taking a record. The host stops polling this future
-    /// when its hold ends: at `until` for a read allowance that returns then, or, for a step of the
-    /// host, which has no deadline (`None`), once the step ended. A lifecycle change also
-    /// interrupts the wait, and the driver ends it by reporting a failure. Dropping the future must
-    /// leave an explicit stop, suspend or next read usable.
+    /// when its hold ends: at `until` for a `RATE LIMIT … PAUSE` wait that returns then, or, for a
+    /// step of the host, which has no deadline (`None`), once the step ended. A lifecycle change
+    /// also interrupts the wait, and the driver ends it by reporting a failure. Dropping the future
+    /// must leave an explicit stop, suspend or next read usable.
     async fn maintain(&mut self, until: Option<Instant>) -> Report<IngestorError>;
 }
 
@@ -475,9 +462,10 @@ pub trait BrokerIngestorConnector: IngestorConnector {
     /// Whether one graph outcome settles a batch or only its own position.
     const SETTLEMENT: IngestorSettlement = IngestorSettlement::Batch;
 
-    /// Session control the host may need to drive while it holds the loop, during an allowance
-    /// hold or while a step of the host waits, for example for a data-path permit or for the relay
-    /// a route writes into. A transport that stays usable without it has no work during the hold.
+    /// Session control the host may need to drive while it holds the loop, during a `RATE LIMIT …
+    /// PAUSE` wait or while a step of the host waits, for example for a data-path permit or for the
+    /// relay a route writes into. A transport that stays usable without it has no work during the
+    /// hold.
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         None
     }
@@ -1058,15 +1046,11 @@ pub trait IngestorLoopServices: Send + 'static {
     /// Reports that the ingestor stopped before its transport confirmed `positions` it had read,
     /// which the transport presents again by its own redelivery contract.
     fn record_unconfirmed_stop(&self, positions: usize);
-    /// The budget of the next read, given the `window` of messages its delivery mode leaves room
-    /// for. A host whose ingestor writes no `RATE LIMIT` lets the read take the whole window.
-    fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
-        IngestorReadBudget::Take(window)
-    }
-    /// Counts one hold of the transport for the `RATE LIMIT` allowance as it starts, so a long
+    /// Counts one hold of the transport for a `RATE LIMIT … PAUSE` wait as it starts, so a long
     /// hold is visible while it lasts.
     fn record_rate_limit_hold_started(&self) {}
-    /// Observes how long one hold of the transport for the allowance lasted, once it ended.
+    /// Observes how long one hold of the transport for a `RATE LIMIT … PAUSE` wait lasted, once it
+    /// ended.
     fn record_rate_limit_hold_ended(&self, _held: Duration) {}
     /// Counts messages that a `RATE LIMIT … PAUSE` clause returned unconsumed to the transport.
     fn record_rate_limit_returned(&self, _messages: usize) {}
@@ -1267,10 +1251,6 @@ impl IngestorLoopHost {
 
     pub fn report_oversized_rejection(&self, error: &Report<IngestorError>) {
         self.services.report_oversized_rejection(error);
-    }
-
-    pub fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
-        self.services.read_budget(window)
     }
 
     pub fn record_rate_limit_hold_started(&self) {

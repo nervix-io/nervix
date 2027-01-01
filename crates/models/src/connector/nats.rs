@@ -621,10 +621,9 @@ impl IngestorDeclaration for NatsStreamIngestor {
         // Each returned delivery is negatively acknowledged and answered by the server, and any
         // outstanding pull is closed so nothing arrives during the pause.
         rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
-            returns: crate::RateLimitReturn::Return {
-                guarantee: "each returned delivery has been negatively acknowledged and answered \
-                            by the server, and no pull request remains outstanding while paused",
-            },
+            return_guarantee: "each returned delivery has been negatively acknowledged and \
+                               answered by the server, and no pull request remains outstanding \
+                               while paused",
         },
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",

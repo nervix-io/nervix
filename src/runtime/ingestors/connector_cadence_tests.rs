@@ -392,6 +392,10 @@ impl BrokerIngestorConnector for DisturbedIngestor {
     async fn reject(&mut self, positions: &[u64]) -> IngestorResult<()> {
         self.fake.reject(positions).await
     }
+
+    async fn return_positions(&mut self, positions: &[u64]) -> IngestorResult<()> {
+        self.fake.return_positions(positions).await
+    }
 }
 
 #[nervix_primitives::test(start_paused = true)]
@@ -433,9 +437,11 @@ async fn a_wait_is_shown_from_when_it_starts_not_from_when_its_failure_happened(
 }
 
 #[nervix_primitives::test(start_paused = true)]
-async fn a_failed_service_of_a_hold_before_a_read_waits_on_the_same_cadence() {
+async fn a_failed_service_of_a_pause_hold_waits_on_the_same_cadence() {
     let (mut fake, observations) = scripted();
     fake.failed_reads_left = 1;
+    fake.replay_returned = true;
+    fake.queued().push_back(FakeMessage::new(0, vec![0]));
     let (services, serviced) = watch::channel(Vec::new());
     let connector = DisturbedIngestor {
         fake,
@@ -443,12 +449,18 @@ async fn a_failed_service_of_a_hold_before_a_read_waits_on_the_same_cadence() {
         hold: Some(Box::new(FailingHold { services })),
     };
     let mut host = FakeHost::running(observations.clone());
-    host.spent_reads = 4;
-    let run = run_broker_on(host, connector, observations, sequential(SHORT)).await;
+    host.paused_intakes = 4;
+    let run = run_broker_on(
+        host,
+        connector,
+        observations,
+        sequential(SHORT).with_rate_limit_return(true),
+    )
+    .await;
     assert_eq!(
         run.shown,
         millis([10, 20, 40, 40, 40]),
-        "four services fail while the allowance is spent, then the read it admits"
+        "a failed read and four failed pause-hold services share one retry cadence"
     );
     assert_eq!(run.elapsed, Duration::from_millis(150));
     assert_eq!(serviced.borrow().len(), 4);

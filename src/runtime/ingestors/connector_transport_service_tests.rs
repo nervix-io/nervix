@@ -79,6 +79,14 @@ impl ServicedLoop {
     }
 
     fn start_on(fixture: Fixture, settled: Settled) -> Self {
+        let policy = match settled {
+            Settled::Never => unacknowledged_policy(1),
+            Settled::Together | Settled::OneByOne => gathering_policy(1),
+        };
+        Self::start_with_policy(fixture, settled, policy)
+    }
+
+    fn start_with_policy(fixture: Fixture, settled: Settled, policy: BrokerIngestorPolicy) -> Self {
         let Fixture {
             connector,
             host,
@@ -88,11 +96,8 @@ impl ServicedLoop {
         let connector = connector.with_hold_maintenance(service_began.clone());
         let host = host.flushing_every(FLUSH_EVERY);
         let running = match settled {
-            Settled::Never => RunningLoop::start(connector, host, unacknowledged_policy(1)),
-            Settled::Together => RunningLoop::start(connector, host, gathering_policy(1)),
-            Settled::OneByOne => {
-                RunningLoop::start(SeparatelySettled(connector), host, gathering_policy(1))
-            }
+            Settled::Never | Settled::Together => RunningLoop::start(connector, host, policy),
+            Settled::OneByOne => RunningLoop::start(SeparatelySettled(connector), host, policy),
         };
         Self {
             running,
@@ -293,21 +298,30 @@ async fn the_loop_services_its_transport_through_a_flush_inside_an_allowance_hol
     // Far beyond the check: only the stop ends the hold.
     let allowance = Arc::new(ScriptedAllowance::spent(Duration::from_secs(3600)));
     allowance.return_room();
-    let serviced = ServicedLoop::start_on(
+    let serviced = ServicedLoop::start_with_policy(
         Fixture {
             connector,
             host: host.with_allowance(allowance.clone()),
             observers,
         },
         Settled::Never,
+        unacknowledged_policy(1).with_rate_limit_return(true),
     );
     serviced.settle().await;
-    allowance.spend();
     serviced.observers.send(1).await;
     serviced.settle().await;
+    allowance.spend();
     serviced.observers.control.fill_relays();
+    serviced.observers.send(2).await;
     let mut expected = read_of(1).to_vec();
-    expected.extend([ReadEvent::HeldBack, ReadEvent::MaintenanceStarted]);
+    expected.extend([
+        ReadEvent::Began,
+        ReadEvent::Took(2),
+        ReadEvent::HeldBack,
+        ReadEvent::Ended,
+        ReadEvent::Returned(vec![2]),
+        ReadEvent::MaintenanceStarted,
+    ]);
     reach(
         serviced.service_began.notified(),
         "the loop services the session while the allowance is spent",

@@ -97,15 +97,11 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
             );
             assert!(declaration.supports_return(delivery.kind), "{kind}");
             assert_eq!(
-                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, false),
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause),
                 None
             );
             assert_eq!(
-                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, true),
-                None
-            );
-            assert_eq!(
-                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Skip, true),
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Skip),
                 None
             );
         }
@@ -122,7 +118,6 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
             rabbit,
             IngestDeliveryKind::AckSequential,
             RateLimitBehavior::Pause,
-            true
         ),
         None
     );
@@ -131,7 +126,6 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
             rabbit,
             IngestDeliveryKind::AckParallel,
             RateLimitBehavior::Pause,
-            true
         ),
         None
     );
@@ -148,12 +142,7 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
         &[RateLimitBehavior::Skip]
     );
     assert_eq!(
-        rabbit_decl.behavior_refusal(
-            rabbit,
-            IngestDeliveryKind::NoAck,
-            RateLimitBehavior::Pause,
-            false
-        ),
+        rabbit_decl.behavior_refusal(rabbit, IngestDeliveryKind::NoAck, RateLimitBehavior::Pause,),
         Some(RateLimitRefusal::PauseUnsupported {
             entity: rabbit,
             delivery: IngestDeliveryKind::NoAck,
@@ -197,7 +186,7 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
                 delivery.kind.phrase()
             );
             assert_eq!(
-                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause, false),
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Pause),
                 Some(RateLimitRefusal::PauseUnsupported {
                     entity: kind,
                     delivery: delivery.kind,
@@ -205,7 +194,7 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
                 })
             );
             assert_eq!(
-                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Skip, true),
+                declaration.behavior_refusal(kind, delivery.kind, RateLimitBehavior::Skip),
                 None
             );
         }

@@ -15,7 +15,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use nervix_connector::{
     IngestMessageHeaders, IngestMetadataRow, IngestorBatchAcknowledgementServices,
@@ -76,6 +76,8 @@ pub(super) enum ReadEvent {
     Ended,
     /// The ingestor confirmed these positions on its transport.
     Acknowledged(Vec<u64>),
+    /// The ingestor returned these positions unconsumed on a `RATE LIMIT … PAUSE`.
+    Returned(Vec<u64>),
     /// The host flushed the positions it had taken in since its last flush.
     Flushed,
     /// The loop dropped a flush that had not handed its rows on, which loses them.
@@ -86,7 +88,7 @@ pub(super) enum ReadEvent {
     CountedOversized(NonZeroUsize),
     Suspended,
     Closed,
-    /// The host's `RATE LIMIT` allowance had no room, so the loop's read waited.
+    /// The host's `RATE LIMIT … PAUSE` allowance had no room, so intake paused and returned.
     HeldBack,
     /// A hold of the loop for the allowance ended.
     HoldEnded,
@@ -126,22 +128,27 @@ pub(super) fn assert_every_taken_position_taken_in_first(events: &[ReadEvent]) {
     let mut taken = BTreeSet::new();
     let mut taken_in = BTreeSet::new();
     let mut reading = false;
+    let mut paused_in_read = false;
     for event in events {
         match event {
             ReadEvent::Began => {
                 assert!(!reading, "the loop began a read inside another: {events:?}");
                 reading = true;
+                paused_in_read = false;
             }
             ReadEvent::Ended => {
                 assert!(
                     reading,
                     "the loop ended a read it had not begun: {events:?}"
                 );
-                assert_eq!(
-                    taken, taken_in,
-                    "a read ended before the host took in what it returned: {events:?}"
-                );
+                if !paused_in_read {
+                    assert_eq!(
+                        taken, taken_in,
+                        "a read ended before the host took in what it returned: {events:?}"
+                    );
+                }
                 reading = false;
+                paused_in_read = false;
             }
             ReadEvent::Took(position) => {
                 assert!(
@@ -161,6 +168,22 @@ pub(super) fn assert_every_taken_position_taken_in_first(events: &[ReadEvent]) {
                     );
                 }
             }
+            ReadEvent::Returned(positions) => {
+                assert!(
+                    !reading,
+                    "the loop returned positions inside a read: {events:?}"
+                );
+                for position in positions {
+                    assert!(
+                        taken.remove(position),
+                        "the ingestor returned {position} without having taken it: {events:?}"
+                    );
+                    assert!(
+                        !taken_in.contains(position),
+                        "the ingestor returned {position} after the host took it in: {events:?}"
+                    );
+                }
+            }
             ReadEvent::Suspended | ReadEvent::Closed => {
                 assert!(
                     !reading,
@@ -172,11 +195,18 @@ pub(super) fn assert_every_taken_position_taken_in_first(events: &[ReadEvent]) {
                      read: {events:?}"
                 );
             }
-            ReadEvent::Acknowledged(_) | ReadEvent::HeldBack | ReadEvent::Replayed => {
+            ReadEvent::Acknowledged(_) | ReadEvent::Replayed => {
                 assert!(
                     !reading,
-                    "the loop settled a batch, replayed one or held back inside a read: {events:?}"
+                    "the loop settled or replayed a batch inside a read: {events:?}"
                 );
+            }
+            ReadEvent::HeldBack => {
+                assert!(
+                    reading,
+                    "the host paused an intake outside a read: {events:?}"
+                );
+                paused_in_read = true;
             }
             ReadEvent::FlushDropped => {
                 panic!("the loop dropped a flush that had begun: {events:?}")
@@ -258,6 +288,7 @@ impl IngestorMessage for GatheredMessage {
 /// until its batch is full, and that returns what it gathered once the host cancels.
 pub(super) struct GatheringIngestor {
     transport: mpsc::Receiver<u64>,
+    returned: VecDeque<u64>,
     events: ReadLog,
     signals: Arc<IngestorSignals>,
     read: ReadInFlight,
@@ -275,6 +306,7 @@ impl GatheringIngestor {
     ) -> Self {
         Self {
             transport,
+            returned: VecDeque::new(),
             events,
             signals,
             read: ReadInFlight::default(),
@@ -302,17 +334,23 @@ impl GatheringIngestor {
         let mut gathered = Vec::with_capacity(request.max_messages.get());
         while gathered.len() < request.max_messages.get() {
             nervix_primitives::task::consume_budget().await;
-            let Some(received) = cancellation.unless_cancelled(self.transport.recv()).await else {
-                self.events.record(ReadEvent::Cancelled);
-                return Ok(IngestorBatch::Interrupted { gathered });
-            };
-            let Some(position) = received else {
-                // The transport ended: what the read gathered is still the host's to take in, and
-                // the next read reports the end.
-                if gathered.is_empty() {
-                    return Ok(IngestorBatch::Closed);
-                }
-                return Ok(IngestorBatch::Messages(gathered));
+            let position = if let Some(position) = self.returned.pop_front() {
+                position
+            } else {
+                let Some(received) = cancellation.unless_cancelled(self.transport.recv()).await
+                else {
+                    self.events.record(ReadEvent::Cancelled);
+                    return Ok(IngestorBatch::Interrupted { gathered });
+                };
+                let Some(position) = received else {
+                    // The transport ended: what the read gathered is still the host's to take in,
+                    // and the next read reports the end.
+                    if gathered.is_empty() {
+                        return Ok(IngestorBatch::Closed);
+                    }
+                    return Ok(IngestorBatch::Messages(gathered));
+                };
+                position
             };
             self.events.record(ReadEvent::Took(position));
             gathered.push(GatheredMessage::new(position));
@@ -396,6 +434,15 @@ impl BrokerIngestorConnector for GatheringIngestor {
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
         panic!("the tests acknowledge every batch, yet the host rejected {positions:?}")
     }
+
+    async fn return_positions(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        self.read.assert_none_before("return");
+        self.events.record(ReadEvent::Returned(positions.to_vec()));
+        for &position in positions.iter().rev() {
+            self.returned.push_front(position);
+        }
+        Ok(())
+    }
 }
 
 /// Session control that records when the loop begins and stops servicing the session, and never
@@ -462,6 +509,8 @@ pub(super) struct HostControl {
     retained: Mutex<bool>,
     /// The host flushed what it had taken in.
     pub(super) flushed: Notify,
+    /// The host took in a batch of messages.
+    pub(super) took_in: Notify,
 }
 
 impl HostControl {
@@ -472,6 +521,7 @@ impl HostControl {
             relays_have_room: watch::Sender::new(true),
             retained: Mutex::new(false),
             flushed: Notify::new(),
+            took_in: Notify::new(),
         }
     }
 
@@ -524,7 +574,7 @@ pub(super) struct ScriptedAllowance {
     spent: Mutex<bool>,
     /// How long after each ask the spent allowance names for its return.
     hold: Duration,
-    /// The loop asked for its budget while the allowance was spent.
+    /// The intake hit the spent allowance and returned the batch to wait.
     pub(super) held_back: Notify,
 }
 
@@ -549,20 +599,16 @@ impl ScriptedAllowance {
         *self.spent.lock() = false;
     }
 
-    fn budget(
-        &self,
-        window: NonZeroUsize,
-        events: &ReadLog,
-    ) -> nervix_connector::IngestorReadBudget {
+    fn pause_until(&self, events: &ReadLog) -> Option<Instant> {
         if !*self.spent.lock() {
-            return nervix_connector::IngestorReadBudget::Take(window);
+            return None;
         }
         events.record(ReadEvent::HeldBack);
         self.held_back.notify_one();
         let until = Instant::now()
             .checked_add(self.hold)
             .assured("the tests hold for at most an hour, far within the clock's range");
-        nervix_connector::IngestorReadBudget::WaitUntil(until)
+        Some(until)
     }
 }
 
@@ -620,7 +666,8 @@ impl RecordingHost {
         self
     }
 
-    /// The host of an ingestor whose `RATE LIMIT` allowance `allowance` sizes every read.
+    /// The host of an ingestor whose `RATE LIMIT` allowance `allowance` decides whether an intake
+    /// pauses and returns.
     pub(super) fn with_allowance(mut self, allowance: Arc<ScriptedAllowance>) -> Self {
         self.allowance = Some(allowance);
         self
@@ -637,6 +684,7 @@ impl RecordingHost {
         }
         self.control.until_relays_have_room().await;
         self.events.record(ReadEvent::TookIn(positions));
+        self.control.took_in.notify_one();
         let Some(flush_every) = self.flush_every else {
             return;
         };
@@ -671,12 +719,62 @@ impl IngestorLoopServices for RecordingHost {
         Ok(())
     }
 
+    async fn intake_unacknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<IngestorRateLimitSplit> {
+        if let Some(until) = self
+            .allowance
+            .as_ref()
+            .and_then(|allowance| allowance.pause_until(&self.events))
+        {
+            return Ok(IngestorRateLimitSplit {
+                consumed: 0,
+                pause_until: Some(until),
+            });
+        }
+        let consumed = messages.len();
+        self.take_in(&messages).await;
+        Ok(IngestorRateLimitSplit {
+            consumed,
+            pause_until: None,
+        })
+    }
+
     async fn intake_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
         self.take_in(&messages).await;
         Ok(IngestorBatchAcknowledgement::new(ImmediateAck))
+    }
+
+    async fn intake_acknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+    ) -> IngestorIntakeResult<SplitAcknowledgedIntake> {
+        if let Some(until) = self
+            .allowance
+            .as_ref()
+            .and_then(|allowance| allowance.pause_until(&self.events))
+        {
+            return Ok(SplitAcknowledgedIntake {
+                split: IngestorRateLimitSplit {
+                    consumed: 0,
+                    pause_until: Some(until),
+                },
+                acknowledgement: None,
+            });
+        }
+        let consumed = messages.len();
+        self.take_in(&messages).await;
+        Ok(SplitAcknowledgedIntake {
+            split: IngestorRateLimitSplit {
+                consumed,
+                pause_until: None,
+            },
+            acknowledgement: Some(IngestorBatchAcknowledgement::new(ImmediateAck)),
+        })
     }
 
     async fn flush(&mut self) -> IngestorIntakeResult<()> {
@@ -765,12 +863,6 @@ impl IngestorLoopServices for RecordingHost {
     }
     fn record_unconfirmed_stop(&self, positions: usize) {
         panic!("a test graph that acknowledges at once left {positions} positions unconfirmed");
-    }
-    fn read_budget(&mut self, window: NonZeroUsize) -> nervix_connector::IngestorReadBudget {
-        match &self.allowance {
-            Some(allowance) => allowance.budget(window, &self.events),
-            None => nervix_connector::IngestorReadBudget::Take(window),
-        }
     }
     fn record_rate_limit_hold_ended(&self, _held: Duration) {
         self.events.record(ReadEvent::HoldEnded);
@@ -1056,7 +1148,7 @@ async fn a_read_of_separately_settled_messages_ends_once_the_host_took_the_last_
 }
 
 #[nervix_primitives::test]
-async fn a_spent_allowance_holds_the_read_back_through_a_quiesce_change_until_the_ingestor_stops() {
+async fn a_spent_allowance_returns_and_holds_through_a_quiesce_change_until_the_ingestor_stops() {
     let Fixture {
         connector,
         host,
@@ -1067,18 +1159,18 @@ async fn a_spent_allowance_holds_the_read_back_through_a_quiesce_change_until_th
     let running = RunningLoop::start(
         connector,
         host.with_allowance(allowance.clone()),
-        gathering_policy(1),
+        gathering_policy(1).with_rate_limit_return(true),
     );
     observers.send(1).await;
     reach(
         allowance.held_back.notified(),
-        "the loop holds its read back",
+        "the loop returns the message and holds",
     )
     .await;
     observers.control.change_quiesce();
     reach(
         allowance.held_back.notified(),
-        "the loop asks its budget again after the quiesce change",
+        "the loop reads the returned message again after the quiesce change and holds again",
     )
     .await;
     running.stop().await;
@@ -1087,14 +1179,24 @@ async fn a_spent_allowance_holds_the_read_back_through_a_quiesce_change_until_th
     assert_eq!(
         events,
         [
+            ReadEvent::Began,
+            ReadEvent::Took(1),
             ReadEvent::HeldBack,
+            ReadEvent::Ended,
+            ReadEvent::Returned(vec![1]),
             ReadEvent::HoldEnded,
+            ReadEvent::Began,
+            ReadEvent::Took(1),
             ReadEvent::HeldBack,
+            ReadEvent::Ended,
+            ReadEvent::Returned(vec![1]),
             ReadEvent::HoldEnded,
             ReadEvent::Closed,
         ],
-        "a spent allowance reads nothing, and the quiesce change and the stop each end a hold"
+        "a spent allowance returns the message unconsumed and waits, and the quiesce change and \
+         the stop each end a hold"
     );
+    assert_every_taken_position_taken_in_first(&events);
     assert!(observers.reported_errors.lock().is_empty());
 }
 
@@ -1109,34 +1211,34 @@ async fn a_returned_allowance_ends_the_hold_at_its_deadline_and_the_loop_reads()
     let running = RunningLoop::start(
         connector,
         host.with_allowance(allowance.clone()),
-        gathering_policy(1),
+        gathering_policy(1).with_rate_limit_return(true),
     );
     observers.send(1).await;
     reach(
         allowance.held_back.notified(),
-        "the loop holds its read back",
+        "the loop returns the message and holds",
     )
     .await;
     allowance.return_room();
     reach(
-        observers.signals.took.notified(),
-        "the loop reads once the hold's deadline passed and the allowance has room",
+        observers.control.took_in.notified(),
+        "the loop takes the returned message in once the hold's deadline passed and the allowance \
+         has room",
     )
     .await;
     running.stop().await;
 
     let events = observers.events();
-    let first_read = events
+    let took_in = events
         .iter()
-        .position(|event| *event == ReadEvent::Began)
-        .assured("the loop read once the allowance had room");
+        .position(|event| *event == ReadEvent::TookIn(vec![1]))
+        .assured("the loop took the message in once the allowance had room");
     assert!(
-        events[..first_read]
-            .iter()
-            .all(|event| matches!(event, ReadEvent::HeldBack | ReadEvent::HoldEnded)),
-        "nothing was read while the allowance was spent: {events:?}"
+        events[..took_in].contains(&ReadEvent::HeldBack)
+            && events[..took_in].contains(&ReadEvent::Returned(vec![1]))
+            && events[..took_in].contains(&ReadEvent::HoldEnded),
+        "the message was returned and held before the allowance reopened: {events:?}"
     );
-    assert!(events.contains(&ReadEvent::TookIn(vec![1])), "{events:?}");
     assert_every_taken_position_taken_in_first(&events);
 }
 

@@ -575,10 +575,7 @@ fn RateLimitsEditor(signals: CreateSignals) -> impl IntoView {
                                             .is_some_and(|row| row.behavior == Some(behavior))
                                         disabled=move || {
                                             let source = signals.ingestor.get().source;
-                                            let measured = source.rate_limits
-                                                .get(index)
-                                                .is_some_and(|row| !row.measure.trim().is_empty());
-                                            pending() || !source.rate_limit_behavior_enabled(behavior, measured)
+                                            pending() || !source.rate_limit_behavior_enabled(behavior)
                                         }
                                         on:click=move |_| {
                                             signals.ingestor.update(|draft| {

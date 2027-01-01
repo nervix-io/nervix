@@ -647,12 +647,10 @@ impl IngestorDeclaration for KafkaTopicIngestor {
         // Each returned partition seeks back to its earliest returned record and pauses fetching
         // until the pause ends; no offset at or past the stop is stored or committed.
         rate_limit: crate::RateLimitDeclaration::PauseAndSkip {
-            returns: crate::RateLimitReturn::Return {
-                guarantee: "each assigned returned partition has been paused and sought back to \
-                            its earliest returned record, consumer-group return floors hold that \
-                            position across reassignments until a commit passes it, and no offset \
-                            at or past the stop is stored or committed",
-            },
+            return_guarantee: "each assigned returned partition has been paused and sought back \
+                               to its earliest returned record, consumer-group return floors hold \
+                               that position across reassignments until a commit passes it, and \
+                               no offset at or past the stop is stored or committed",
         },
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",

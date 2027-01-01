@@ -24,8 +24,8 @@ use nervix_models::{
     IngestorInstances, IngestorInstancingCapability, IngestorReferenceKind, LocatorDeclaration,
     LocatorName, LostInFlightAction, LostInFlightDeclaration, LostInFlightTransports,
     OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PollIntakeBatch,
-    RateLimitBehavior, RateLimitDeclaration, RateLimitReturn, SYSLOG_FRAME_LIMITS,
-    SyslogEmitterEntity, WaitBound, defined_names,
+    RateLimitBehavior, RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
+    defined_names,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -244,20 +244,8 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
     }
     let rate_limit = json!({
         "class": match rate_limit {
-            RateLimitDeclaration::PauseAndSkip {
-                returns: RateLimitReturn::Return { .. },
-            } => "pause_and_skip_return",
-            RateLimitDeclaration::PauseAndSkip {
-                returns: RateLimitReturn::BudgetedRead,
-            } => "pause_and_skip",
-            RateLimitDeclaration::PauseIn {
-                returns: RateLimitReturn::Return { .. },
-                ..
-            } => "pause_in_return",
-            RateLimitDeclaration::PauseIn {
-                returns: RateLimitReturn::BudgetedRead,
-                ..
-            } => "pause_in",
+            RateLimitDeclaration::PauseAndSkip { .. } => "pause_and_skip_return",
+            RateLimitDeclaration::PauseIn { .. } => "pause_in_return",
             RateLimitDeclaration::SkipOnly { .. } => "skip_only",
             RateLimitDeclaration::Unheld => "unheld",
             RateLimitDeclaration::Paced => "paced",
