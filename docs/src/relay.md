@@ -1,9 +1,10 @@
 # Relays And State
 
-`RELAY` declares a named, schedulable runtime node between producers and consumers. A relay has
-one primary owner for each partition its parametrizer declares. A relay with one partition or
-no parametrizer has one primary owner. Only an owner instantiates the relay buffer, relay metrics,
-subscription fan-out, and optional materialized state, each for the keys it owns.
+`RELAY` declares a named, schedulable runtime node between producers and consumers. A relay has one
+primary owner for each partition its parametrizer declares. A relay with one partition or no
+parametrizer has one primary owner. Every batch enters the relay on its owner, which alone reports
+the relay's metrics, serves its subscriptions and keeps optional materialized state, each for the
+keys it owns.
 
 ```plexus
 CREATE IF NOT EXISTS RELAY notifications
@@ -14,16 +15,16 @@ CREATE IF NOT EXISTS RELAY notifications
 
 ## Relays, Branch Keys, And Branches
 
-A relay carries records along the path formed by the graph nodes that share a parametrizer.
-A branch of that path has one key, such as a tenant and user pair. A parametrized relay's owner
-holds the part of each branch on that relay. The owner can buffer batches for several branches,
-and each batch carries its branch key. See [Parametrization](parametrization.md) for the
-declaration, the key and how a branch spans the graph.
+A relay carries records along the path formed by the graph nodes that share a parametrizer. A branch
+of that path has one key, such as a tenant and user pair, and a part of its own on every relay of
+the path. The part buffers the batches of that branch alone, so a branch whose readers are slow
+holds back none of the others. See [Parametrization](parametrization.md) for the declaration, the
+key and how a branch spans the graph.
 
-The scheduled parametrizer partition decides when a branch exists. Entry points, processors,
-generators, relay owners and materialized relays follow its published branch table and decide no
-branch's lifetime themselves. An emitter is not a part of any branch: the rows it receives have
-left their branch, so a branch's removal never discards them (see [Emitters](emitters.md)).
+The scheduled parametrizer partition decides when a branch exists. Entry points, relays, processors
+and generators follow its published branch table and decide no branch's lifetime themselves. An
+emitter is not a part of any branch: the rows it receives have left their branch, so a branch's
+removal never discards them (see [Emitters](emitters.md)).
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
@@ -85,41 +86,41 @@ covers it keeps each partition with the units that hop corresponds to: partition
 Preferences and soft separation leave the partitions where the scheduler spread them. See
 [Placement Across Units](partitioned-branches.md#placement-across-units).
 
-The parametrizer has a separate scheduled unit for each partition. It keeps that partition's
-branch identities, activity order, TTL and limit in one registry and publishes the branch table
-that entry points, processors, generators, relay owners and materialized relays follow. A new
-key's first record waits at the ingestor or reingestor entry point until this owner answers; the
-owner holds no message. A generator's own output does not refresh the branch's TTL. The partition's
-share of `MAX BRANCHES` bounds its live branches, as [The Branch Maximum](#the-branch-maximum)
-describes.
+The parametrizer has a separate scheduled unit for each partition. It keeps that partition's branch
+identities, activity order, TTL and limit in one registry and publishes the branch table that entry
+points, relays, processors and generators follow. A new key's first record waits at the ingestor or
+reingestor entry point until this owner answers; the owner holds no message. A generator's own
+output does not refresh the branch's TTL. The partition's share of `MAX BRANCHES` bounds its live
+branches, as [The Branch Maximum](#the-branch-maximum) describes.
 
 Each partition owner holds:
 
-- its own buffer of `CAPACITY` batches and its own dispatch gate
-- the part of each branch of its partition on this relay: the branch's metric series and its
-  delivery channels on the owner's node, from the branch's first batch until the parametrizer
-  partition removes the branch
+- its own dispatch gates
+- the part of each branch of its partition on this relay, with places for `CAPACITY` batches, the
+  branch's metric series and its delivery channels, from the branch's first batch until the
+  parametrizer partition removed the branch and its last batch left
 - the materialized rows of its keys, when the relay is materialized
 - its own relay metrics, labelled with the partition
 
-A producer resolves its key's partition once, when it binds a branch, and sends that
-branch's batches to the owner of that partition. An owner accepts a batch from another node only for
-a partition it owns, and only when the key it decodes lands in that partition. Each partition owner
-fans its batches out to the relay's runtime consumers of that partition and to every session
-subscription of the relay, so a whole-relay consumer and a subscription receive every partition. One key's records pass through one partition
-owner, which keeps their order across normal delivery and planned moves (`DRAIN NODE`, `RELOCATE`,
-placement changes and graceful node shutdown): a reader's server assigns each routed batch a turn at
-the reader's queue before confirming receipt to the relay owner, and grants queue places in turn
-order, so a moved relay's new owner cannot overtake a batch the former owner already confirmed even
-when the reader's queue is full and the planned move does not wait on that reader. Records of
-different keys in different partitions are not ordered with each other. Failover and forced recovery
-are cluster disruptions rather than drained handoffs: any batch the former owner had already
-confirmed on the reader's server keeps its earlier turn, but an unconfirmed batch still in flight
-from the former owner or retried by an acknowledging source after the loss can arrive out of order
-relative to records sent by the new owner until the former owner stops delivering. Processors and generators that use the parametrizer run one unit per partition, each reading
-its own partition (see [Processors](processors.md#partitioned-processing)). An emitter reads every
-partition of its input relays unless it declares [instances](emitters.md#emitter-instances): then
-each partition owner delivers that partition only to the instance that serves it.
+A producer resolves its key's partition once, when it binds a branch, and sends that branch's
+batches to the owner of that partition. An owner accepts a batch from another node only for a
+partition it owns, and only when the key it decodes lands in that partition. Each partition owner
+delivers its batches to the relay's runtime consumers of that partition and to every session
+subscription of the relay, so a whole-relay consumer and a subscription receive every partition. One
+key's records pass through one partition owner, which keeps their order across normal delivery and
+planned moves (`DRAIN NODE`, `RELOCATE`, placement changes and graceful node shutdown): a reader's
+server assigns each routed batch a turn on its branch's part before confirming receipt to the relay
+owner, and grants places in turn order, so a moved relay's new owner cannot overtake a batch the
+former owner already confirmed even when the branch's part is full and the planned move does not
+wait on that reader. Records of different keys in different partitions are not ordered with each
+other. Failover and forced recovery are cluster disruptions rather than drained handoffs: any batch
+the former owner had already confirmed on the reader's server keeps its earlier turn, but an
+unconfirmed batch still in flight from the former owner or retried by an acknowledging source after
+the loss can arrive out of order relative to records sent by the new owner until the former owner
+stops delivering. Processors and generators that use the parametrizer run one unit per partition,
+each reading its own partition (see [Processors](processors.md#partitioned-processing)). An emitter
+reads every partition of its input relays unless it declares [instances](emitters.md#emitter-instances):
+then each partition owner delivers that partition only to the instance that serves it.
 
 `SHOW CLUSTER STATUS` prints one schedule line per partition of a partitioned relay, naming the
 partition after the relay, such as
@@ -145,12 +146,11 @@ full range of supported totals and partition counts. [Kani Proofs](./kani-proofs
 
 A full partition evicts its own least recently used branch, and nothing evicts a branch of another
 partition to make room. The scheduled parametrizer partition owner applies its share and publishes
-the removal. The ingestor or reingestor entry point, processors, generators, relay owners and
-materialized relays follow that one decision; an emitter keeps no branch state of its own. An
-entry point that is still handing a retired branch's batch to the relay finishes that delivery and
-the deliveries queued behind it before it ends the branch, so the limit never refuses a record a
-source already handed over. A new key of partition 0 never pushes out a branch of partition 1 to
-make room.
+the removal. The ingestor or reingestor entry point, relays, processors and generators follow that
+one decision; an emitter keeps no branch state of its own. An entry point that is still handing a
+retired branch's batch to the relay finishes that delivery before it ends the branch, and a later
+batch of the key goes to the key's next lifetime, so the limit never refuses a record a source
+already handed over. A new key of partition 0 never pushes out a branch of partition 1 to make room.
 
 Every partition needs room for at least one branch. A declaration whose `MAX BRANCHES` is smaller
 than its partition count is refused before it is stored, by `CREATE PARAMETRIZER`,
@@ -378,19 +378,21 @@ memory request that is not written changes nothing. The registry validates the c
 so schema or parametrization changes must be submitted in the same transaction as every dependent model
 change needed to make the candidate graph valid.
 
-Capacity changes are dynamically applied to a running domain without replacing the owner buffer
-or its buffered batches. A memory request changes only what is [planned](memory-planning.md) for the
-relay, so its change touches nothing that runs. Schema and parametrization changes use domain pause because Arrow schemas and
+Capacity changes apply in place to the parts of a running domain's branches and keep every buffered
+batch. A memory request changes only what is [planned](memory-planning.md) for the relay, so its
+change touches nothing that runs. Schema and parametrization changes use domain pause because Arrow
+schemas and
 parametrizations are compiled into producers and consumers. Materialized-state add/drop uses entity
 pause: Nervix gates and drains the relay, changes the relay's state-replica membership without
-replacing its owner buffer, advances the state epoch observed by readers, and releases the gate.
+replacing its branches' parts, advances the state epoch observed by readers, and releases the gate.
 Adding state therefore has no interval in which post-commit records can bypass materialization.
 Dropping state purges the relay's in-memory and persisted materialized records before flow resumes.
 
-Within a branch, the relay owner delivers batches with their key to consumers of that partition.
-Each relay unit owns its buffer and can interleave batches from several keys. A subscription to
-the relay can receive them all. The actions that add, preserve and remove a record's key are
-described in [Following a record through the graph](parametrization.md#following-a-record-through-the-graph).
+Every reader receives the batches of one branch in the order the relay took them in, each with its
+key. A subscription, an emitter or a reingestor reads all branches and can receive the batches of
+different ones interleaved in any order. The actions that add, preserve and remove a record's key
+are described in [Following a record through the
+graph](parametrization.md#following-a-record-through-the-graph).
 
 Plexus reserves `branch` for expressions and refuses it as a relay name. Expressions with this
 scope read immutable key fields through `branch.<field>`. Bare field names resolve in the node's
@@ -412,14 +414,14 @@ Operationally that means:
 - window processors keep branch-local online aggregate state and construct each route through
   aggregate expressions in ordered `SET` assignments
 - batches remain branch-local until a `REINGESTOR` or `EMITTER` boundary changes the routing behavior
-- a producer on a nonowner cluster node serializes a batch once and holds one fixed ingress slot
-  until the owner admits it into the relay buffer; when a failover route change retires that slot
-  before the batch reached the owner, the producer delivers it again, once, to the owner on the new
-  route
-- the owner serializes an admitted batch at most once for its remote runtime consumers and once for
-  remote session subscriptions, and shares each serialized body across the destination nodes; every
-  local runtime consumer on a node shares that node's delivery, and a session subscription on a node
-  that also hosts a runtime consumer piggybacks on it
+- a producer on another cluster node than the owner keeps its batch until the owner has admitted it
+  into the branch's part there; the producers of one branch on a node send one batch at a time, in
+  the order they came; when the relay's owner changes while the former one holds nothing of a batch,
+  the producer sends it to the next owner
+- the owner sends a batch at most once to each other node that reads the relay: every runtime
+  consumer on that node shares the delivery, and a session subscription there reads along with them;
+  deliveries of one batch to several nodes share its serialized body while one of them is sending
+  it, and a delivery that waits keeps the batch alone
 - a delivery that reaches a node after its attached consumer moved away fails its attached
   acknowledgements, so the ingestor redelivers the record along the owner's current routes; see
   [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver)
@@ -427,10 +429,9 @@ Operationally that means:
   of the node can have admitted is delivered to the new run once, and the relay goes on with its
   other batches; see
   [Bounded Correlation And Peer Owners](interconnect.md#bounded-correlation-and-peer-owners)
-- an owner batch that starts fan-out while a schedule swap fences its consumer routes waits for the
-  swap and fans out along the routes it published; fan-out already holding a dispatch permit
-  finishes before those routes change, and an owner the swap ends hands on every batch its buffer
-  holds before any of the relay's consumers on its node stops
+- a batch that meets a schedule swap at the relay's gates waits there with its place and then goes
+  to the readers the swap published; a batch the relay had already taken stays in it for the readers
+  it was stored for, or for those that replace them, and the swap refuses neither
 - an acknowledgement a receiver returns after the sending node restarted names that node's earlier
   run, so the restarted node rejects it and its own records stay pending until their own
   acknowledgements resolve; see
@@ -444,40 +445,50 @@ state, when enabled, is the only replicated part of the relay; it is not a secon
 
 ## Capacity
 
-`CAPACITY <n>` controls the buffer on the relay owner: the single buffer of a relay with one
-owner, and the buffer of each partition owner of a partitioned relay. It is one cluster-wide
-backpressure boundary for each partition, not a per-producer, per-consumer, or per-branch capacity.
-If downstream runtime consumers cannot drain a partition quickly enough, upstream dispatch to that
-partition waits once its owner buffer and the fixed dispatch slots leading to it are occupied, while
-the relay's other partitions keep flowing. A producer waits for room in a full owner buffer before
-its batch enters the relay, so a change that fences the relay never waits for a producer that waits
-for the owner. A producer on another node also
-waits while the owner has no room in Data left to grant its next delivery, whose charge covers the
-acknowledgement watches of the rows it sends, until the owner has reported enough earlier rows, and
-while its own node's total has no room left for its delivery's charge; see
-[Capacity Planning](./capacity-planning.md) and
+`CAPACITY <n>` is the number of batches that one branch's part of the relay holds, and one batch
+when the statement leaves it out. Every branch has places of its own, and an unparametrized relay
+has them once. A branch whose readers are slow fills its own places and holds back its own
+producers, while the other branches keep flowing.
+
+A batch takes a place as it enters the relay and gives it up once every reader has taken it. The
+readers are the runtime consumers, attached and detached, the materialized state of the relay, the
+deliveries to other nodes that read it, and session subscriptions. The slowest reader of a branch
+therefore sets the pace of that branch. A `DROPPING` subscription takes each batch at once and never
+holds a place.
+
+Once the places of a branch are taken, its next senders wait in line and get a place in the order
+they came. Each of them has at most one batch in the line. The producers of the branch on another
+node are one sender in the owner's line and take turns among themselves. A sender waits for its
+place before it comes to the relay's gates, so a change that fences the relay never waits for one of
+them.
+
+A route of an ingestor or a reingestor takes nothing further from its source while a batch in its
+hand waits, whatever the branch of the next one. Branches are isolated from each other inside a
+relay, not ahead of it: a source that mixes a slow branch with others moves at the pace of the slow
+one, and a source of their own keeps the others flowing. When the relay's owner runs on another
+node, a batch no longer waits at its route once it is on its way there, so the route then goes on
+with other branches and waits only with a second batch of the same one.
+
+A producer on another node also waits while the owner has no room in Data left to grant its next
+delivery, whose charge covers the acknowledgement watches of the rows it sends, until the owner has
+reported enough earlier rows, and while its own node's total has no room left for its delivery's
+charge; see [Capacity Planning](./capacity-planning.md) and
 [Held Deliveries](./interconnect.md#held-deliveries).
 
 The capacity is a positive integer, through `18446744073709551615` on native 64-bit targets.
 Creation and `ALTER RELAY ... SET CAPACITY` retain the exact accepted value in storage, replicated
 commands, and `SHOW CREATE` after a node or full-cluster restart.
 
-At most the following batches can be admitted or in dispatch for one relay partition, and for each
-partition of a partitioned relay:
+For each branch, the cluster holds at most:
 
-- `CAPACITY` batches in the owner buffer;
-- one batch from each producer cluster node to the owner; and
-- one batch of each branch from the owner to each remote consuming cluster node.
+- `CAPACITY` batches in the branch's part on the relay's owner;
+- `CAPACITY` batches in its part on each other node that runs consumers of the relay;
+- one batch on its way to the owner from each other node that produces into the branch; and
+- one batch on its way from the owner to each other node that reads the relay.
 
-The owner has no additional inbound queue. A producer's slot is released only after the owner has
-admitted that batch. A batch of one branch to a consumer node is released only after that node has
-admitted it. The owner hands its batches on in the order its buffer holds them: while a batch
-waits for a consumer node to admit it, the owner goes on to the next batch, and a batch whose
-branch already has one waiting for that node waits behind it, so each branch's batches reach each
-node in order. Batches of different branches therefore cross to a consumer node at the same time,
-which a slow link between the owner and the consumer node needs: each batch costs that link's
-round trips, but not one after another. None of these limits scales with the number of runtime
-consumers or subscriptions on a node.
+A batch is on its way until the other node has admitted it, which it does as it gives the batch a
+place. Batches of different branches travel between two nodes at the same time. None of these
+numbers grows with the consumers or subscriptions on a node.
 
 The capacity can be changed after creation:
 
@@ -485,20 +496,18 @@ The capacity can be changed after creation:
 ALTER RELAY notifications SET CAPACITY 5;
 ```
 
-The updated capacity is persisted in the relay definition and applied in place to the active owner
-buffer. Existing branches, subscriptions, runtime consumers, and dispatch slots remain
-attached.
+The updated capacity is persisted in the relay definition and applied in place to the part of every
+live branch. Existing branches, subscriptions and runtime consumers stay attached.
 
-A capacity change applies at once to admission and never discards buffered batches. Increasing
-capacity admits waiting publishers immediately. When capacity is shrunk below the current buffered
-depth, every buffered batch is kept and publishers observe relay backpressure until receivers drain
-the buffer below the new capacity. The one-batch producer and consumer dispatch slots never resize.
+A capacity change applies at once to admission and never discards buffered batches. A larger
+capacity lets waiting senders in immediately, in their order. When a branch holds more batches than
+a smaller capacity allows, it keeps all of them, and its senders wait until its readers drained it
+below the new capacity.
 
-Small capacities are useful in tests and tiny examples, but high-throughput
-graphs should use capacities large enough to absorb several flush intervals of
-batches. This is especially important for relays written by external ingestors
-and relays read by reingestors, because a low buffer can multiply short waits
-across every branch. If omitted, Nervix uses the default relay buffer.
+One place for each branch is enough while the readers keep up. A larger capacity absorbs a burst of
+one branch, or a reader that pauses for a flush, before the branch's producers have to wait. It
+gives no branch an advantage over another, and the batches it admits count in the node's memory for
+every live branch; see [Capacity Planning](./capacity-planning.md).
 
 ## TTL
 
@@ -545,7 +554,9 @@ starts the key's next branch once the old one is gone.
 
 With the branch go:
 
-- the branch's part on each relay owner: its metric series and its delivery channels on that node
+- the branch's part of each relay, with its metric series and its delivery channels, once the
+  batches it held were delivered. A session subscription keeps none of them: its session gets the
+  rows it has room for at that moment and is told how many it did not get
 - the branch's materialized row when the relay is materialized
 - downstream processor state for the same branch. The rows that rest in its windows were
   acknowledged when the windows accepted them; they go without an error record, and
@@ -581,16 +592,15 @@ Expiration semantics:
   cluster was down. If one [cannot restore them](shutdown.md#restoring-processor-branches) where it
   runs, its partition keeps every branch until the processor moves or that node restarts
 - the parametrizer partition makes one expiry and capacity decision for every part of its branch.
-  Entry points, processors, generators, relay owners and materialized relays follow its table and
-  release their parts when it removes the branch. A relay owner that releases a branch's part
-  retires only that relay's channels for the key, so another relay's deliveries of an equal key
-  continue
-- a new record is reported to the partition by the entry point that accepts it. No relay owner,
-  processor or emitter refreshes a branch; each only answers what it holds when the partition asks
+  Entry points, relays, processors, generators and materialized relays follow its table and release
+  their parts when it removes the branch. A relay that releases a branch's part ends only its own
+  channels for the key, so another relay's deliveries of an equal key continue
+- a new record is reported to the partition by the entry point that accepts it. No relay, processor
+  or emitter refreshes a branch; each only answers what it holds when the partition asks
 - `MAX BRANCHES ... EVICT LRU` does not wait for a branch to drain. A batch that reaches a relay
-  owner after the limit evicted its branch is still delivered, as an evicted branch's buffered
-  batches always are, and the channels its delivery bound end with it. A materialized relay writes
-  no row for such a batch, since the branch's value went with the branch
+  after the limit evicted its branch is still delivered to the relay's readers, as an evicted
+  branch's buffered batches always are, and the channels its delivery used end with it. A
+  materialized relay writes no row for such a batch, since the branch's value went with the branch
 - an emitter keeps no branch lifetime, so a slow or unavailable destination costs latency rather
   than rows (see [Emitters](emitters.md))
 - a parametrizer partition counts and evicts only its own keys. No other parametrizer
@@ -732,7 +742,7 @@ its rendering against the session's reply bound; a row that can never fit is ref
 the command's unsuccessful disposition and use the requested text or JSON format.
 
 `DESCRIBE RELAY <relay>` reports the owner and state replicas immediately after `kind: RELAY`, then
-the logical definition and owner buffer-utilization metrics. An ordinary relay reports
+the logical definition and the owner's buffer-utilization metrics. An ordinary relay reports
 `replicas: -`. Traffic metrics remain on the producing or consuming runtime-node edge. A partitioned
 relay reports its partition count and then one line per partition in place of the owner and replica
 lines, and its metric lines come from every partition owner, each naming its partition:

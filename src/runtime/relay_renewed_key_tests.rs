@@ -67,9 +67,8 @@ impl FormerUnit {
     async fn hand_older_record(&self) {
         self.holder
             .input
-            .broadcast(self.older_record(AckSet::empty()))
-            .await
-            .assured("the state task takes the row");
+            .publish(self.older_record(AckSet::empty()))
+            .await;
     }
 
     fn unit(&self) -> DomainNodeUnitRef {
@@ -373,12 +372,7 @@ async fn an_earlier_epoch_row_does_not_downgrade_a_materialized_rows_current_epo
         AckSet::empty(),
     )
     .assured("the row builds");
-    former
-        .holder
-        .input
-        .broadcast(late)
-        .await
-        .assured("the state task takes the late earlier-epoch row");
+    former.holder.input.publish(late).await;
     timeout(BUDGET, async {
         while former.value() != Some(RuntimeValue::I64(3)) {
             sleep(Duration::from_millis(5)).await;

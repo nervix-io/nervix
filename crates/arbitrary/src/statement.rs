@@ -999,7 +999,7 @@ impl Arbitrary<'_> {
                 })
             }
             StatementVariant::ChangeState => {
-                let target = self.state_table_target();
+                let target = self.changeable_state_table_target();
                 let table = self.state_table_name(target.model_kind());
                 Statement::ChangeState(ChangeState {
                     target,
@@ -1138,6 +1138,22 @@ impl Arbitrary<'_> {
             3 => StateInspectedProcessor::WindowProcessor(self.name()),
             4 => StateInspectedProcessor::Inferencer(self.name()),
             _ => StateInspectedProcessor::WasmProcessor(self.name()),
+        }
+    }
+
+    /// A stateful processor whose state tables a `DELETE`/`UPDATE` statement names in the current
+    /// [`Domain`]. In [`Domain::Plexus`], WASM processors are excluded until State Tables 08 adds
+    /// their change grammar; [`Domain::Vocabulary`] covers all six kinds.
+    pub(crate) fn changeable_state_inspected_processor(&mut self) -> StateInspectedProcessor {
+        match self.domain {
+            Domain::Plexus => match self.entropy.byte() % 5 {
+                0 => StateInspectedProcessor::Reorderer(self.name()),
+                1 => StateInspectedProcessor::Correlator(self.name()),
+                2 => StateInspectedProcessor::Deduplicator(self.name()),
+                3 => StateInspectedProcessor::WindowProcessor(self.name()),
+                _ => StateInspectedProcessor::Inferencer(self.name()),
+            },
+            Domain::Vocabulary => self.state_inspected_processor(),
         }
     }
 

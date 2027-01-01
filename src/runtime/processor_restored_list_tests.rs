@@ -91,7 +91,7 @@ async fn a_unit_hands_the_list_it_restored_to_a_replica_that_lacks_it() {
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     let branches = TwoBranches::new();
     branches.store(&fixture, &runtime, &domain).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     until_restored(&processor).await;
 
@@ -203,7 +203,7 @@ async fn a_unit_that_takes_over_on_its_node_does_not_publish_its_list_again() {
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     let branches = TwoBranches::new();
     branches.store(&fixture, &runtime, &domain).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let placement = branch_lru_placement(&runtime, &domain, &fixture.template)
         .expect("the unit's list is placed");
     let published = || {
@@ -260,7 +260,7 @@ async fn a_unit_stores_the_list_it_restored_when_only_its_nodes_memory_held_it()
         .publish(told);
     assert_eq!(stored().lsm, LIST, "only the memory has the later list");
 
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     until_restored(&processor).await;
     let left_to_a_crash = stored().lsm;

@@ -3,7 +3,7 @@
 
 use std::future::Future;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_primitives::{
     sync::{
@@ -14,7 +14,11 @@ use nervix_primitives::{
 };
 
 use super::tests::RunningNode;
-use crate::runtime::test_fixtures::let_the_raced_work_go_on;
+use crate::runtime::{
+    AckMode,
+    relay_transit::RelayTransitStay,
+    test_fixtures::{let_the_raced_work_go_on, test_reader},
+};
 
 const JOINED: &str = "a modeled task's panic fails the Shuttle execution before its joiner resumes";
 const FLUSHES_OPEN: &str = "the domain's flush coordinator stays open while the check runs";
@@ -69,14 +73,11 @@ fn shuttle_the_wait_ends_with_the_last_of_what_the_node_held_while_it_keeps_newe
                 node.ask(asked);
             }
             let (older, _older_completion) = roots.tracked_root();
-            fanout.consumers().begin_owner_admission().accept();
+            let batch = RelayTransitStay::begin(fanout.transit().clone());
             let held = Held::of(3);
             let releases = [
                 held.release(async move { older.ack_success() }),
-                held.release({
-                    let fanout = fanout.clone();
-                    async move { drop(fanout.consumers().begin_owner_batch_completion()) }
-                }),
+                held.release(async move { drop(batch) }),
                 held.release(async move { messages.drain_count().subtract(1) }),
             ];
 
@@ -84,8 +85,8 @@ fn shuttle_the_wait_ends_with_the_last_of_what_the_node_held_while_it_keeps_newe
             // The first poll registers with every owner, so what arrives from here on is newer.
             let began = futures_util::poll!(wait.as_mut());
             let arriving = spawn(async move {
-                fanout.consumers().begin_owner_admission().accept();
-                roots.tracked_root()
+                let batch = RelayTransitStay::begin(fanout.transit().clone());
+                (batch, roots.tracked_root())
             });
             if began.is_pending() {
                 wait.await;
@@ -96,6 +97,35 @@ fn shuttle_the_wait_ends_with_the_last_of_what_the_node_held_while_it_keeps_newe
                 release.await.assured(JOINED);
             }
             let _newer = arriving.await.assured(JOINED);
+        });
+    });
+}
+
+/// Two readers take a relay's batch, or end without it, at any moment around the wait's readings.
+/// The wait ends once neither has it before it any more, and never before.
+#[test]
+fn shuttle_the_wait_outlasts_every_reader_that_has_not_taken_a_batch() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let mut node = RunningNode::new();
+            let (events, fanout) = node.relay("events");
+            node.ask(&events);
+            let producer = node.producer("events", &fanout);
+            let mut reads = fanout.register_reader(&test_reader("reads"), AckMode::Attached);
+            let ends = fanout.register_reader(&test_reader("ends"), AckMode::Attached);
+            producer.send().await;
+            let held = Held::of(2);
+            let taken = held.release(async move {
+                let batch = reads.recv().await.assured("the reader is registered");
+                batch.ack_success();
+            });
+            let ended = held.release(async move { drop(ends) });
+
+            node.finish().await;
+            held.assert_none_is_left();
+
+            taken.await.assured(JOINED);
+            ended.await.assured(JOINED);
         });
     });
 }

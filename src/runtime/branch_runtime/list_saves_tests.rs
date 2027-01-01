@@ -67,7 +67,6 @@ struct EntryPoint {
     failures: StdArc<RecordedFailures>,
     /// The relay's one consumer, which reads only when a test does.
     consumer: RelayRuntimeFanIn,
-    relay_owner: RelayOwnerTask,
     _directory: tempfile::TempDir,
 }
 
@@ -96,21 +95,18 @@ impl EntryPoint {
             named::<ModelName>(INGESTOR),
         );
         let relay = named::<RelayName>("notifications");
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1));
-        let consumer =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1));
+        let consumer = fanout.register_reader(
+            &crate::runtime::test_fixtures::test_reader("consumer"),
+            AckMode::Attached,
+        );
         let services = Arc::new(RelayBoundaryServices::new(
             fanout,
-            1,
-            0,
-            Vec::new(),
+            &crate::runtime::relay_boundary::RemoteRuntimeConsumers::default(),
             None,
             RelayPartitioning::Whole,
             Arc::new(AckRootTracker::default()),
         ));
-        let relay_owner = runtime
-            .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
-            .expect("a whole relay schedules its single unit");
         let mut relays = HashMap::default();
         relays.insert(relay.clone(), RelayProcessorRelayTemplate { services });
         let template = BranchTemplate {
@@ -134,7 +130,6 @@ impl EntryPoint {
             template,
             failures,
             consumer,
-            relay_owner,
             _directory: directory,
         }
     }
@@ -227,12 +222,7 @@ impl EntryPoint {
     }
 
     /// Ends the relay once nothing is left in it.
-    async fn end(self) {
-        self.relay_owner
-            .stop(TaskStopWait::Finish { report_after: WAIT })
-            .await
-            .expect("the relay's owner stops");
-    }
+    async fn end(self) {}
 }
 
 /// Hands `route` the row of `user`.
@@ -329,7 +319,7 @@ async fn a_route_publishes_the_list_it_brought_back_for_a_sync() {
 
 /// Who sent the rows that wait. There are more of them than the relay holds, so the last ones wait
 /// in the route while nobody reads.
-const WAITING_USERS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+const WAITING_USERS: [u32; 3] = [1, 2, 3];
 
 /// A sync asks for what the list holds now, so a route answers it while its deliveries wait for a
 /// consumer that does not read. An ownership handoff asks for more: its checkpoint waits until every

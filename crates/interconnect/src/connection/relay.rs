@@ -256,6 +256,7 @@ impl TransportState {
                     RelayAdmissionStatus::Admitted
                     | RelayAdmissionStatus::Rejected(_)
                     | RelayAdmissionStatus::BodyInterrupted
+                    | RelayAdmissionStatus::OwnedElsewhere
                     | RelayAdmissionStatus::Cancelled
                     | RelayAdmissionStatus::Retired
                     | RelayAdmissionStatus::Indeterminate,
@@ -578,6 +579,11 @@ impl TransportState {
                 relay_owner.retire_outbound(&outbound_key);
                 progress.record_refusal(grant.receiver_epoch);
                 return Err(Report::new(TransportError::RelayBodyInterrupted));
+            }
+            RelayGrantDisposition::OwnedElsewhere => {
+                relay_owner.retire_outbound(&outbound_key);
+                progress.record_refusal(grant.receiver_epoch);
+                return Err(Report::new(TransportError::RelayOwnedElsewhere));
             }
             RelayGrantDisposition::Cancelled => {
                 relay_owner.retire_outbound(&outbound_key);
@@ -1124,6 +1130,7 @@ impl TransportState {
                 RelayAdmissionStatus::Admitted => RelayGrantDisposition::Admitted,
                 RelayAdmissionStatus::Rejected(reason) => RelayGrantDisposition::Rejected(reason),
                 RelayAdmissionStatus::BodyInterrupted => RelayGrantDisposition::BodyInterrupted,
+                RelayAdmissionStatus::OwnedElsewhere => RelayGrantDisposition::OwnedElsewhere,
                 RelayAdmissionStatus::Cancelled => RelayGrantDisposition::Cancelled,
                 RelayAdmissionStatus::Retired => RelayGrantDisposition::Retired,
                 RelayAdmissionStatus::Reserved
@@ -1699,7 +1706,7 @@ mod interrupted_body_tests {
     use nervix_primitives::time::{sleep, timeout};
 
     use super::*;
-    use crate::{RelayMessagePosition, RelayPayloadRoute};
+    use crate::RelayPayloadRoute;
 
     fn payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
         RelayPayload {
@@ -1709,7 +1716,7 @@ mod interrupted_body_tests {
                 channel_incarnation: [73; 16],
                 sequence,
             },
-            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+            route: RelayPayloadRoute::Ingress { installed_by: None },
             domain: DomainName::parse("interrupted").expect("valid domain"),
             relay: RelayName::parse("records").expect("valid relay"),
             unit: nervix_models::Unit::SINGLE,

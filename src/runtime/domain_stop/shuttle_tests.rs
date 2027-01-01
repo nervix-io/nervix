@@ -252,11 +252,13 @@ fn shuttle_a_stops_view_never_overlooks_a_batch_a_graph_node_takes_from_its_rela
             let relay = RelayName::parse("received").assured("valid relay");
             let services = receiving_relay(&runtime, &domain, &relay);
             let counters = runtime.node_quiesce_counters(&domain, emitter_node("out"));
-            let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-            services
-                .dispatch_routed_message_with_turns(Unit::SINGLE, &mut quiesce_test_batch(), None)
+            let mut consumer = services
+                .fanout
+                .register_reader(&emitter_node("out"), AckMode::Attached);
+            runtime
+                .ingest_stream_boundary_message(&domain, &relay, &services, &quiesce_test_batch())
                 .await
-                .assured("the consumer's queue has room for its first batch");
+                .assured("the relay has a free place for its first batch");
 
             let taking = nervix_primitives::task::spawn(async move {
                 std::future::poll_fn(|cx| consumer.poll_recv_with_quiesce(cx, Some(&counters)))
@@ -296,25 +298,25 @@ fn shuttle_a_view_finds_a_forwarded_row_gone_only_once_the_node_answered_it() {
                 let domain = domain();
                 let relay = RelayName::parse("received").assured("valid relay");
                 let services = receiving_relay(&runtime, &domain, &relay);
-                let payload = forwarded_row(&runtime, &domain, &relay).await;
-                let consuming = consumed.then(|| {
-                    let consumer = services.add_local_runtime_consumer(AckMode::Attached);
-                    nervix_primitives::task::spawn(consume_one_row(
+                let reader = emitter_node("out");
+                let payload = forwarded_row(&runtime, &domain, &relay, &reader).await;
+                let consumer = services.fanout.register_reader(&reader, AckMode::Attached);
+                let consuming = if consumed {
+                    Some(nervix_primitives::task::spawn(consume_one_row(
                         consumer,
                         runtime.clone(),
                         domain.clone(),
-                    ))
-                });
+                    )))
+                } else {
+                    services.fanout.withdraw_dropped_reader(&reader);
+                    None
+                };
                 let taking = runtime.clone();
                 let delivering = nervix_primitives::task::spawn(async move {
-                    let delivered = taking
-                        .handle_remote_stream_payload_with_owner_ingress(payload, false)
-                        .await;
-                    assert_eq!(
-                        delivered.is_ok(),
-                        consumed,
-                        "a node refuses a row that none of its consumers waits for"
-                    );
+                    taking
+                        .receive_from_test(payload)
+                        .await
+                        .assured("the relay runs here, and nobody waits for a dropped consumer");
                 });
 
                 // The motion counts the row's admission, so a quiet view with any has seen it.

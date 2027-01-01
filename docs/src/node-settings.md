@@ -1367,7 +1367,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 
 | Server option | Default | Meaning |
 | --- | --- | --- |
-| `--runtime-delivery-capacity` | 8192 | Maximum concurrent remote deliveries in each correlation lane |
+| `--runtime-delivery-capacity` | 8192 | How many deliveries to other nodes can wait at once for the answers to their rows, and as many again for their receiver's decision; further ones wait their turn |
 | `--runtime-ingest-group-max-rows` | 1024 | Decoded rows that close an ingest group |
 | `--runtime-ingest-group-idle-flush` | 5ms | Idle deadline of a partial ingest group |
 | `--runtime-unacknowledged-poll-batch` | 1 | Messages requested per unacknowledged broker poll |
@@ -1634,14 +1634,14 @@ node's memory, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults
 read and cache pools, independently. The encoded limit applies to a batch's body and, apart from it,
 to the request that describes the batch's rows to its receiver; a batch of several rows that exceeds
 either travels in parts ([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
-`--execution-resident-replication-batches` defaults
-to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`
-defaults to 64 KiB. It sizes archive reads, snapshot staging and outgoing transfer chunks.
-Restores and uploads admit each piece in Data. State captures admit their working memory in
-Data or the Quiesce Extra. State transfers use Data or the Transfer Extra on both nodes. A hash map that reads its resource file line by
-line reads it through a buffer of one chunk, and reserves a longer line in Data, as a source's new
-work, while it holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
-limits derive from these final limits before transport construction.
+`--execution-resident-replication-batches` defaults to at most four, retaining command-budget room
+for an answer. `--execution-bulk-chunk-bytes` defaults to 64 KiB. It sizes archive reads, snapshot
+staging and outgoing transfer chunks. Restores and uploads admit each piece in Data. State captures
+admit their working memory in Data or the Quiesce Extra. State transfers use Data or the Transfer
+Extra on both nodes. A hash map that reads its resource file line by line reads it through a buffer
+of one chunk, and reserves a longer line in Data, as a source's new work, while it holds it
+([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive limits
+derive from these final limits before transport construction.
 
 Client producers and consumers have no memory budget of their own. A producer's credit is reserved
 in Data batch by batch, as new work from a source, and a batch prepared for a consumer counts in the emitter's held memory until the emitter takes

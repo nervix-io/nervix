@@ -29,7 +29,7 @@ use nervix_primitives::{
 
 use super::*;
 use crate::{
-    runtime::{relay_owner_order::RelayOwnerOrder, test_fixtures::test_schema},
+    runtime::test_fixtures::{test_reader, test_schema},
     runtime_ack::{AckCompletion, AckOutcome},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -63,22 +63,30 @@ fn batch_seq(batch: &RelayRecordBatch) -> i64 {
 
 fn new_services_owned_by(remote_owner: &ClusterNodeName) -> Arc<RelayBoundaryServices> {
     let services = Arc::new(RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
-        0,
-        0,
-        Vec::new(),
+        RelayBoundaryFanout::unparametrized_with_capacity(nervix_models::default_relay_buffer()),
+        &RemoteRuntimeConsumers::default(),
         None,
         RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let routes = RelayOwnerRoutes::new(BTreeMap::from([(Unit::SINGLE, remote_owner.clone())]));
-    services.replace_owner_routes(routes.at_revision(Some(1)));
+    services.replace_owner_routes(&routes.at_revision(Some(1)), RouteChange::Planned);
     services
 }
 
+fn new_local_services() -> Arc<RelayBoundaryServices> {
+    Arc::new(RelayBoundaryServices::new(
+        RelayBoundaryFanout::unparametrized_with_capacity(nervix_models::default_relay_buffer()),
+        &RemoteRuntimeConsumers::default(),
+        None,
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    ))
+}
+
 /// Races a producer deferring batch 1 under an active lost-owner handoff against the swap
-/// activating the replacement local owner buffer, publishing local ownership, releasing the swap
-/// hold, and a post-swap producer concurrently dispatching batch 2 on the same branch.
+/// publishing local ownership, releasing the swap hold, and a post-swap producer concurrently
+/// dispatching batch 2 on the same branch.
 ///
 /// Under every interleaving:
 /// - the consumer receives `[1, 2]` in strict FIFO order (post-swap batch 2 never overtakes
@@ -92,11 +100,14 @@ fn shuttle_deferred_handoff_preserves_fifo_order_and_transit_accounting_across_p
     check_random(
         || {
             shuttle::future::block_on(async {
+                let runtime = Runtime::default();
                 let owner_domain = domain("default");
                 let relay = named::<RelayName>("outgoing");
                 let dead_owner = cluster_node("node-2");
                 let services = new_services_owned_by(&dead_owner);
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let mut consumer = services
+                    .fanout
+                    .register_reader(&test_reader("consumer"), AckMode::Attached);
 
                 let guard = RelayBoundaryServices::begin_lost_owner_handoff(
                     &services,
@@ -104,6 +115,7 @@ fn shuttle_deferred_handoff_preserves_fifo_order_and_transit_accounting_across_p
                 );
                 let (batch_1, completion_1) = sequenced_batch("acme", 1);
                 let deferred = services.try_defer_for_lost_owner(
+                    &runtime,
                     &owner_domain,
                     &relay,
                     Unit::SINGLE,
@@ -120,8 +132,6 @@ fn shuttle_deferred_handoff_preserves_fifo_order_and_transit_accounting_across_p
 
                 let (published_tx, published_rx) = oneshot::channel::<()>();
                 let swap_services = services.clone();
-                let swap_domain = owner_domain.clone();
-                let swap_relay = relay.clone();
                 let swap = nervix_primitives::task::spawn(async move {
                     let mut hold = RelayDispatchGateLease::engage_producers(
                         swap_services.fanout.dispatch_gate(),
@@ -134,64 +144,37 @@ fn shuttle_deferred_handoff_preserves_fifo_order_and_transit_accounting_across_p
                         "deferred handoff leaves nothing holding the swap gate"
                     );
 
-                    let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
-                        &swap_domain,
-                        &swap_relay,
-                        Unit::SINGLE,
-                        None,
-                        RELAY_BUFFER_DIRECTION_CONCRETE,
-                        None,
-                    );
-                    let (mut owner_rx, owner_buf) =
-                        swap_services.activate_owner_buffer(Unit::SINGLE, metrics);
-                    let owner_services = swap_services.clone();
-                    let owner_domain_inner = swap_domain.clone();
-                    let owner_relay_inner = swap_relay.clone();
-                    let owner_task = nervix_primitives::task::spawn(async move {
-                        let (_orders_tx, orders_rx) = watch::channel(RelayOwnerOrder::Serve);
-                        for _ in 0..2 {
-                            let batch = owner_rx
-                                .recv()
-                                .await
-                                .assured("owner receives both deferred and post-swap batches");
-                            let _done = owner_services.begin_owner_batch_completion(Unit::SINGLE);
-                            owner_services
-                                .fanout_owner_batch(
-                                    &owner_domain_inner,
-                                    &owner_relay_inner,
-                                    Unit::SINGLE,
-                                    &batch,
-                                    &ConfiguredFaultInjection::default(),
-                                    &orders_rx,
-                                )
-                                .await
-                                .assured("attached consumer takes every batch");
-                        }
-                    });
-
                     // Publish local ownership (empty route table = owned locally in standalone
                     // services), disarm handoff, release swap hold, and signal the post-swap
                     // producer to race the drainer.
                     RelayBoundaryServices::adopt_deferred_owner_deliveries(&swap_services);
-                    swap_services
-                        .replace_owner_routes(RelayOwnerRoutes::default().at_revision(Some(2)));
+                    swap_services.replace_owner_routes(
+                        &RelayOwnerRoutes::default().at_revision(Some(2)),
+                        RouteChange::Forced,
+                    );
                     drop(guard);
                     drop(hold);
                     published_tx.send(()).assured("post-swap producer waits");
-                    owner_task.await.assured(MODEL_TASK_JOINS);
-                    drop(owner_buf);
                 });
 
                 let (batch_2, completion_2) = sequenced_batch("acme", 2);
+                let producer_runtime = runtime.clone();
                 let producer_services = services.clone();
+                let producer_domain = owner_domain.clone();
+                let producer_relay = relay.clone();
                 let post_swap_producer = nervix_primitives::task::spawn(async move {
                     published_rx
                         .await
                         .assured("swap publishes replacement owner");
-                    producer_services
-                        .enqueue_owner_batch(&batch_2, Unit::SINGLE)
+                    producer_runtime
+                        .ingest_stream_boundary_message(
+                            &producer_domain,
+                            &producer_relay,
+                            &producer_services,
+                            &batch_2,
+                        )
                         .await
-                        .assured("post-swap batch enters replacement owner buffer");
+                        .assured("post-swap batch enters replacement owner");
                     batch_2.ack_success();
                 });
 
@@ -247,11 +230,14 @@ fn shuttle_deferred_handoff_survives_failed_swap_rollback_and_drains_on_retry() 
     check_random(
         || {
             shuttle::future::block_on(async {
+                let runtime = Runtime::default();
                 let owner_domain = domain("default");
                 let relay = named::<RelayName>("outgoing");
                 let dead_owner = cluster_node("node-2");
                 let services = new_services_owned_by(&dead_owner);
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let mut consumer = services
+                    .fanout
+                    .register_reader(&test_reader("consumer"), AckMode::Attached);
 
                 let (batch_1, completion_1) = sequenced_batch("acme", 1);
                 let (batch_2, completion_2) = sequenced_batch("acme", 2);
@@ -261,6 +247,7 @@ fn shuttle_deferred_handoff_survives_failed_swap_rollback_and_drains_on_retry() 
                     &[(Unit::SINGLE, dead_owner.clone())],
                 );
                 assert!(services.try_defer_for_lost_owner(
+                    &runtime,
                     &owner_domain,
                     &relay,
                     Unit::SINGLE,
@@ -271,7 +258,8 @@ fn shuttle_deferred_handoff_survives_failed_swap_rollback_and_drains_on_retry() 
 
                 // Simulate failed swap rollback: guard drops while routes still point at dead
                 // `node-2`. Concurrently start the retry swap that arms guard_2, defers batch_2,
-                // activates the local owner, and publishes replacement routes.
+                // and publishes replacement routes.
+                let retry_runtime = runtime.clone();
                 let retry_services = services.clone();
                 let retry_domain = owner_domain.clone();
                 let retry_relay = relay.clone();
@@ -294,6 +282,7 @@ fn shuttle_deferred_handoff_survives_failed_swap_rollback_and_drains_on_retry() 
                         &[(Unit::SINGLE, retry_dead.clone())],
                     );
                     assert!(retry_services.try_defer_for_lost_owner(
+                        &retry_runtime,
                         &retry_domain,
                         &retry_relay,
                         Unit::SINGLE,
@@ -302,47 +291,12 @@ fn shuttle_deferred_handoff_survives_failed_swap_rollback_and_drains_on_retry() 
                     ));
                     batch_2.ack_success();
 
-                    let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
-                        &retry_domain,
-                        &retry_relay,
-                        Unit::SINGLE,
-                        None,
-                        RELAY_BUFFER_DIRECTION_CONCRETE,
-                        None,
-                    );
-                    let (mut owner_rx, owner_buf) =
-                        retry_services.activate_owner_buffer(Unit::SINGLE, metrics);
-                    let owner_services = retry_services.clone();
-                    let owner_domain_inner = retry_domain.clone();
-                    let owner_relay_inner = retry_relay.clone();
-                    let owner_task = nervix_primitives::task::spawn(async move {
-                        let (_orders_tx, orders_rx) = watch::channel(RelayOwnerOrder::Serve);
-                        for _ in 0..2 {
-                            let batch = owner_rx
-                                .recv()
-                                .await
-                                .assured("replacement owner receives both deferred batches");
-                            let _done = owner_services.begin_owner_batch_completion(Unit::SINGLE);
-                            owner_services
-                                .fanout_owner_batch(
-                                    &owner_domain_inner,
-                                    &owner_relay_inner,
-                                    Unit::SINGLE,
-                                    &batch,
-                                    &ConfiguredFaultInjection::default(),
-                                    &orders_rx,
-                                )
-                                .await
-                                .assured("attached consumer takes every batch");
-                        }
-                    });
-
                     RelayBoundaryServices::adopt_deferred_owner_deliveries(&retry_services);
-                    retry_services
-                        .replace_owner_routes(RelayOwnerRoutes::default().at_revision(Some(2)));
+                    retry_services.replace_owner_routes(
+                        &RelayOwnerRoutes::default().at_revision(Some(2)),
+                        RouteChange::Forced,
+                    );
                     drop(guard_2);
-                    owner_task.await.assured(MODEL_TASK_JOINS);
-                    drop(owner_buf);
                 });
 
                 let first = consumer.recv().await.assured("consumer receives batch 1");
@@ -374,6 +328,7 @@ fn shuttle_deferred_handoff_settles_cleanly_on_drop_and_retirement() {
         || {
             for is_drop in [true, false] {
                 shuttle::future::block_on(async {
+                    let runtime = Runtime::default();
                     let owner_domain = domain("default");
                     let relay = named::<RelayName>("outgoing");
                     let dead_owner = cluster_node("node-2");
@@ -384,12 +339,14 @@ fn shuttle_deferred_handoff_settles_cleanly_on_drop_and_retirement() {
                     );
 
                     let (batch, completion) = sequenced_batch("acme", 1);
+                    let producer_runtime = runtime.clone();
                     let producer_services = services.clone();
                     let producer_domain = owner_domain.clone();
                     let producer_relay = relay.clone();
                     let producer_dead = dead_owner.clone();
                     let producer = nervix_primitives::task::spawn(async move {
                         let deferred = producer_services.try_defer_for_lost_owner(
+                            &producer_runtime,
                             &producer_domain,
                             &producer_relay,
                             Unit::SINGLE,
@@ -434,7 +391,7 @@ fn shuttle_deferred_handoff_settles_cleanly_on_drop_and_retirement() {
     );
 }
 
-/// Races a stopping processor delivering batch 1 through `deliver_to_local_owner` while a
+/// Races a stopping processor delivering batch 1 through `ingest_stream_boundary_message` while a
 /// planned move's `OwnershipHandoff` `Producers` gate is closed, against the swap publishing new
 /// routes, releasing the `OwnershipHandoff` hold, and a post-swap producer sending batch 2 on the
 /// same branch.
@@ -450,53 +407,13 @@ fn shuttle_planned_move_handoff_waits_for_publication_and_hold_release_in_fifo_o
     check_random(
         || {
             shuttle::future::block_on(async {
+                let runtime = Runtime::default();
                 let owner_domain = domain("default");
                 let relay = named::<RelayName>("result");
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::Whole,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-
-                let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
-                    &owner_domain,
-                    &relay,
-                    Unit::SINGLE,
-                    None,
-                    RELAY_BUFFER_DIRECTION_CONCRETE,
-                    None,
-                );
-                let (mut owner_rx, owner_buf) =
-                    services.activate_owner_buffer(Unit::SINGLE, metrics);
-                let owner_services = services.clone();
-                let owner_domain_inner = owner_domain.clone();
-                let owner_relay_inner = relay.clone();
-                let owner_task = nervix_primitives::task::spawn(async move {
-                    let (_orders_tx, orders_rx) = watch::channel(RelayOwnerOrder::Serve);
-                    for _ in 0..2 {
-                        let batch = owner_rx
-                            .recv()
-                            .await
-                            .assured("owner receives both deferred and post-swap batches");
-                        let _done = owner_services.begin_owner_batch_completion(Unit::SINGLE);
-                        owner_services
-                            .fanout_owner_batch(
-                                &owner_domain_inner,
-                                &owner_relay_inner,
-                                Unit::SINGLE,
-                                &batch,
-                                &ConfiguredFaultInjection::default(),
-                                &orders_rx,
-                            )
-                            .await
-                            .assured("attached consumer takes every batch");
-                    }
-                });
+                let services = new_local_services();
+                let mut consumer = services
+                    .fanout
+                    .register_reader(&test_reader("consumer"), AckMode::Attached);
 
                 // Simulate a pre-commit OwnershipHandoff Producers gate hold.
                 let mut planned_hold = RelayDispatchGateLease::engage_producers(
@@ -516,19 +433,13 @@ fn shuttle_planned_move_handoff_waits_for_publication_and_hold_release_in_fifo_o
 
                 // Stopping processor flushes batch 1 while OwnershipHandoff holds Producers closed.
                 let (batch_1, completion_1) = sequenced_batch("acme", 1);
-                let delivered_1 = services
-                    .deliver_to_local_owner(
-                        &owner_domain,
-                        &relay,
-                        &batch_1,
-                        Unit::SINGLE,
-                        OwnerEntry::Produced,
-                    )
-                    .await;
-                assert!(
-                    matches!(delivered_1, OwnerDelivery::Admitted),
-                    "planned-move handoff accepts batch 1 without waiting on the Producers gate"
-                );
+                runtime
+                    .ingest_stream_boundary_message(&owner_domain, &relay, &services, &batch_1)
+                    .await
+                    .assured(
+                        "planned-move handoff accepts batch 1 without waiting on the Producers \
+                         gate",
+                    );
                 batch_1.ack_success();
                 assert!(
                     services.fanout.outstanding_work_len() >= 1,
@@ -541,8 +452,10 @@ fn shuttle_planned_move_handoff_waits_for_publication_and_hold_release_in_fifo_o
                 let (published_tx, published_rx) = oneshot::channel::<()>();
                 let swap = nervix_primitives::task::spawn(async move {
                     RelayBoundaryServices::adopt_deferred_owner_deliveries(&swap_services);
-                    swap_services
-                        .replace_owner_routes(RelayOwnerRoutes::default().at_revision(Some(2)));
+                    swap_services.replace_owner_routes(
+                        &RelayOwnerRoutes::default().at_revision(Some(2)),
+                        RouteChange::Planned,
+                    );
                     drop(guard);
                     published_tx.send(()).assured("post-swap producer waits");
                     swap_release_flag.store(true, Ordering::SeqCst);
@@ -552,21 +465,21 @@ fn shuttle_planned_move_handoff_waits_for_publication_and_hold_release_in_fifo_o
 
                 // Post-swap producer races the drainer on the same branch once routes publish.
                 let (batch_2, completion_2) = sequenced_batch("acme", 2);
+                let producer_runtime = runtime.clone();
                 let producer_services = services.clone();
                 let producer_domain = owner_domain.clone();
                 let producer_relay = relay.clone();
                 let post_swap_producer = nervix_primitives::task::spawn(async move {
                     published_rx.await.assured("swap publishes routes");
-                    let delivered_2 = producer_services
-                        .deliver_to_local_owner(
+                    producer_runtime
+                        .ingest_stream_boundary_message(
                             &producer_domain,
                             &producer_relay,
+                            &producer_services,
                             &batch_2,
-                            Unit::SINGLE,
-                            OwnerEntry::Produced,
                         )
-                        .await;
-                    assert!(matches!(delivered_2, OwnerDelivery::Admitted));
+                        .await
+                        .assured("post-swap batch enters relay once hold ends");
                     batch_2.ack_success();
                 });
 
@@ -599,8 +512,6 @@ fn shuttle_planned_move_handoff_waits_for_publication_and_hold_release_in_fifo_o
 
                 swap.await.assured(MODEL_TASK_JOINS);
                 post_swap_producer.await.assured(MODEL_TASK_JOINS);
-                owner_task.await.assured(MODEL_TASK_JOINS);
-                drop(owner_buf);
                 ack_watcher_1.await.assured(MODEL_TASK_JOINS);
                 assert_eq!(completion_2.wait().await, AckOutcome::Ack);
                 services.deferred_owner_deliveries.wait_until_idle().await;
@@ -611,9 +522,8 @@ fn shuttle_planned_move_handoff_waits_for_publication_and_hold_release_in_fifo_o
     );
 }
 
-/// Races a rolled-back planned-move swap (guard dropped without publishing routes, even with a
-/// live local owner buffer) against a retry swap that defers batch 2, publishes routes, and
-/// releases the planned hold.
+/// Races a rolled-back planned-move swap (guard dropped without publishing routes) against a retry
+/// swap that defers batch 2, publishes routes, and releases the planned hold.
 ///
 /// Under every interleaving:
 /// - batch 1 is never delivered onto stale pre-move routes during the rollback and never refused,
@@ -625,53 +535,13 @@ fn shuttle_planned_move_handoff_survives_rollback_without_touching_stale_owner_u
     check_random(
         || {
             shuttle::future::block_on(async {
+                let runtime = Runtime::default();
                 let owner_domain = domain("default");
                 let relay = named::<RelayName>("result");
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::Whole,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-
-                let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
-                    &owner_domain,
-                    &relay,
-                    Unit::SINGLE,
-                    None,
-                    RELAY_BUFFER_DIRECTION_CONCRETE,
-                    None,
-                );
-                let (mut owner_rx, owner_buf) =
-                    services.activate_owner_buffer(Unit::SINGLE, metrics);
-                let owner_services = services.clone();
-                let owner_domain_inner = owner_domain.clone();
-                let owner_relay_inner = relay.clone();
-                let owner_task = nervix_primitives::task::spawn(async move {
-                    let (_orders_tx, orders_rx) = watch::channel(RelayOwnerOrder::Serve);
-                    for _ in 0..2 {
-                        let batch = owner_rx
-                            .recv()
-                            .await
-                            .assured("owner receives both deferred batches after retry");
-                        let _done = owner_services.begin_owner_batch_completion(Unit::SINGLE);
-                        owner_services
-                            .fanout_owner_batch(
-                                &owner_domain_inner,
-                                &owner_relay_inner,
-                                Unit::SINGLE,
-                                &batch,
-                                &ConfiguredFaultInjection::default(),
-                                &orders_rx,
-                            )
-                            .await
-                            .assured("attached consumer takes every batch");
-                    }
-                });
+                let services = new_local_services();
+                let mut consumer = services
+                    .fanout
+                    .register_reader(&test_reader("consumer"), AckMode::Attached);
 
                 let (hold_ended_tx, hold_ended_rx) = watch::channel(false);
                 let published = PrimArc::new(AtomicBool::new(false));
@@ -685,6 +555,7 @@ fn shuttle_planned_move_handoff_survives_rollback_without_touching_stale_owner_u
                     vec![PlannedHoldRelease::new(hold_ended_rx.clone())],
                 );
                 assert!(services.try_defer_for_planned_move(
+                    &runtime,
                     &owner_domain,
                     &relay,
                     Unit::SINGLE,
@@ -698,6 +569,7 @@ fn shuttle_planned_move_handoff_survives_rollback_without_touching_stale_owner_u
                     rolled_back_tx.send(()).assured("retry waits for rollback");
                 });
 
+                let retry_runtime = runtime.clone();
                 let retry_services = services.clone();
                 let retry_domain = owner_domain.clone();
                 let retry_relay = relay.clone();
@@ -714,6 +586,7 @@ fn shuttle_planned_move_handoff_survives_rollback_without_touching_stale_owner_u
                         vec![PlannedHoldRelease::new(hold_ended_rx)],
                     );
                     assert!(retry_services.try_defer_for_planned_move(
+                        &retry_runtime,
                         &retry_domain,
                         &retry_relay,
                         Unit::SINGLE,
@@ -743,8 +616,6 @@ fn shuttle_planned_move_handoff_survives_rollback_without_touching_stale_owner_u
 
                 rollback.await.assured(MODEL_TASK_JOINS);
                 retry.await.assured(MODEL_TASK_JOINS);
-                owner_task.await.assured(MODEL_TASK_JOINS);
-                drop(owner_buf);
                 assert_eq!(completion_1.wait().await, AckOutcome::Ack);
                 assert_eq!(completion_2.wait().await, AckOutcome::Ack);
                 services.deferred_owner_deliveries.wait_until_idle().await;

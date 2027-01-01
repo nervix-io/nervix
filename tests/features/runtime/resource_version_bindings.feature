@@ -286,7 +286,7 @@ Feature: Resource version bindings
       """
     And the last command output contains
       """
-      quiesce level: DOMAIN_PAUSE
+      quiesce level: DYNAMIC
       """
     When these Plexus commands are executed on the leader node
       """

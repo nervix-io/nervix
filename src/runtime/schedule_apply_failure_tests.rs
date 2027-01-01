@@ -30,7 +30,12 @@ use nervix_primitives::{
 };
 use nonzero_ext::nonzero;
 
-use super::{entity_swap::DeferredSwapWork, entity_swap_restore::EntitySwapJournal, *};
+use super::{
+    entity_swap::{DeferredSwapWork, EntitySwapContext},
+    entity_swap_restore::EntitySwapJournal,
+    relay_readers::KeptReaders,
+    *,
+};
 
 /// One deduplicator between two unparametrized relays of one schema.
 fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
@@ -267,14 +272,19 @@ async fn a_reassignment_names_the_execution_or_the_node_it_cannot_find() {
         ClusterNodeName::parse("node-1").assured("the test node is an identifier-shaped literal");
     let revision = test_execution_revision(&domain, Vec::new());
     let absent = NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("absent"));
+    let context = EntitySwapContext {
+        domain: &domain,
+        revision: &revision,
+        installed: None,
+        local_node_id: Some(&local),
+    };
 
     let uninstalled = runtime
         .rebind_reassigned_nodes(
-            &revision,
+            context,
             std::slice::from_ref(&absent),
-            Some(&local),
             &std::collections::BTreeSet::new(),
-            &mut EntitySwapJournal::new(None),
+            &mut EntitySwapJournal::new(None, KeptReaders::default()),
             &mut DeferredSwapWork::default(),
         )
         .await
@@ -295,11 +305,10 @@ async fn a_reassignment_names_the_execution_or_the_node_it_cannot_find() {
     );
     let unplanned = runtime
         .rebind_reassigned_nodes(
-            &revision,
+            context,
             std::slice::from_ref(&absent),
-            Some(&local),
             &std::collections::BTreeSet::new(),
-            &mut EntitySwapJournal::new(None),
+            &mut EntitySwapJournal::new(None, KeptReaders::default()),
             &mut DeferredSwapWork::default(),
         )
         .await

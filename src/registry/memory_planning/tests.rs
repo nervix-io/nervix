@@ -250,7 +250,7 @@ fn every_kind_counts_each_thing_its_statement_lets_it_hold() {
                     PlannedHoldingKind::RelayBatches {
                         capacity: nonzero!(8u64),
                     },
-                    HeldPer::Unit,
+                    per_tenant(),
                     mebibytes(1),
                 ),
                 held(
@@ -876,8 +876,8 @@ fn a_relay_holds_the_largest_batch_of_its_writers_and_names_one_that_sets_no_lim
     assert_eq!(limit("limited"), mebibytes(3));
     assert_eq!(
         plan(&memory, ModelKind::Relay, "limited").maximum(),
-        PlannedMemory::Exactly(12 * MIB),
-        "four batches of the largest size"
+        PlannedMemory::Exactly(120 * MIB),
+        "ten branches of four batches of the largest size"
     );
     assert_eq!(
         limit("mixed"),

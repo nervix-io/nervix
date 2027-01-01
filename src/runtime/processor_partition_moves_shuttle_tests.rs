@@ -5,10 +5,10 @@
 //! Layer: test harness.
 //! - **Owns.** The crash invariants of a claim, one for each of its units. The claimant's: whenever
 //!   the claims bring their keys' state and whenever the saves of the unit's lifecycle start and
-//!   end, a claimed key's input runs, and its holder is asked to forget it, only once a stored
-//!   lifecycle names the key. Every claim settles, and its input runs once and in arrival order. The
-//!   same holds for a key its holder offers: the holder is told to forget it only once a stored
-//!   lifecycle names it. The holder's: whenever it is asked to forget keys and whenever its
+//!   end, a claimed key's input leaves its relay, and its holder is asked to forget it, only once a
+//!   stored lifecycle names the key. Every claim settles, and the key's branch runs all of its
+//!   input. The same holds for a key its holder offers: the holder is told to forget it only once a
+//!   stored lifecycle names it. The holder's: whenever it is asked to forget keys and whenever its
 //!   lifecycle is stored, a forget is confirmed, and its key leaves the published holdings, only
 //!   once the stored lifecycle no longer names the key. Every forget is confirmed. Both units go on
 //!   with a key whose guest state a WASM state reset replaced meanwhile: the claimant's build of
@@ -20,9 +20,10 @@
 //!   former unit from its node. Then the input always goes back to its source, and the branch stays
 //!   in the unit.
 //! - **Depends on.** The production partition moves, claim accounting, published holdings and
-//!   lifecycle save, the wait for a key's hand-over, the node's answers to what one unit asks of
-//!   another and to a wait for a unit's holdings, the branch tables, the names of the units a swap
-//!   ends because they were taken away, and the server Shuttle runner.
+//!   lifecycle save, the production relay the units read, the wait for a key's hand-over, the
+//!   node's answers to what one unit asks of another and to a wait for a unit's holdings, the
+//!   branch tables, the names of the units a swap ends because they were taken away, and the server
+//!   Shuttle runner.
 //! - **Must not know.** How a holder stops a key's running branch or describes its state, or how
 //!   the state store writes.
 
@@ -44,8 +45,8 @@ use nervix_interconnect::{
 };
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
-    BranchKeyFingerprint, NodeUnitRef, ParametrizerName, ParametrizerPartitionEpoch, ParseAsType,
-    RelayName, ResolvedParametrizerPartitions, SchemaFingerprint,
+    BranchKeyFingerprint, NodeUnitRef, ParametrizerName, ParametrizerPartitionEpoch,
+    ResolvedParametrizerPartitions, SchemaFingerprint,
 };
 use nervix_primitives::{
     sync::{Notify, blocking::Mutex, mpsc},
@@ -56,21 +57,20 @@ use super::*;
 use crate::{
     runtime::{
         DomainRoutingSnapshot, ExecutionRevision, NodeQuiesceWorkGuard, RelayPartitioning,
-        RelayRecordBatch, ScheduledStateAssignment, ScheduledStateIdentity,
+        ScheduledStateAssignment, ScheduledStateIdentity,
         claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
         parametrizer_partition::TestBranchPartition,
-        processor_branch_task::shutdown_all_processor_branches,
+        processor_branch_task::{UnitRelays, shutdown_all_processor_branches},
         state_replication::HeldBy,
         test_fixtures::{
             domain, holder_start, inherited_tenant_key, install_test_domain_revision,
             install_unpaced_test_domain, junction_branch_template, named, place_test_units,
-            scheduled_unit_without_reads, string_branch_key, test_execution_revision,
-            test_repartitioning_revision, test_schema,
+            processor_feed::ProcessorFeed, scheduled_unit_without_reads, string_branch_key,
+            test_execution_revision, test_repartitioning_revision, valued_batch,
         },
         units_taken_away::TAKEN_AWAY_REFUSAL,
     },
-    runtime_ack::{AckOutcome, AckSet},
-    runtime_schema::{RuntimeValue, test_runtime_row},
+    runtime_ack::{AckCompletion, AckOutcome, AckSet},
 };
 
 /// The unit the claims move keys to.
@@ -224,36 +224,10 @@ impl MovingUnit {
             );
     }
 
-    /// The unit's input that brings one row of `key`, which holds `value` and is answered through
-    /// `acks`.
-    fn input(
-        context: &ProcessorRuntimeContext,
-        template: &BranchTemplate,
-        key: &BranchKey,
-        value: i64,
-        acks: AckSet,
-    ) -> ProcessorBranchInput {
-        let batch = RelayRecordBatch::single(
-            test_schema(&[("value", ParseAsType::I64)]),
-            Some(key.clone()),
-            test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
-            acks,
-        )
-        .assured("one model row forms a relay batch");
-        let counters = context
-            .runtime_handle
-            .unit_quiesce_counters(&context.domain, template.owner.clone());
-        ProcessorBranchInput {
-            relay: named::<RelayName>("orders"),
-            batch,
-            work: NodeQuiesceWorkGuard::begin(counters),
-        }
-    }
-
-    /// Begins the unit's moves with the branches `instances`, whose tasks report over `commands`.
+    /// Begins the unit's moves with the branches of `parts`, whose tasks report over `commands`.
     fn begin_moves(
         &self,
-        instances: &mut ProcessorParts,
+        parts: &mut ProcessorParts,
         commands: mpsc::Sender<ProcessorNodeCommand>,
     ) -> ProcessorPartitionMoves {
         ProcessorPartitionMoves::begin(
@@ -261,7 +235,7 @@ impl MovingUnit {
             &self.context.domain,
             &self.template,
             self.transition.clone(),
-            instances,
+            parts,
             commands,
             4,
         )
@@ -272,15 +246,18 @@ impl MovingUnit {
 struct ClaimantUnit {
     context: ProcessorRuntimeContext,
     template: Arc<BranchTemplate>,
-    instances: ProcessorParts,
+    parts: ProcessorParts,
     moves: ProcessorPartitionMoves,
     save: ClaimedLifecycleSave,
     /// The keys the lifecycle names that the running save stores.
     saving: BTreeSet<BranchKeyFingerprint>,
     /// The keys the stored lifecycle names, which a unit that crashed now would restore.
     stored: BTreeSet<BranchKeyFingerprint>,
-    /// The values of the rows each key ran, in order.
-    ran: BTreeMap<BranchKeyFingerprint, Vec<i64>>,
+    /// The relay the unit reads, and the unit's end of it.
+    orders: ProcessorFeed,
+    relays: UnitRelays,
+    /// What the source of each row of a key learns.
+    sent: BTreeMap<BranchKeyFingerprint, Vec<AckCompletion>>,
 }
 
 impl ClaimantUnit {
@@ -291,34 +268,49 @@ impl ClaimantUnit {
 
     /// `moving` without a branch, whose claim tasks report over `commands`.
     fn of(moving: MovingUnit, commands: mpsc::Sender<ProcessorNodeCommand>) -> Self {
-        let mut instances = moving.parts();
-        let moves = moving.begin_moves(&mut instances, commands);
+        let mut parts = moving.parts();
+        let moves = moving.begin_moves(&mut parts, commands);
         let MovingUnit {
-            context, template, ..
+            context,
+            template,
+            transition,
         } = moving;
+        let orders = ProcessorFeed::divided(
+            &context.runtime_handle,
+            &context.domain,
+            &template.root_relay,
+            4,
+            transition.current,
+        );
+        let relays = UnitRelays::asking_nobody(
+            vec![orders.input(&template.owner)],
+            context
+                .runtime_handle
+                .unit_quiesce_counters(&context.domain, template.owner.clone()),
+        );
         Self {
             context,
             template,
-            instances,
+            parts,
             moves,
             save: ClaimedLifecycleSave::default(),
             saving: BTreeSet::new(),
             stored: BTreeSet::new(),
-            ran: BTreeMap::new(),
+            orders,
+            relays,
+            sent: BTreeMap::new(),
         }
     }
 
-    /// Hands the unit a row of `key` that holds `value`, which has to wait for the key's claim.
-    fn park(&mut self, key: &BranchKey, value: i64) {
-        assert!(
-            !self.admits(key, value),
-            "an input ran before a stored lifecycle named its key"
-        );
-    }
-
-    /// Hands the unit the only row of `key`, and returns whether it runs now rather than waits.
-    fn admits_at_once(&mut self, key: &BranchKey) -> bool {
-        self.admits(key, 1)
+    /// Puts a row of `key` into the relay the unit reads, has the unit look at it, and returns
+    /// whether the row runs now.
+    async fn send(&mut self, key: &BranchKey) -> bool {
+        let (acks, answer) = AckSet::root();
+        self.orders
+            .publish(valued_batch(Some(key.clone()), 1, acks))
+            .await;
+        self.sent.entry(key.fingerprint()).or_default().push(answer);
+        self.look_at(key)
     }
 
     /// Hands the unit an offer of a key, as its loop does while nothing else changes its branches.
@@ -330,23 +322,49 @@ impl ClaimantUnit {
         self.moves.take_offer(
             &self.context,
             &self.template,
-            &self.instances,
+            &self.parts,
             offered,
             NodeQuiesceWorkGuard::begin(counters),
         );
     }
 
-    fn admits(&mut self, key: &BranchKey, value: i64) -> bool {
-        let acks = AckSet::empty();
-        let input = MovingUnit::input(&self.context, &self.template, key, value, acks);
-        let admitted = self.moves.admit(
+    /// Looks at the input of `key`, as the unit's loop does when a batch comes and after each report
+    /// of a claim, and lets the key's branch read once the input may run.
+    fn look_at(&mut self, key: &BranchKey) -> bool {
+        let branch = Some(key.clone());
+        let admission = self.moves.admit(
             &self.context.runtime_handle,
             &self.context.domain,
             &self.template,
-            &self.instances,
-            input,
+            &self.parts,
+            &branch,
         );
-        admitted.is_some()
+        match admission {
+            KeyAdmission::Here => {
+                assert!(
+                    self.stored.contains(&key.fingerprint()),
+                    "a claimed key's input ran while no stored lifecycle named the key"
+                );
+                self.relays.let_read(&self.parts, &branch);
+                true
+            }
+            KeyAdmission::Awaited => false,
+            KeyAdmission::Later => panic!("the model claims no more keys than its unit may"),
+        }
+    }
+
+    /// Every row of a key that no stored lifecycle names is still in the relay.
+    fn assert_unnamed_input_waits(&self) {
+        let mut waiting = 0;
+        for (key, rows) in &self.sent {
+            if !self.stored.contains(key) {
+                waiting += rows.len();
+            }
+        }
+        assert!(
+            self.orders.unread() >= waiting,
+            "a claimed key's input left its relay while no stored lifecycle named the key"
+        );
     }
 
     /// Starts the save the installed claims wait for, as each pass of the unit's loop does.
@@ -354,16 +372,12 @@ impl ClaimantUnit {
         if self.save.runs() {
             return;
         }
-        self.moves.store_owed_lifecycle(
-            &mut self.save,
-            &self.context,
-            &self.template,
-            &self.instances,
-        );
+        self.moves
+            .store_owed_lifecycle(&mut self.save, &self.context, &self.template, &self.parts);
         if self.save.runs() {
-            let read = self.instances.read();
-            for held in read.held(self.instances.node()) {
-                let key = held.key.as_ref().assured("every model branch has a key");
+            let read = self.parts.read();
+            for held in read.held(self.parts.node()) {
+                let key = held.key.assured("every model branch has a key");
                 self.saving.insert(key.fingerprint());
             }
         }
@@ -376,42 +390,33 @@ impl ClaimantUnit {
             &self.context.runtime_handle,
             &self.context.domain,
             saved,
-            &self.instances,
+            &self.parts,
         );
     }
 
     async fn progress(&mut self, progress: ClaimProgress) {
         if let Some(key) = self.install(progress).await {
             // The key's next row finds its branch running, and waits all the same.
-            self.park(&key, 2);
+            assert!(
+                !self.send(&key).await,
+                "an input ran before a stored lifecycle named its key"
+            );
         }
     }
 
-    /// Takes `progress`, runs the input it released, and returns the install it asks for.
+    /// Takes `progress`, and returns the install it asks for.
     fn take(&mut self, progress: ClaimProgress) -> Option<ClaimedBranchInstall> {
         let outcome = self.moves.progress(
             &self.context,
             &self.template,
-            &mut self.instances,
+            &mut self.parts,
             &ListConfirmation::without_restored_branches(),
             progress,
         );
-        for input in outcome.released {
-            let key = input.batch.key.clone().assured("every model row has a key");
-            assert!(
-                self.stored.contains(&key.fingerprint()),
-                "a claimed key's input ran while no stored lifecycle named the key"
-            );
-            let value = input
-                .batch
-                .batch
-                .value(0, "value")
-                .assured("every model row has a value");
-            let Some(RuntimeValue::I64(value)) = value else {
-                panic!("a model value is an I64, found {value:?}");
-            };
-            self.ran.entry(key.fingerprint()).or_default().push(value);
-        }
+        assert!(
+            outcome.refused.is_none(),
+            "the claimant model abandons no claim"
+        );
         outcome.install
     }
 
@@ -420,14 +425,13 @@ impl ClaimantUnit {
         let install = self.take(progress)?;
         let key = install.key.clone();
         let built = install.begin(&self.context, &self.template).outcome().await;
-        let released = self.moves.finish_install(
+        self.moves.finish_install(
             &self.context,
             &self.template,
-            &mut self.instances,
+            &mut self.parts,
             install,
             built,
         );
-        assert!(released.is_empty());
         Some(key)
     }
 
@@ -441,13 +445,29 @@ impl ClaimantUnit {
         self.moves.finish_install_later(install, attempt);
     }
 
+    /// Waits until the branch of `key` answered the `rows` rows the model sent of it, all as run.
+    async fn assert_ran(&mut self, key: &BranchKey, rows: usize) {
+        let answers = self
+            .sent
+            .remove(&key.fingerprint())
+            .assured("the model sent rows of the key");
+        assert_eq!(answers.len(), rows);
+        for answer in answers {
+            assert_eq!(
+                answer.wait().await,
+                AckOutcome::Ack,
+                "a claimed key's branch did not run its input"
+            );
+        }
+    }
+
     /// Ends the save that runs, and then the unit's branches.
     async fn stop(mut self) {
         if self.save.runs() {
             let saved = self.save.until_ended().await;
             self.saved(saved);
         }
-        join_branches(&self.context, &self.template, &mut self.instances).await;
+        join_branches(&self.context, &self.template, &mut self.parts).await;
     }
 }
 
@@ -455,14 +475,14 @@ impl ClaimantUnit {
 async fn join_branches(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
-    instances: &mut ProcessorParts,
+    parts: &mut ProcessorParts,
 ) {
     shutdown_all_processor_branches(
         &context.runtime_handle,
         &context.domain,
         &template.owner.node.identifier,
         template.parametrizer.as_ref(),
-        instances,
+        parts,
     )
     .await;
 }
@@ -475,7 +495,7 @@ fn claims_racing_the_saves_of_their_lifecycle() {
         let mut unit = ClaimantUnit::new(commands.clone());
         let keys = [tenant("beta"), tenant("zeta")];
         for key in &keys {
-            unit.park(key, 1);
+            assert!(!unit.send(key).await);
         }
         unit.progress(ClaimProgress::CatalogRead(Ok(ReadCatalog::naming(
             keys.iter().map(|key| CatalogedKey {
@@ -514,6 +534,10 @@ fn claims_racing_the_saves_of_their_lifecycle() {
         let mut asked_to_forget = BTreeSet::new();
         // A claim that never settles leaves the unit waiting, which Shuttle reports as a deadlock.
         while asked_to_forget.len() < keys.len() {
+            for key in &keys {
+                unit.look_at(key);
+            }
+            unit.assert_unnamed_input_waits();
             unit.store_owed();
             // The unit's loop takes a save's end before its commands as well.
             let report = nervix_primitives::select! {
@@ -548,11 +572,8 @@ fn claims_racing_the_saves_of_their_lifecycle() {
             }
         }
         for key in &keys {
-            assert_eq!(
-                unit.ran.get(&key.fingerprint()),
-                Some(&vec![1, 2]),
-                "a claimed key's input did not run once and in arrival order"
-            );
+            unit.look_at(key);
+            unit.assert_ran(key, 2).await;
         }
         unit.stop().await;
     });
@@ -616,9 +637,16 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
 
         let mut arrived = false;
         let mut told_to_forget = false;
-        let mut runs_at_once = false;
-        while !told_to_forget || !arrived || !(runs_at_once || !unit.ran.is_empty()) {
+        let mut ran = false;
+        while !told_to_forget || !arrived || !ran {
+            if arrived && !ran {
+                ran = unit.look_at(&key);
+            }
+            unit.assert_unnamed_input_waits();
             unit.store_owed();
+            if told_to_forget && arrived && ran {
+                break;
+            }
             let report = nervix_primitives::select! {
                 biased;
                 saved = unit.save.until_ended(), if unit.save.runs() => {
@@ -635,11 +663,7 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                 }
                 Some(()) = records.recv(), if !arrived => {
                     arrived = true;
-                    runs_at_once = unit.admits_at_once(&key);
-                    assert!(
-                        !runs_at_once || unit.stored.contains(&key.fingerprint()),
-                        "a moved key's record ran before a stored lifecycle named the key"
-                    );
+                    unit.send(&key).await;
                     continue;
                 }
                 report = reports.recv() => report,
@@ -691,6 +715,8 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                 _ => panic!("the model sends the unit only offers and reports"),
             }
         }
+        // The holder forgot the key and its claimed record was admitted, so it runs to completion.
+        unit.assert_ran(&key, 1).await;
         unit.stop().await;
     });
 }
@@ -704,7 +730,7 @@ fn a_claimed_branchs_build_racing_a_reset() {
         let (commands, mut reports) = mpsc::channel(1);
         let mut unit = ClaimantUnit::new(commands.clone());
         let key = tenant("beta");
-        unit.park(&key, 1);
+        assert!(!unit.send(&key).await);
         unit.install_later(ClaimProgress::CatalogRead(Ok(ReadCatalog::naming([
             CatalogedKey {
                 key: key.clone(),
@@ -746,15 +772,23 @@ fn a_claimed_branchs_build_racing_a_reset() {
 
         let mut replaced = None;
         let mut reset_runs = true;
+        let mut ran = false;
         let mut set_aside = VecDeque::new();
         // A claim that got lost leaves the unit waiting, which Shuttle reports as a deadlock.
-        while reset_runs || unit.ran.is_empty() {
+        while reset_runs || !ran {
+            if !ran {
+                ran = unit.look_at(&key);
+            }
+            unit.assert_unnamed_input_waits();
             unit.store_owed();
             if replaced.is_none()
                 && let Some(progress) = set_aside.pop_front()
             {
                 unit.install_later(progress);
                 continue;
+            }
+            if !reset_runs && ran {
+                break;
             }
             let report = nervix_primitives::select! {
                 biased;
@@ -783,18 +817,15 @@ fn a_claimed_branchs_build_racing_a_reset() {
                     set_aside.extend(unit.moves.set_aside(
                         &unit.context,
                         &unit.template,
-                        &unit.instances,
+                        &unit.parts,
                         progress,
                     ));
                 }
                 progress => unit.install_later(progress),
             }
         }
-        assert_eq!(
-            unit.ran.get(&key.fingerprint()),
-            Some(&vec![1]),
-            "the claimed key's input did not run once"
-        );
+        unit.assert_ran(&key, 1).await;
+        unit.stop().await;
     });
 }
 
@@ -822,7 +853,7 @@ struct StoredLifecycle {
 /// The holding unit as its loop runs it, and what its node's store would hold after a crash.
 struct HoldingUnit {
     moving: MovingUnit,
-    instances: ProcessorParts,
+    parts: ProcessorParts,
     steps: UnitSteps,
     clock: DomainClock,
     moves: ProcessorPartitionMoves,
@@ -834,6 +865,9 @@ struct HoldingUnit {
     snapshotted: u64,
     /// The stored lifecycle, which a unit that crashed now would restore.
     stored: Arc<Mutex<StoredLifecycle>>,
+    /// The relay the unit reads, and the unit's end of it.
+    orders: ProcessorFeed,
+    relays: UnitRelays,
 }
 
 impl HoldingUnit {
@@ -857,10 +891,10 @@ impl HoldingUnit {
             .runtime_handle
             .bind_domain_clock(&moving.context.domain)
             .assured("the model's domain runs");
-        let mut instances = moving.parts();
+        let mut parts = moving.parts();
         let mut version = 0;
         for (key, incarnation) in keys.into_iter().zip(1..) {
-            instances.restored(
+            parts.restored(
                 Some(key),
                 Timestamp::from_unix_nanos(1_000),
                 incarnation,
@@ -868,14 +902,28 @@ impl HoldingUnit {
             );
             version = incarnation;
         }
-        instances.set_version(version);
-        let moves = moving.begin_moves(&mut instances, commands);
-        let restored = lifecycle_of(&instances);
+        parts.go_on_from(version);
+        let moves = moving.begin_moves(&mut parts, commands);
+        let restored = lifecycle_of(&parts);
         let snapshotted = restored.revision;
         let stored = Arc::new(Mutex::new(restored));
+        let orders = ProcessorFeed::divided(
+            &moving.context.runtime_handle,
+            &moving.context.domain,
+            &moving.template.root_relay,
+            4,
+            moving.transition.current,
+        );
+        let relays = UnitRelays::asking_nobody(
+            vec![orders.input(&moving.template.owner)],
+            moving
+                .context
+                .runtime_handle
+                .unit_quiesce_counters(&moving.context.domain, moving.template.owner.clone()),
+        );
         Self {
             moving,
-            instances,
+            parts,
             steps: UnitSteps::new(),
             clock,
             moves,
@@ -883,6 +931,8 @@ impl HoldingUnit {
             saving: None,
             snapshotted,
             stored,
+            orders,
+            relays,
         }
     }
 
@@ -900,7 +950,7 @@ impl HoldingUnit {
 
     /// Begins a WASM state reset that replaces the guest state of `key` in this unit.
     fn begin_reset(&mut self, key: &BranchKey) {
-        self.instances.replace_slot(
+        self.parts.replace_slot(
             &Some(key.clone()),
             Arc::new(ProcessorBranchSlot::Changing { claimed_copy: None }),
         );
@@ -911,7 +961,7 @@ impl HoldingUnit {
     /// Ends the reset of `key`. The model leaves out how the unit stops the fresh branch then: it
     /// gives the key's slot back as that release would.
     fn end_reset(&mut self, key: &BranchKey) {
-        self.instances
+        self.parts
             .replace_slot(&Some(key.clone()), Arc::new(Self::released_slot(1)));
         self.moves.follow_reset(None);
     }
@@ -1047,24 +1097,34 @@ impl HoldingUnit {
         }
     }
 
-    /// Hands the unit a record of `key`, which is answered through `acks`. Returns whether it runs
-    /// now rather than waits.
-    fn admits(&mut self, key: &BranchKey, acks: AckSet) -> bool {
+    /// Asks the unit's moves whether a record of `key` runs now rather than waits.
+    fn looks_ready(&mut self, key: &BranchKey) -> bool {
         let MovingUnit {
             context, template, ..
         } = &self.moving;
-        let input = MovingUnit::input(context, template, key, 1, acks);
-        let admitted = self.moves.admit(
-            &context.runtime_handle,
-            &context.domain,
-            template,
-            &self.instances,
-            input,
-        );
-        admitted.is_some()
+        matches!(
+            self.moves.admit(
+                &context.runtime_handle,
+                &context.domain,
+                template,
+                &self.parts,
+                &Some(key.clone()),
+            ),
+            KeyAdmission::Here
+        )
     }
 
-    /// Takes `progress`, and returns whether the record that waited runs now.
+    /// Puts a record of `key` into the relay, answered through `acks`, and returns whether it runs
+    /// now rather than waits.
+    async fn send_older(&mut self, key: &BranchKey, acks: AckSet) -> bool {
+        self.orders
+            .publish(valued_batch(Some(key.clone()), 1, acks))
+            .await;
+        self.looks_ready(key)
+    }
+
+    /// Takes `progress`, refusing waiting batches in the relays if it abandoned a wait, and returns
+    /// whether it refused any key.
     async fn progress(&mut self, progress: ClaimProgress) -> bool {
         let MovingUnit {
             context, template, ..
@@ -1072,32 +1132,35 @@ impl HoldingUnit {
         let outcome = self.moves.progress(
             context,
             template,
-            &mut self.instances,
+            &mut self.parts,
             &ListConfirmation::without_restored_branches(),
             progress,
         );
-        let mut released = outcome.released;
+        let refused = if let Some(refusal) = outcome.refused {
+            self.relays.refuse_waiting_for(
+                |key| self.moves.refuses_waiting(&self.parts, &refusal, key),
+                refusal.reason,
+            );
+            true
+        } else {
+            false
+        };
         if let Some(install) = outcome.install {
             let built = install.begin(context, template).outcome().await;
-            released.extend(self.moves.finish_install(
-                context,
-                template,
-                &mut self.instances,
-                install,
-                built,
-            ));
+            self.moves
+                .finish_install(context, template, &mut self.parts, install, built);
         }
-        !released.is_empty()
+        refused
     }
 
     /// What each pass of the unit's loop does before it waits.
     fn pass(&mut self) {
-        self.moves.retain_held(&self.instances);
+        self.moves.retain_held(&self.parts);
         self.moves.observe_offered_lifecycle(
             &self.moving.context.runtime_handle,
             &self.moving.context.domain,
             self.snapshotted,
-            &self.instances,
+            &self.parts,
         );
         if self.save.runs() {
             return;
@@ -1106,10 +1169,10 @@ impl HoldingUnit {
             &mut self.save,
             &self.moving.context,
             &self.moving.template,
-            &self.instances,
+            &self.parts,
         );
         if self.save.runs() {
-            self.saving = Some(lifecycle_of(&self.instances));
+            self.saving = Some(lifecycle_of(&self.parts));
         }
     }
 
@@ -1125,13 +1188,13 @@ impl HoldingUnit {
             &self.moving.context.runtime_handle,
             &self.moving.context.domain,
             saved,
-            &self.instances,
+            &self.parts,
         );
     }
 
     /// Stores the unit's lifecycle as its own snapshot does.
     async fn snapshot(&mut self) {
-        let lifecycle = lifecycle_of(&self.instances);
+        let lifecycle = lifecycle_of(&self.parts);
         self.snapshotted = lifecycle.revision;
         self.store(lifecycle).await;
     }
@@ -1143,7 +1206,7 @@ impl HoldingUnit {
                 let started = begin_holder_step(
                     &self.moving.context,
                     &self.moving.template,
-                    &mut self.instances,
+                    &mut self.parts,
                     &mut self.steps,
                     Some(&mut self.moves),
                     &self.clock,
@@ -1172,18 +1235,16 @@ impl HoldingUnit {
     }
 }
 
-/// The lifecycle `instances` form now.
-fn lifecycle_of(instances: &ProcessorParts) -> StoredLifecycle {
+/// The lifecycle the branches of `parts` form now.
+fn lifecycle_of(parts: &ProcessorParts) -> StoredLifecycle {
+    let revision = parts.version();
     let mut keys = BTreeSet::new();
-    let read = instances.read();
-    for held in read.held(instances.node()) {
-        let key = held.key.as_ref().assured("every model branch has a key");
+    let read = parts.read();
+    for held in read.held(parts.node()) {
+        let key = held.key.assured("every model branch has a key");
         keys.insert(key.fingerprint());
     }
-    StoredLifecycle {
-        revision: instances.version(),
-        keys,
-    }
+    StoredLifecycle { revision, keys }
 }
 
 /// The holder is asked to forget both keys, and one of them twice, at any moment relative to the
@@ -1331,7 +1392,14 @@ impl ClaimantUnit {
         let mut ending = false;
         while !runs || !ending {
             nervix_primitives::task::consume_budget().await;
+            if arrived && !runs {
+                runs = self.look_at(&newer);
+            }
+            self.assert_unnamed_input_waits();
             self.store_owed();
+            if runs && ending {
+                break;
+            }
             nervix_primitives::select! {
                 biased;
                 saved = self.save.until_ended(), if self.save.runs() => {
@@ -1342,18 +1410,14 @@ impl ClaimantUnit {
                 }
                 Some(()) = records.recv(), if !arrived => {
                     arrived = true;
-                    runs = self.admits_at_once(&newer);
-                    assert!(
-                        !runs || self.stored.contains(&newer.fingerprint()),
-                        "a moved key's record ran before a stored lifecycle named the key"
-                    );
+                    runs = self.send(&newer).await;
                 }
                 command = reports.recv() => match command {
                     Some(ProcessorNodeCommand::PartitionDemand(demanded)) => {
                         self.moves.take_demand(
                             &self.context,
                             &self.template,
-                            &self.instances,
+                            &self.parts,
                             demanded,
                         );
                     }
@@ -1364,8 +1428,8 @@ impl ClaimantUnit {
                 },
                 () = ended.cancelled(), if !ending => ending = true,
             }
-            runs = runs || !self.ran.is_empty();
         }
+        self.assert_ran(&newer, 1).await;
         self.stop().await;
     }
 }
@@ -1392,16 +1456,28 @@ impl HoldingUnit {
                 "a crash of both units would lose what the branch that moved remembered"
             );
             self.pass();
+            if arrived {
+                runs = self.looks_ready(older);
+                if runs {
+                    break;
+                }
+            }
             nervix_primitives::select! {
                 biased;
                 saved = self.save.until_ended(), if self.save.runs() => self.saved(saved).await,
                 Some(()) = records.recv(), if !arrived => {
                     arrived = true;
-                    runs = self.admits(older, AckSet::empty());
+                    runs = self.looks_ready(older);
                 }
                 command = asked.recv() => match command {
                     Some(ProcessorNodeCommand::PartitionClaim(progress)) => {
-                        runs = self.progress(progress).await;
+                        assert!(
+                            !self.progress(progress).await,
+                            "no handover is refused when the unit stays on its node"
+                        );
+                        if arrived {
+                            runs = self.looks_ready(older);
+                        }
                     }
                     command => self.command(command),
                 },
@@ -1435,13 +1511,16 @@ impl HoldingUnit {
                 saved = self.save.until_ended(), if self.save.runs() => self.saved(saved).await,
                 Some(()) = records.recv(), if arriving.is_some() => {
                     if let Some(acks) = arriving.take() {
-                        assert!(!self.admits(older, acks), "{RAN}");
+                        assert!(!self.send_older(older, acks).await, "{RAN}");
                     }
                 }
                 outcome = &mut answer => return outcome,
                 command = asked.recv() => match command {
                     Some(ProcessorNodeCommand::PartitionClaim(progress)) => {
-                        assert!(!self.progress(progress).await, "{RAN}");
+                        let refused = self.progress(progress).await;
+                        if !refused && arriving.is_none() {
+                            assert!(!self.looks_ready(older), "{RAN}");
+                        }
                     }
                     command => self.command(command),
                 },
@@ -1473,7 +1552,7 @@ fn an_older_record_racing_the_hand_over_of_its_keys_branch() {
         ));
         holder.until_older_record_runs(asked, &older, &spared).await;
         assert!(
-            !holder.instances.contains_key(&Some(older)),
+            !holder.parts.contains_key(&Some(older)),
             "an older record ran while its unit still had the branch that moved"
         );
         ended.cancel();
@@ -1508,7 +1587,7 @@ fn an_older_record_racing_the_end_of_the_branch_that_moved() {
         let MovingUnit {
             context, template, ..
         } = &holder.moving;
-        join_branches(context, template, &mut holder.instances).await;
+        join_branches(context, template, &mut holder.parts).await;
     });
 }
 
@@ -1542,7 +1621,7 @@ fn an_older_record_racing_the_swap_that_ends_its_unit() {
         let answer = holder.until_older_record_goes_back(asked, &older).await;
         assert_eq!(answer, AckOutcome::NoAck(TAKEN_AWAY_REFUSAL.to_string()));
         assert!(
-            holder.instances.contains_key(&Some(older)),
+            holder.parts.contains_key(&Some(older)),
             "the unit gave up the branch that moved with the record"
         );
         emptied.cancel();

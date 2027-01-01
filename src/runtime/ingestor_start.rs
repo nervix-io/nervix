@@ -612,6 +612,8 @@ impl Runtime {
                 unit,
             }));
         };
+        // A batch the unit has in hand can wait for this node's next route, or behind one that does.
+        let _waiting = self.wait_for_unit_end(&key);
 
         // The unit is no longer running, so no later rebind hands it another originator.
         let IngestorRuntime {
@@ -661,9 +663,9 @@ impl Runtime {
         if enforced {
             cut.cancel();
         }
-        // A route that waits for the owner of a branch's partition takes no input, and a source
-        // with input for it does not end. So each route learns how it ends before the sources are
-        // waited for.
+        // A route that waits for the owner of a branch's partition, or for its relay to take the
+        // batch in its hand, takes no input, and a source with input for it does not end. So each
+        // route learns how it ends before the sources are waited for.
         for route in &parametrized {
             route.begin_stop(route_stop);
         }

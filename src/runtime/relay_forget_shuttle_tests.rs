@@ -181,7 +181,7 @@ struct RunningHolder {
     /// Has the writer save once more, as the node's own cadence does.
     save_due: Arc<Notify>,
     /// Keeps the unit's input open.
-    _input: RelayBroadcast<RelayRecordBatch>,
+    _input: ReadersOnlyRelay,
 }
 
 impl RunningHolder {

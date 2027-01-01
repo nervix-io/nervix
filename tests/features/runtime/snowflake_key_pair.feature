@@ -81,14 +81,17 @@ Feature: Snowflake key-pair authentication and rotation
       | 202    | 19.75 |
     Then within "30s" Snowflake is running 1 insert
     Given client "operator" is connected to the leader node
-    And the next domain drain waiting for work in domain "{{domain}}" is observed
     When client "operator" begins executing these Plexus commands in the background
       """
       REBIND RESOURCE writer_identity TO VERSION 2 FOR CLIENT readings_writer;
       """
-    Then the domain drain waiting for work in domain "{{domain}}" is observed
+    Then the background Plexus execution is still running after "500ms"
     When Snowflake finishes the running insert
     Then within "30s" the background Plexus execution succeeds after the release
+    And the last command output contains
+      """
+      quiesce level: DYNAMIC
+      """
     And the last command output contains
       """
       - kind=client name=readings_writer from=1 to=2

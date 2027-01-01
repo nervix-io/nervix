@@ -350,9 +350,13 @@ files at the existing load boundary above.
 
 Replacing only the emitter's client reference takes an entity pause: admitted requests finish
 through the existing client's pinned mount before the replacement opens the newly selected
-client. Changing that client's definition or rebinding its mounted resource takes the ordinary
-configuration-entity domain pause. If the drain cannot complete, the candidate definition and
-its resource binding are not installed.
+client. Rebinding only a client's mounted resource version (`REBIND RESOURCE ... TO VERSION ...
+FOR CLIENT ...` with every other client setting unchanged) is `DYNAMIC` when no ingestor uses that
+client: running emitters reload their connector generation in place while keeping each in-flight
+attempt on its original identity and retaining buffered writes, row states, and source
+acknowledgements. Changing any other client setting, or rebinding a client referenced by an
+ingestor, takes the ordinary configuration-entity domain pause. If validation fails or the drain
+cannot complete, the candidate definition and its resource binding are not installed.
 
 MQTT input retirement resolves the preceding and replacement clients through their own pinned
 mounts and keeps both mount leases until network cleanup and replacement preparation finish.
@@ -485,7 +489,8 @@ highest level among the usages it changes:
 | `VHOST` TLS | `DYNAMIC` | Every node's HTTPS listener installs the new certificate. No execution node pauses or restarts. |
 | Protobuf `CODEC`, `SIGNALING PROTOCOL` | `DOMAIN_PAUSE` | The domain pauses and rebuilds with descriptors compiled from the new version. |
 | `HASH MAP` | `DOMAIN_PAUSE` | The domain pauses and every live node builds the index of the new version before the command succeeds. |
-| `CLIENT` mount | `DOMAIN_PAUSE` | The domain pauses and rebuilds; its ingestors and emitters instantiate their clients with a mount of the new version. |
+| `CLIENT` mount (emitter-only or unused) | `DYNAMIC` | Running emitters using the client reload their connector generation in place against a mount of the new version without pausing the domain or discarding buffered writes and acknowledgements. Each in-flight attempt and connector-tracked unsettled delivery finishes under its original identity before its emitter swaps to the new generation; buffered writes that were unsent or definitely refused retry immediately under the replacement. Pooled client generations are isolated by mount version while `MAX REQUESTS` places stay shared. |
+| `CLIENT` mount (used by an ingestor) | `DOMAIN_PAUSE` | The domain pauses and rebuilds so ingestors and emitters instantiate their clients with a mount of the new version. |
 | `INFERENCER` | `ENTITY_PAUSE` | The inferencer and its downstream pause. The replacement's branches load new inference sessions from the new model file. With `STATE SCHEMA`, every branch starts from its `INITIALIZE` record under the replacement model fingerprint; applying the running domain's schedule removes snapshots under the replaced fingerprint. |
 | `WASM PROCESSOR` | `ENTITY_PAUSE` | The processor and its downstream pause, and each branch is flushed. Every branch starts a new guest-state generation, so the replacement instances, created from the new module, initialize without guest state. The candidate module is compiled before the statement commits. |
 

@@ -129,7 +129,7 @@ struct FormerUnit {
     claimants: TestBranchPartition,
     /// `beta` as an older record in the former external partition names it.
     beta: BranchKey,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ProcessorFeed,
     processor: RunningProcessor,
 }
 
@@ -163,7 +163,7 @@ impl FormerUnit {
         unit.fixture
             .store_checkpoints(&unit.runtime, &unit.domain, 5, &[held])
             .await;
-        let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let input = unit.feed();
         let processor = unit.start(&input).await;
         let beta = inherited_tenant_key("beta", 1, epoch);
         processor
@@ -374,7 +374,7 @@ async fn an_older_record_is_refused_and_the_moved_branch_stays_once_a_node_it_ne
     );
 
     let looked_for = former.park_older_record(20).await;
-    assert_ne!(work.outstanding_work(), 0);
+    assert_ne!(work.queued() + work.outstanding_work(), 0);
     let lost = Report::new(PartitionClaimError::OwnerLost {
         entity: former.unit.fixture.template.owner.node.clone(),
     });
@@ -385,7 +385,7 @@ async fn an_older_record_is_refused_and_the_moved_branch_stays_once_a_node_it_ne
     };
     report(&former.processor, unlocated).await;
     assert_refused(looked_for, LOST_OWNER_REFUSAL).await;
-    assert_eq!(work.outstanding_work(), 0);
+    assert_eq!(work.queued() + work.outstanding_work(), 0);
 
     let handed_over = former.hand_older_record(30).await;
     let abandoned = ClaimProgress::HandedOver(EndedHandover {
@@ -394,7 +394,7 @@ async fn an_older_record_is_refused_and_the_moved_branch_stays_once_a_node_it_ne
     });
     report(&former.processor, abandoned).await;
     assert_refused(handed_over, LOST_OWNER_REFUSAL).await;
-    assert_eq!(work.outstanding_work(), 0);
+    assert_eq!(work.queued() + work.outstanding_work(), 0);
 
     former.claim_moved_branch().await;
     former.processor.stop().await;
@@ -420,14 +420,14 @@ async fn an_older_record_is_refused_while_a_swap_ends_its_unit_that_was_taken_aw
         .checkpoint()
         .await
         .expect("the processor checkpoints its branches");
-    assert_ne!(work.outstanding_work(), 0);
+    assert_ne!(work.queued() + work.outstanding_work(), 0);
     let _taken_away = former.take_away();
     assert_refused(waiting, TAKEN_AWAY_REFUSAL).await;
-    assert_eq!(work.outstanding_work(), 0);
+    assert_eq!(work.queued() + work.outstanding_work(), 0);
 
     let arrived_later = former.hand_older_record(30).await;
     assert_refused(arrived_later, TAKEN_AWAY_REFUSAL).await;
-    assert_eq!(work.outstanding_work(), 0);
+    assert_eq!(work.queued() + work.outstanding_work(), 0);
 
     former.claim_moved_branch().await;
     former.processor.stop().await;
@@ -467,7 +467,7 @@ async fn a_claimant_whose_partition_began_the_key_anew_takes_no_branch_of_the_fo
 
     let mut claims = DrivenClaims::begin(&unit, unit.parts());
     assert!(
-        claims.admit(&beta, 20).is_none(),
+        !claims.runs(&beta),
         "the record waits until the unit knows where its key lies"
     );
     let located = claims.progress(ClaimProgress::Located {
@@ -475,7 +475,7 @@ async fn a_claimant_whose_partition_began_the_key_anew_takes_no_branch_of_the_fo
         result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });
-    assert!(located.released.is_empty() && located.install.is_none());
+    assert!(located.install.is_none() && located.refused.is_none() && !claims.runs(&beta));
     let request = timeout(WAIT, asked.recv())
         .await
         .expect("the claimant asks the unit that still has the key");
@@ -510,12 +510,11 @@ async fn a_claimant_whose_partition_began_the_key_anew_takes_no_branch_of_the_fo
     .expect("the claim ends once its holder answered");
     let outcome = claims.progress(claimed);
     assert!(
-        outcome.install.is_none(),
+        outcome.install.is_none() && outcome.refused.is_none(),
         "the branch of the former partition stays there"
     );
-    assert_eq!(
-        latencies_of(&outcome.released),
-        vec![20],
+    assert!(
+        claims.runs(&beta),
         "the record goes on to the branch that the claimant's partition began"
     );
     drop(claims);
@@ -561,7 +560,7 @@ async fn an_earlier_epoch_row_runs_in_the_former_processor_unit_without_confirmi
     unit.fixture
         .store_checkpoints(&unit.runtime, &unit.domain, 5, &[held])
         .await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = unit.feed();
     let processor = unit.start(&input).await;
     processor
         .until_it_runs(&[(Some(former_key.clone()), incarnation)])
@@ -755,7 +754,7 @@ async fn a_third_partition_takes_no_branch_belonging_to_the_second_when_the_hold
 
     let mut claims = DrivenClaims::begin(&unit, unit.parts());
     assert!(
-        claims.admit(&beta_third, 20).is_none(),
+        !claims.runs(&beta_third),
         "the record waits until the unit knows where its key lies"
     );
     let located = claims.progress(ClaimProgress::Located {
@@ -763,7 +762,7 @@ async fn a_third_partition_takes_no_branch_belonging_to_the_second_when_the_hold
         result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });
-    assert!(located.released.is_empty() && located.install.is_none());
+    assert!(located.install.is_none() && located.refused.is_none() && !claims.runs(&beta_third));
     let request = timeout(WAIT, asked.recv())
         .await
         .expect("the claimant asks the holder");
@@ -798,12 +797,11 @@ async fn a_third_partition_takes_no_branch_belonging_to_the_second_when_the_hold
     .expect("the claim ends once its holder answered");
     let outcome = claims.progress(claimed);
     assert!(
-        outcome.install.is_none(),
+        outcome.install.is_none() && outcome.refused.is_none(),
         "the branch of the second partition must stay with the holder"
     );
-    assert_eq!(
-        latencies_of(&outcome.released),
-        vec![20],
+    assert!(
+        claims.runs(&beta_third),
         "the record goes on to the third partition's fresh branch"
     );
     drop(claims);

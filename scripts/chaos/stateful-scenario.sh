@@ -12,6 +12,8 @@ source "${script_dir}/recovery-scenario.sh"
 source "${script_dir}/node-faults.sh"
 # shellcheck source=materialized-profile.sh
 source "${script_dir}/materialized-profile.sh"
+# shellcheck source=wasm-state-records.sh
+source "${script_dir}/wasm-state-records.sh"
 
 recovery_graph_models[branch-chaos_state_branch]='SHOW CREATE PARAMETRIZER chaos_state_branch;'
 
@@ -256,25 +258,18 @@ stateful_outputs_stable() {
     printf '%s\n' "${second}" >"${output}"
 }
 
-# True when the WASM processor, read through HOST, reports both branches with their newest save on the
-# owner's disk and on every replica the deployment assigns.
+# True when the WASM processor, read through HOST into OUTPUT.json, reports both branches with their
+# newest save on the owner's disk and on every replica the deployment assigns, in two units when the
+# processor is divided.
 stateful_guest_saves_copied() {
     local host="$1"
     local output="$2"
     cli_host="${host}"
-    # A refused read (an owner failing over, a deadline) fails the command and is sampled again. The
-    # records come from the CLI's stdout alone, apart from its stderr.
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE header FORMAT JSON;' "${output%.json}.stderr" \
-        >"${output%.json}.txt" || return 1
-    sed -n '/^{/,$p' "${output%.json}.txt" | jq -c -n 'input' >"${output}"
+    wasm_state_records_read domain_cli_command chaos_counter "${output%.json}" || return 1
     local active_units=1
     if ((stateful_partitions > 1)); then active_units=2; fi
-    jq -e -L "${script_dir}" --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" --argjson active_units "${active_units}" '
-        include "wasm-state-records";
-        wasm_saves_copied(2; $replicas)
-        and (if $active_units == 1 then true
-             else ([wasm_header_rows[].partition | select(. != null)] | unique | length) == $active_units end)
-    ' "${output}" >/dev/null 2>&1
+    wasm_saves_copied "${output}" 2 "${CHAOS_REPLICA_COUNT:-0}" \
+        && jq -e --argjson units "${active_units}" '(map(.partition) | unique | length) == $units' "${output}" >/dev/null
 }
 
 # Saves and copies the state the domain holds now, with SYNC at LEVEL, and keeps the statement's
@@ -357,7 +352,7 @@ stateful_milestone() {
     stateful_sync "${sync_level}" "${milestone_dir}/sync.txt" \
         || stateful_fail product "SYNC ${sync_level} did not reach its level at the milestone; see ${milestone_dir#"${artifact_dir}/"}/sync.txt"
     sync_answered_ms="$(epoch_ms)"
-    # The guest's own state page shows what the answer said of the guest. It counts a copy once the
+    # The guest's own header table shows what the answer said of the guest. It counts a copy once the
     # replica's report has reached the owner, which can be a moment after the answer.
     wait_for "the newest guest saves on the owner's disk and every replica" 60 \
         stateful_guest_saves_copied "${reader}" "${milestone_dir}/wasm-saves.json" \
@@ -378,7 +373,7 @@ stateful_milestone() {
           committed: {chaos_stateful: $records},
           outputs: $outputs[0],
           sync: {level: $sync_level, answered_after_ms: $sync_ms},
-          wasm_saves: [$saves[0].units[].wasm | {checkpoints, branches: [.branches[].checkpoint]}],
+          wasm_saves: $saves[0],
           materialized_profiles: $profiles[0],
           evidence: ["milestone/state-group.txt", "milestone/profile-group.txt", "milestone/outputs.json",
                      "milestone/profiles.txt", "milestone/profiles.stderr", "milestone/sync.txt",
@@ -657,7 +652,7 @@ run_stateful() {
 
     stateful_milestone "${case_dir}"
     if [[ "${inspect_state:-false}" == true ]]; then
-        inspection_milestone "${case_dir}" "${inspection_host}" "${state_owner}"
+        inspection_milestone "${case_dir}" "${inspection_host}"
     fi
 
     phase 'stateful: volatile interval'
@@ -775,7 +770,7 @@ run_stateful() {
                      materialized_relay: ($enrich[0] | {verdict, checks, versions_after_recovery, replay_duplicates, durability, failures}),
                      wasm_processor: ($counter[0] | {verdict, checks, count_excess_after_recovery, replay_duplicates, durability, failures}),
                      inferencer: ($inferencer[0] | {verdict, checks, restored_counts, final_counts, count_excess, replay_duplicates, durability, failures}),
-                     inspection: ($inspection[0] | {verdict, owners, stages, outage, failover_refusals, resumed_continuation, failures})},
+                     inspection: ($inspection[0] | {verdict, outage, failover_refusals, resumed_continuation, failures})},
           evidence_class: (if $fault == "none" then "healthy baseline" else "process and network faults on one host; host power loss and storage corruption are not established" end)}' \
         >"${artifact_dir}/results/${scenario}-progress.json"
     if [[ "${scenario}" == database-failure ]]; then

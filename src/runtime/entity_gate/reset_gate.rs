@@ -20,12 +20,14 @@ use super::*;
 /// The gate a WASM state reset keeps closed for one processor unit while the reset goes on.
 pub(in crate::runtime) struct WasmStateResetGate {
     operation: Arc<EntityGateOperation>,
+    #[cfg(test)]
     capacity: usize,
 }
 
 impl WasmStateResetGate {
     /// The most batches the closed relays keep for the unit together, by their `CAPACITY`. What they
     /// took in before the gate closed still reaches the unit.
+    #[cfg(test)]
     pub(in crate::runtime) fn capacity(&self) -> usize {
         self.capacity
     }
@@ -57,19 +59,27 @@ impl Runtime {
     ) -> Option<WasmStateResetGate> {
         let purpose = EntityGatePurpose::WasmStateReset(reset_scope);
         let operation = self.operation_over(unit, |scope| scope.purpose == purpose)?;
-        let mut capacity = 0_usize;
-        for relay in operation.scope().relays.iter() {
-            let relay =
-                DomainNodeRef::node_in(unit.entity.domain.clone(), ModelKind::Relay, relay.clone());
-            let Some(fanout) = self.inner.relay_boundary_fanouts.get(&relay) else {
-                continue;
-            };
-            capacity = capacity
-                .checked_add(fanout.owner_capacity())
-                .assured("the relays of one processor cannot keep usize::MAX batches");
-        }
+        #[cfg(test)]
+        let capacity = {
+            let mut capacity = 0_usize;
+            for relay in operation.scope().relays.iter() {
+                let relay = DomainNodeRef::node_in(
+                    unit.entity.domain.clone(),
+                    ModelKind::Relay,
+                    relay.clone(),
+                );
+                let Some(fanout) = self.inner.relay_boundary_fanouts.get(&relay) else {
+                    continue;
+                };
+                capacity = capacity
+                    .checked_add(fanout.shared().capacity().get())
+                    .assured("the relays of one processor cannot keep usize::MAX batches");
+            }
+            capacity
+        };
         Some(WasmStateResetGate {
             operation,
+            #[cfg(test)]
             capacity,
         })
     }

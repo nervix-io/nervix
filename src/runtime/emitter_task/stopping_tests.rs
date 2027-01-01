@@ -26,13 +26,12 @@ use nervix_models::{
 use nervix_primitives::time::timeout;
 
 use super::{
-    drop_tests::{DeliveredRow, EmitterSetup, OBSERVATION, Order, PLAIN, RunningEmitter},
+    drop_tests::{DeliveredRow, EmitterSetup, OBSERVATION, Order, PLACES, PLAIN, RunningEmitter},
     *,
 };
 use crate::{
     runtime::{
-        DomainsElsewhere, LocalSaveReport, MaterializedRelayStateOriginator, RelayOwnerAdmission,
-        RelayOwnerBatchCompletion,
+        DomainsElsewhere, LocalSaveReport, MaterializedRelayStateOriginator,
         client_emitter::{ClientEmitterAnswer, ClientEmitterConsumer, ClientEmitterDelivery},
         domain_stop::StopTeardown,
         test_fixtures::{
@@ -63,7 +62,7 @@ const CONSUMED_WITH_STATE: &str =
      MAX 1ms INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH EACH 10m MAX BATCH SIZE 1B;";
 
 /// Batches of one record each that wait behind the one being retried.
-const WAITING: usize = 3;
+const WAITING: usize = PLACES - 1;
 
 /// The emitter of the fixture, as a schedule names it.
 fn published() -> NodeRef {
@@ -208,35 +207,22 @@ impl RunningEmitter {
             .sync_domains(&BTreeMap::from([(self.domain.clone(), state)]));
     }
 
-    /// The relay admits every one of `batches`, and its owner hands them on one after another, each
-    /// once the emitter has room for it.
-    fn relay(&self, batches: Vec<RelayRecordBatch>) -> nervix_primitives::task::JoinHandle<()> {
-        let fanout = self.orders.clone();
-        for _ in &batches {
-            RelayOwnerAdmission::new(fanout.transit().clone()).accept();
+    /// Puts every one of `batches` into the relay, which has a place for each. There they wait until
+    /// the emitter takes them.
+    async fn relay(&self, batches: Vec<RelayRecordBatch>) {
+        for batch in batches {
+            nervix_primitives::task::consume_budget().await;
+            self.publish(batch).await;
         }
-        nervix_primitives::task::spawn(async move {
-            for batch in batches {
-                nervix_primitives::task::consume_budget().await;
-                let completion = RelayOwnerBatchCompletion::new(fanout.transit().clone());
-                fanout
-                    .consumers()
-                    .runtime_consumer_broadcast_for_mode(AckMode::Attached)
-                    .broadcast(batch)
-                    .await
-                    .assured("the emitter reads the relay for as long as the relay hands on");
-                drop(completion);
-            }
-        })
     }
 
-    /// Has the relay hand on `batches` batches of one record each and returns the records.
-    fn relay_records(&self, batches: usize) -> Vec<DeliveredRow> {
-        self.relay_orders(&vec![PLAIN; batches])
+    /// Puts `batches` batches of one record each into the relay and returns the records.
+    async fn relay_records(&self, batches: usize) -> Vec<DeliveredRow> {
+        self.relay_orders(&vec![PLAIN; batches]).await
     }
 
-    /// Has the relay hand on one batch per entry in `orders` and returns their records.
-    fn relay_orders(&self, orders: &[Order]) -> Vec<DeliveredRow> {
+    /// Puts one batch per entry in `orders` into the relay and returns their records.
+    async fn relay_orders(&self, orders: &[Order]) -> Vec<DeliveredRow> {
         let mut waiting = Vec::with_capacity(orders.len());
         let mut records = Vec::with_capacity(orders.len());
         for order in orders {
@@ -244,7 +230,7 @@ impl RunningEmitter {
             waiting.push(batch);
             records.extend(rows);
         }
-        self.relay(waiting);
+        self.relay(waiting).await;
         records
     }
 
@@ -384,14 +370,14 @@ impl RunningEmitter {
 fn a_retrying_emitter_takes_its_input_only_while_its_domain_stops() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(UNAVAILABLE).start().await;
-        let mut records = emitter.relay_records(1);
+        let mut records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "the first attempt begins a retry",
                 &[(StopWaitKind::EmitterRetry, 1)],
             )
             .await;
-        records.extend(emitter.relay_records(WAITING));
+        records.extend(emitter.relay_records(WAITING).await);
         let_every_task_go_on().await;
         assert_eq!(
             emitter.holds(),
@@ -413,7 +399,7 @@ fn a_retrying_emitter_takes_its_input_only_while_its_domain_stops() {
 
         emitter.commit(DomainStatus::Running);
         let_every_task_go_on().await;
-        records.extend(emitter.relay_records(1));
+        records.extend(emitter.relay_records(1).await);
         let_every_task_go_on().await;
 
         assert_eq!(
@@ -456,14 +442,14 @@ async fn save(runtime: &Runtime, elsewhere: DomainsElsewhere) -> LocalSaveReport
 fn a_save_cuts_every_record_that_waits_behind_a_retry() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(UNAVAILABLE).start().await;
-        let mut records = emitter.relay_records(1);
+        let mut records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "the first attempt begins a retry",
                 &[(StopWaitKind::EmitterRetry, 1)],
             )
             .await;
-        records.extend(emitter.relay_records(WAITING));
+        records.extend(emitter.relay_records(WAITING).await);
         let domain = emitter.domain.clone();
         let runtime = emitter.into_installed();
 
@@ -488,14 +474,14 @@ fn a_save_cuts_every_record_that_waits_behind_a_retry() {
 fn a_save_leaves_the_input_of_a_retry_to_the_nodes_that_go_on_with_its_domain() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(UNAVAILABLE).start().await;
-        let mut records = emitter.relay_records(1);
+        let mut records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "the first attempt begins a retry",
                 &[(StopWaitKind::EmitterRetry, 1)],
             )
             .await;
-        records.extend(emitter.relay_records(WAITING));
+        records.extend(emitter.relay_records(WAITING).await);
         let domain = emitter.domain.clone();
         let runtime = emitter.into_installed();
         let elsewhere = DomainsElsewhere::Only(BTreeSet::from([domain.clone()]));
@@ -562,7 +548,7 @@ fn a_retry_goes_on_while_the_next_batch_would_wait_for_required_state() {
         let mut settings = emitter.settings();
         emitter.publish_setting(&mut settings).await;
         emitter.commit(DomainStatus::Stopping);
-        let retried = emitter.relay_records(1);
+        let retried = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "no consumer takes the record, so a retry holds it",
@@ -573,7 +559,7 @@ fn a_retry_goes_on_while_the_next_batch_would_wait_for_required_state() {
             .runtime
             .delete_materialized_stream_key(&mut settings, &None)
             .assured("the fixture owns the state it removes");
-        let waiting = emitter.relay_records(1);
+        let waiting = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "the later batch parks on required state without holding up the retry",
@@ -612,18 +598,22 @@ fn a_required_wait_emitter_takes_queued_input_only_while_its_domain_stops() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
         let mut settings = emitter.settings();
-        let mut records = emitter.relay_orders(&[Order::with_amount(1)]);
+        let mut records = emitter.relay_orders(&[Order::with_amount(1)]).await;
         emitter
             .wait_until_it_reports(
                 "the first batch waits for required state",
                 &[(StopWaitKind::RequiredWait, 1)],
             )
             .await;
-        records.extend(emitter.relay_orders(&[
-            Order::with_amount(2),
-            Order::with_amount(3),
-            Order::with_amount(4),
-        ]));
+        records.extend(
+            emitter
+                .relay_orders(&[
+                    Order::with_amount(2),
+                    Order::with_amount(3),
+                    Order::with_amount(4),
+                ])
+                .await,
+        );
         let_every_task_go_on().await;
         assert_eq!(
             emitter.holds(),
@@ -644,7 +634,7 @@ fn a_required_wait_emitter_takes_queued_input_only_while_its_domain_stops() {
 
         emitter.commit(DomainStatus::Running);
         let_every_task_go_on().await;
-        records.extend(emitter.relay_orders(&[Order::with_amount(5)]));
+        records.extend(emitter.relay_orders(&[Order::with_amount(5)]).await);
         let_every_task_go_on().await;
         assert_eq!(
             emitter.holds(),
@@ -682,14 +672,14 @@ fn a_required_wait_emitter_takes_queued_input_only_while_its_domain_stops() {
 fn a_save_cuts_every_record_behind_an_emitter_required_wait() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
-        let mut records = emitter.relay_records(1);
+        let mut records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "the first batch waits for required state",
                 &[(StopWaitKind::RequiredWait, 1)],
             )
             .await;
-        records.extend(emitter.relay_records(WAITING));
+        records.extend(emitter.relay_records(WAITING).await);
         let domain = emitter.domain.clone();
         let runtime = emitter.into_installed();
 
@@ -715,14 +705,14 @@ fn a_save_cuts_every_record_behind_an_emitter_required_wait() {
 fn a_save_leaves_the_input_of_a_required_wait_to_the_nodes_that_go_on_with_its_domain() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
-        let mut records = emitter.relay_records(1);
+        let mut records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "the first batch waits for required state",
                 &[(StopWaitKind::RequiredWait, 1)],
             )
             .await;
-        records.extend(emitter.relay_records(WAITING));
+        records.extend(emitter.relay_records(WAITING).await);
         let domain = emitter.domain.clone();
         let runtime = emitter.into_installed();
         let elsewhere = DomainsElsewhere::Only(BTreeSet::from([domain.clone()]));
@@ -768,7 +758,7 @@ fn a_retrying_emitter_with_required_wait_takes_ready_input_while_stopping() {
         let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
         let mut settings = emitter.settings();
         emitter.publish_setting(&mut settings).await;
-        let mut records = emitter.relay_records(1);
+        let mut records = emitter.relay_records(1).await;
         emitter
             .wait_until("the open emitter offers the record", |emitter| {
                 emitter
@@ -776,7 +766,7 @@ fn a_retrying_emitter_with_required_wait_takes_ready_input_while_stopping() {
                     .contains_key(&StopWaitKind::PublishOnTheWire)
             })
             .await;
-        records.extend(emitter.relay_records(WAITING));
+        records.extend(emitter.relay_records(WAITING).await);
         emitter.commit(DomainStatus::Stopping);
 
         emitter
@@ -807,18 +797,22 @@ fn a_required_wait_emitter_releases_waiting_records_when_state_arrives_during_st
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
         let mut settings = emitter.settings();
-        let mut records = emitter.relay_orders(&[Order::with_amount(10)]);
+        let mut records = emitter.relay_orders(&[Order::with_amount(10)]).await;
         emitter
             .wait_until_it_reports(
                 "the first batch waits for required state",
                 &[(StopWaitKind::RequiredWait, 1)],
             )
             .await;
-        records.extend(emitter.relay_orders(&[
-            Order::with_amount(20),
-            Order::with_amount(30),
-            Order::with_amount(40),
-        ]));
+        records.extend(
+            emitter
+                .relay_orders(&[
+                    Order::with_amount(20),
+                    Order::with_amount(30),
+                    Order::with_amount(40),
+                ])
+                .await,
+        );
         emitter.commit(DomainStatus::Stopping);
         emitter
             .wait_until_it_reports(
@@ -874,7 +868,7 @@ fn a_teardown_lets_the_attempt_on_the_wire_end_and_reports_no_record_it_delivere
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED).start().await;
         emitter.commit(DomainStatus::Stopping);
-        let records = emitter.relay_records(1);
+        let records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "no consumer takes the record, so a retry holds it",
@@ -922,7 +916,7 @@ fn a_teardown_reports_the_record_its_last_attempt_was_refused() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED).start().await;
         emitter.commit(DomainStatus::Stopping);
-        let records = emitter.relay_records(1);
+        let records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "no consumer takes the record, so a retry holds it",
@@ -965,14 +959,14 @@ fn a_teardown_reports_the_record_its_last_attempt_did_not_deliver() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED).start().await;
         emitter.commit(DomainStatus::Stopping);
-        let mut records = emitter.relay_records(1);
+        let mut records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "no consumer takes the record, so a retry holds it",
                 &[(StopWaitKind::EmitterRetry, 1)],
             )
             .await;
-        records.extend(emitter.relay_records(WAITING));
+        records.extend(emitter.relay_records(WAITING).await);
         emitter
             .wait_until_it_reports(
                 "the emitter takes what its relay holds",
@@ -1009,7 +1003,7 @@ fn a_confirming_stop_rests_a_retrying_emitter_so_a_recovering_destination_starts
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED).start().await;
         emitter.commit(DomainStatus::Stopping);
-        let records = emitter.relay_records(1);
+        let records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "no consumer takes the record, so a retry holds it",
@@ -1058,7 +1052,7 @@ fn a_retrying_emitter_resumes_when_a_stop_is_called_off() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED).start().await;
         emitter.commit(DomainStatus::Stopping);
-        let records = emitter.relay_records(1);
+        let records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "no consumer takes the record, so a retry holds it",
@@ -1102,7 +1096,7 @@ fn a_retrying_emitter_resumes_when_a_stop_is_called_off() {
 fn a_teardown_names_the_attempt_its_deadline_ended() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED).start().await;
-        let records = emitter.relay_records(1);
+        let records = emitter.relay_records(1).await;
         emitter
             .wait_until("the open emitter offers the record", |emitter| {
                 emitter
@@ -1150,7 +1144,7 @@ fn a_teardown_names_the_attempt_its_deadline_ended() {
 fn an_enforced_stop_ends_the_attempt_on_the_wire_at_once() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED).start().await;
-        let records = emitter.relay_records(1);
+        let records = emitter.relay_records(1).await;
         emitter
             .wait_until("the open emitter offers the record", |emitter| {
                 emitter
@@ -1195,7 +1189,7 @@ fn an_enforced_stop_ends_the_attempt_on_the_wire_at_once() {
 fn a_teardown_reports_the_batch_its_emitter_retains_for_required_state() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
-        let records = emitter.relay_records(1);
+        let records = emitter.relay_records(1).await;
         emitter
             .wait_until_it_reports(
                 "the batch waits for the state",
@@ -1434,7 +1428,7 @@ mod shuttle_checks {
         check_random_and_pct(|| {
             shuttle::future::block_on(async {
                 let emitter = EmitterSetup::new(NEVER_RETRIED).start().await;
-                let relaying = emitter.relay(emitter.unanswered_batches());
+                emitter.relay(emitter.unanswered_batches()).await;
                 emitter.commit(DomainStatus::Stopping);
 
                 drain_until_rest(&emitter.runtime, &emitter.domain).await;
@@ -1448,7 +1442,6 @@ mod shuttle_checks {
                     BTreeMap::from([(StopWaitKind::EmitterRetry, RECORDS.arch_into())]),
                     "the stop ended while a record was still in motion"
                 );
-                relaying.await.assured(CHECK_TASK_JOINS);
             });
         });
     }
@@ -1465,13 +1458,12 @@ mod shuttle_checks {
             shuttle::future::block_on(async {
                 let emitter = EmitterSetup::new(ALWAYS_RETRIED).start().await;
                 emitter.wait_until_it_takes_consumers().await;
-                let relaying = emitter.relay(emitter.unanswered_batches());
+                emitter.relay(emitter.unanswered_batches()).await;
                 emitter.commit(DomainStatus::Stopping);
                 let consuming = emitter.attach_a_consumer_later();
                 let domain = emitter.domain.clone();
 
                 drain_until_rest(&emitter.runtime, &domain).await;
-                relaying.await.assured(CHECK_TASK_JOINS);
                 let runtime = emitter.into_installed();
                 let completed = stopped(&domain, StopEnding::Completed);
                 begin_teardown(&runtime, &completed, &domain).await;
@@ -1540,14 +1532,13 @@ mod shuttle_checks {
             shuttle::future::block_on(async {
                 let emitter = EmitterSetup::new(ALWAYS_RETRIED).start().await;
                 emitter.wait_until_it_takes_consumers().await;
-                let relaying = emitter.relay(emitter.unanswered_batches());
+                emitter.relay(emitter.unanswered_batches()).await;
                 let consuming = emitter.attach_a_consumer_later();
                 let domain = emitter.domain.clone();
                 let runtime = emitter.into_installed();
 
                 let report = save(&runtime, DomainsElsewhere::NONE).await;
 
-                relaying.await.assured(CHECK_TASK_JOINS);
                 let delivered = consuming.await.assured(CHECK_TASK_JOINS);
                 let mut cuts = BTreeMap::new();
                 if delivered < RECORDS {
@@ -1592,7 +1583,7 @@ mod shuttle_checks {
                             .assured("the endpoint waits for the answer to what it offered");
                     }
                 });
-                let relaying = emitter.relay(emitter.unanswered_batches());
+                emitter.relay(emitter.unanswered_batches()).await;
                 emitter.commit(DomainStatus::Stopping);
 
                 let state_published = Arc::new(AtomicBool::new(false));
@@ -1645,7 +1636,6 @@ mod shuttle_checks {
                     );
                 }
 
-                relaying.await.assured(CHECK_TASK_JOINS);
                 let runtime = emitter.into_installed();
                 let completed = stopped(&domain, StopEnding::Completed);
                 begin_teardown(&runtime, &completed, &domain).await;

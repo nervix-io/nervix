@@ -6,8 +6,8 @@
 //!
 //! - **Owns.** Tests of a route whose domain's plan left the node, whose partition's owner left the
 //!   cluster, runs no graph, is not ready yet, does not answer or rests for a planned move, or
-//!   whose partition gave a branch away or removed one that still has input queued, and of the
-//!   tasks that feed such a route.
+//!   whose partition gave a branch away or removed one that input still waits for, and of the tasks
+//!   that feed such a route.
 //! - **Depends on.** The production routes and the teardowns that end them, the node's branch
 //!   tables and a loopback interconnect.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -33,42 +33,46 @@ use crate::{
     runtime_ack::AckCompletion,
 };
 
-const WAIT: Duration = Duration::from_secs(30);
+pub(super) const WAIT: Duration = Duration::from_secs(30);
 
 /// The graph node whose route the tests run, as an ingestor or as a reingestor.
-const ENTRY: &str = "tenant_entry";
+pub(super) const ENTRY: &str = "tenant_entry";
 
-/// A relay parametrized by `by_tenant`, whose one consumer is the test, and the branches a route of
-/// [`ENTRY`] runs into it.
-struct TenantRelay {
-    template: BranchTemplate,
-    delivered: RelayRuntimeFanIn,
-    owner: RelayOwnerTask,
+/// The relay `tenant_orders`, parametrized by `by_tenant`, with `places` for each branch.
+pub(super) fn tenant_orders(
+    runtime: &Runtime,
+    domain: &DomainName,
+    places: usize,
+) -> RelayBoundaryFanout {
+    RelayBoundaryFanout::parametrized_with_capacity(
+        runtime,
+        domain,
+        &named("by_tenant"),
+        &named("tenant_orders"),
+        nonzero_capacity(places),
+    )
+}
+
+/// The relay `tenant_orders`, whose one consumer is the test, and the branches a route of [`ENTRY`]
+/// runs into it.
+pub(super) struct TenantRelay {
+    pub(super) template: BranchTemplate,
+    pub(super) services: Arc<RelayBoundaryServices>,
+    pub(super) delivered: RelayRuntimeFanIn,
 }
 
 impl TenantRelay {
+    /// The relay with a place for every record a test sends.
     fn start(runtime: &Runtime, domain: &DomainName, kind: ModelKind) -> Self {
+        Self::over(test_services_of(tenant_orders(runtime, domain, 8)), kind)
+    }
+
+    /// The relay behind `services`, which a route of a graph node of `kind` runs into.
+    pub(super) fn over(services: Arc<RelayBoundaryServices>, kind: ModelKind) -> Self {
         let relay = named::<RelayName>("tenant_orders");
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(8));
-        let delivered =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
-        let services = Arc::new(RelayBoundaryServices::new(
-            fanout,
-            1,
-            0,
-            Vec::new(),
-            None,
-            RelayPartitioning::Whole,
-            Arc::new(AckRootTracker::default()),
-        ));
-        // A node of a cluster delivers into a relay only once a schedule names the relay's owner.
-        if let Some(dispatcher) = runtime.inner.remote_dispatcher.load().as_deref() {
-            services
-                .replace_owner_routes(RelayOwnerRoutes::single(dispatcher.local_node_id().clone()));
-        }
-        let owner = runtime
-            .spawn_relay_owner_task(domain, &relay, Unit::SINGLE, services.clone(), None)
-            .expect("a whole relay schedules its single unit");
+        let delivered = services
+            .fanout
+            .register_reader(&test_reader("deliveries"), AckMode::Attached);
         let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(NodeRef::new(kind, named::<ModelName>(ENTRY)), Unit::SINGLE),
@@ -76,23 +80,28 @@ impl TenantRelay {
             parametrizer: Some(named("by_tenant")),
             branch_ttl: None,
             branch_max_branches: None,
-            relays: [(relay, RelayProcessorRelayTemplate { services })]
-                .into_iter()
-                .collect(),
+            relays: [(
+                relay,
+                RelayProcessorRelayTemplate {
+                    services: services.clone(),
+                },
+            )]
+            .into_iter()
+            .collect(),
             processors: HashMap::default(),
             wasm_state_reset: None,
             partition_transition: None,
         };
         Self {
             template,
+            services,
             delivered,
-            owner,
         }
     }
 
     /// Reads from the relay until `count` records arrived, acknowledges each, and returns their
     /// values in the order they arrived.
-    async fn receive(&mut self, count: usize) -> Vec<RuntimeValue> {
+    pub(super) async fn receive(&mut self, count: usize) -> Vec<RuntimeValue> {
         let mut values = Vec::new();
         while values.len() < count {
             let batch = timeout(WAIT, self.delivered.recv())
@@ -107,24 +116,20 @@ impl TenantRelay {
         }
         values
     }
-
-    async fn finish(self) {
-        self.owner
-            .stop(TaskStopWait::Finish { report_after: WAIT })
-            .await
-            .expect("the fixture relay owner stops");
-    }
 }
 
 /// A route of [`ENTRY`] into a [`TenantRelay`].
-struct TenantRoute {
-    route: Arc<IngestorRouteRuntime>,
-    relay: TenantRelay,
+pub(super) struct TenantRoute {
+    pub(super) route: Arc<IngestorRouteRuntime>,
+    pub(super) relay: TenantRelay,
 }
 
 impl TenantRoute {
     fn start(runtime: &Runtime, domain: &DomainName, kind: ModelKind) -> Self {
-        let relay = TenantRelay::start(runtime, domain, kind);
+        Self::into_relay(runtime, domain, TenantRelay::start(runtime, domain, kind))
+    }
+
+    pub(super) fn into_relay(runtime: &Runtime, domain: &DomainName, relay: TenantRelay) -> Self {
         let route = IngestorRouteRuntime::new(
             runtime.clone(),
             domain.clone(),
@@ -142,7 +147,7 @@ impl TenantRoute {
     }
 
     /// Hands the route `record`, which it takes in or keeps in its queue.
-    async fn hand_over(&self, record: TenantRecord) -> AckCompletion {
+    pub(super) async fn hand_over(&self, record: TenantRecord) -> AckCompletion {
         self.route
             .sender()
             .send(record.batch)
@@ -154,20 +159,16 @@ impl TenantRoute {
     async fn receive(&mut self, count: usize) -> Vec<RuntimeValue> {
         self.relay.receive(count).await
     }
-
-    async fn finish(self) {
-        self.relay.finish().await;
-    }
 }
 
 /// One record on its way to a route, and what its source learns of it.
-struct TenantRecord {
-    batch: RelayRecordBatch,
-    completion: AckCompletion,
+pub(super) struct TenantRecord {
+    pub(super) batch: RelayRecordBatch,
+    pub(super) completion: AckCompletion,
 }
 
 impl TenantRecord {
-    fn new(tenant: &str, value: u32) -> Self {
+    pub(super) fn new(tenant: &str, value: u32) -> Self {
         let (acks, completion) = AckSet::root();
         let batch = RelayRecordBatch::single(
             test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]),
@@ -188,23 +189,23 @@ impl TenantRecord {
 
 /// A task that hands `sender`'s route every one of `records` and then ends, as the task of a source
 /// or of a reingestor's input does with what it read before its stop.
-fn feed(
-    sender: mpsc::Sender<EntrypointInput>,
-    records: impl IntoIterator<Item = RelayRecordBatch>,
+pub(super) fn feed<Input: Send + 'static>(
+    sender: mpsc::Sender<Input>,
+    records: impl IntoIterator<Item = Input>,
 ) -> JoinHandle<()> {
     let records = records.into_iter().collect::<Vec<_>>();
     nervix_primitives::task::spawn(async move {
         for record in records {
             nervix_primitives::task::consume_budget().await;
-            sender
-                .send(record)
-                .await
-                .expect("the route takes what is on its way until its feeder has ended");
+            assert!(
+                sender.send(record).await.is_ok(),
+                "the route takes what is on its way until its feeder has ended"
+            );
         }
     })
 }
 
-async fn outcome(completion: AckCompletion) -> AckOutcome {
+pub(super) async fn outcome(completion: AckCompletion) -> AckOutcome {
     timeout(WAIT, completion.wait())
         .await
         .expect("the source of a record learns what became of it")
@@ -238,14 +239,14 @@ async fn until_asks_again(events: &mut broadcast::Receiver<RuntimeEvent>) {
 }
 
 /// Installs the running domain `default` on a new runtime.
-fn running_domain() -> (Runtime, DomainName) {
+pub(super) fn running_domain() -> (Runtime, DomainName) {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
     (runtime, domain)
 }
 
-fn tenant_key(tenant: &str) -> BranchKey {
+pub(super) fn tenant_key(tenant: &str) -> BranchKey {
     string_branch_key("tenant", tenant).expect("a tenant forms a branch key")
 }
 
@@ -314,7 +315,6 @@ async fn a_teardown_ends_a_route_that_still_holds_input_and_the_task_that_feeds_
     for unnamed in [second.completion, fourth.completion] {
         assert_refused(unnamed).await;
     }
-    tenants.finish().await;
 }
 
 /// The owner of a route's partition can leave the cluster while a change of a running domain ends
@@ -348,7 +348,6 @@ async fn a_planned_stop_ends_a_route_whose_partitions_owner_left_the_cluster() {
     assert_eq!(tenants.receive(1).await, [RuntimeValue::U32(1)]);
     assert_eq!(outcome(named).await, AckOutcome::Ack);
     assert_refused(unnamed).await;
-    tenants.finish().await;
 }
 
 /// The owner's node can also stay in the cluster and run no graph, because it could not build the
@@ -381,7 +380,6 @@ async fn a_planned_stop_ends_a_route_whose_partitions_owner_runs_no_graph() {
     assert_eq!(tenants.receive(1).await, [RuntimeValue::U32(1)]);
     assert_eq!(outcome(named).await, AckOutcome::Ack);
     assert_refused(unnamed).await;
-    tenants.finish().await;
 }
 
 /// A change of a running domain refuses nothing it accepted while the cluster is healthy. An owner
@@ -420,7 +418,6 @@ async fn a_planned_stop_waits_for_an_owner_that_is_not_ready_yet() {
 
     assert_eq!(tenants.receive(1).await, [RuntimeValue::U32(1)]);
     assert_eq!(outcome(record).await, AckOutcome::Ack);
-    tenants.finish().await;
 }
 
 /// An enforced stop waits for nobody, and so not for the owner of the route's partition, which can
@@ -452,7 +449,6 @@ async fn an_enforced_stop_ends_a_route_whose_partitions_owner_does_not_answer() 
             AckOutcome::NoAck(ENFORCED_ROUTE_STOP.to_string())
         );
     }
-    tenants.finish().await;
 }
 
 /// A route whose partition moves away from this node. The partition's owner knows `acme` and rests,
@@ -537,7 +533,6 @@ async fn a_planned_stop_waits_for_a_move_of_the_routes_partition() {
     for delivered in [known, new] {
         assert_eq!(outcome(delivered).await, AckOutcome::Ack);
     }
-    tenants.finish().await;
 }
 
 /// A route whose domain leaves this node waits for no planned move of its partition, because the
@@ -560,14 +555,14 @@ async fn a_route_that_leaves_with_its_domain_waits_for_no_move_of_its_partition(
     assert_eq!(tenants.receive(1).await, [RuntimeValue::U32(1)]);
     assert_eq!(outcome(known).await, AckOutcome::Ack);
     assert_refused(new).await;
-    tenants.finish().await;
 }
 
-/// The partition can remove a branch while an ending route still delivers a batch of it. The next
-/// batch of that branch is then refused, and nothing would deliver the ones queued behind it any
-/// more. They go back to their sources too, instead of ending with the route without an answer.
+/// The partition can remove a branch while an ending route still delivers a batch of it. The batches
+/// that follow are then refused, the one that waits behind that delivery and the one the route had
+/// not taken yet alike. They go back to their sources instead of ending with the route without an
+/// answer.
 #[nervix_primitives::test]
-async fn an_ending_route_refuses_every_batch_queued_for_a_branch_its_partition_removed() {
+async fn an_ending_route_refuses_every_later_batch_of_a_branch_its_partition_removed() {
     let (runtime, domain) = running_domain();
     schedule_parametrizer(&runtime, &domain);
     let partition = runtime.install_test_branch_partition(
@@ -594,22 +589,26 @@ async fn an_ending_route_refuses_every_batch_queued_for_a_branch_its_partition_r
     };
     let mut branches = EntrypointBranches::new();
     let mut lanes = BranchDispatchLanes::default();
-    let [in_hand, next, last] = [1, 2, 3].map(|value| TenantRecord::new("acme", value));
-    let admitted = [in_hand.batch, next.batch, last.batch]
-        .map(|batch| lanes.admit(BranchHandOver::counted_apart(batch)));
-    BranchExecutionRuntime::enqueue_prepared_inputs(
-        context,
-        &mut branches,
-        admitted.into(),
-        &mut lanes,
-    )
-    .await;
+    let [in_hand, waiting, untaken] = [1, 2, 3].map(|value| TenantRecord::new("acme", value));
+    let admitted = lanes.admit(BranchHandOver::counted_apart(in_hand.batch));
+    BranchExecutionRuntime::dispatch_hand_over(context, &mut branches, admitted, &mut lanes).await;
+    // The relay has the first batch, and the route has not seen the end of its dispatch yet.
+    timeout(WAIT, WaitingHandOver::departed(lanes.waiting.as_ref()))
+        .await
+        .expect("the relay has room for the first batch");
+    lanes.waiting = None;
+    let admitted = lanes.admit(BranchHandOver::counted_apart(waiting.batch));
+    BranchExecutionRuntime::dispatch_hand_over(context, &mut branches, admitted, &mut lanes).await;
+    let (route, mut input) = mpsc::channel(1);
+    route
+        .send(Box::new(BranchHandOver::counted_apart(untaken.batch)))
+        .await
+        .expect("the route's input has room for one batch");
 
     drop(runtime.inner.executions.remove(&domain));
     partition.replace(2, []);
     let stop = RouteStop::FinishWithDomain;
     ending.send_replace(RouteEnding::Ending(stop));
-    let (_route, mut input) = mpsc::channel(1);
     timeout(
         WAIT,
         BranchExecutionRuntime::end_route(
@@ -626,13 +625,12 @@ async fn an_ending_route_refuses_every_batch_queued_for_a_branch_its_partition_r
 
     assert_eq!(relay.receive(1).await, [RuntimeValue::U32(1)]);
     assert_eq!(outcome(in_hand.completion).await, AckOutcome::Ack);
-    for queued in [next.completion, last.completion] {
+    for later in [waiting.completion, untaken.completion] {
         assert_eq!(
-            outcome(queued).await,
+            outcome(later).await,
             AckOutcome::NoAck(UNNAMED_BRANCH_AT_ROUTE_STOP.to_string())
         );
     }
-    relay.finish().await;
 }
 
 /// A partition lists a branch that it gave to the one claiming the key until that one has it forget
@@ -670,6 +668,7 @@ async fn a_route_ends_its_part_of_a_branch_that_its_partition_gave_away() {
         (2, BranchDecisionKind::Drain, Some(3)),
         (3, BranchDecisionKind::Release, None),
     ];
+    let mut lanes = BranchDispatchLanes::default();
     for (version, decision, left) in decisions {
         partition.publish(version, [(tenant_key("acme"), 3, decision)]);
         BranchExecutionRuntime::remove_branches_absent_from_owner(
@@ -677,11 +676,11 @@ async fn a_route_ends_its_part_of_a_branch_that_its_partition_gave_away() {
             &domain,
             &relay.template,
             &mut branches,
+            &mut lanes,
         )
         .await;
         assert_eq!(branches.incarnation_of(&acme), left, "after {decision:?}");
     }
-    relay.finish().await;
 }
 
 /// The tasks of an ingestor's source end only once the unit's routes have taken their last record,
@@ -739,7 +738,6 @@ async fn an_ingestor_unit_ends_while_its_route_waits_for_an_owner_that_left_the_
     for completion in completions {
         assert_refused(completion).await;
     }
-    tenants.finish().await;
 }
 
 #[cfg(feature = "shuttle")]
@@ -812,6 +810,5 @@ mod shuttle_checks {
                 "the source of a record whose branch the node does not know sends it again"
             );
         }
-        tenants.finish().await;
     }
 }

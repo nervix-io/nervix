@@ -28,9 +28,6 @@ pub(super) enum StopDelayPoint {
     /// asks of it: the input still queued for it, its last flush and the last publication of its
     /// state.
     ProcessorBranchFinish(DomainNodeRef),
-    /// Each owner task of a relay, once its stop ended its loop and before it hands on what its
-    /// buffer still holds.
-    RelayOwnerEnd(DomainNodeRef),
     /// Each state task of a materialized relay, once its stop ended its loop and before it ends.
     RelayStateEnd(DomainNodeRef),
 }
@@ -50,14 +47,6 @@ impl FaultInjection {
             .insert(StopDelayPoint::ProcessorBranchFinish(processor), delay);
     }
 
-    /// Makes every owner task of `relay` wait `delay` once its stop ended its loop, on every node
-    /// and at every stop, before it hands on what its buffer still holds.
-    pub fn delay_relay_owner_end(&self, relay: DomainNodeRef, delay: Duration) {
-        self.inner
-            .stop_delays
-            .insert(StopDelayPoint::RelayOwnerEnd(relay), delay);
-    }
-
     /// Makes every state task of the materialized `relay` wait `delay` once its stop ended its
     /// loop, on every node and at every stop, before it ends.
     pub fn delay_relay_state_end(&self, relay: DomainNodeRef, delay: Duration) {
@@ -74,17 +63,6 @@ impl FaultInjection {
         self.delay_stop_if_armed(StopDelayPoint::ProcessorBranchFinish(
             processor.in_domain(domain),
         ))
-        .await;
-    }
-
-    pub(crate) async fn delay_relay_owner_end_if_armed(
-        &self,
-        domain: &DomainName,
-        relay: &RelayName,
-    ) {
-        self.delay_stop_if_armed(StopDelayPoint::RelayOwnerEnd(StopDelayPoint::relay(
-            domain, relay,
-        )))
         .await;
     }
 

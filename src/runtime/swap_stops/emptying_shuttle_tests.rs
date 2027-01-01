@@ -45,25 +45,24 @@ fn a_processor_is_empty_only_once_it_is_done_with_what_was_queued() {
         let mut nodes = test_event_relays(&["incoming", "result"]);
         nodes.push(test_junction("ends", "incoming", "result"));
         install_test_domain_execution(&runtime, &domain, nodes, DomainRoutingSnapshot::default());
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero!(1_usize));
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero!(1_usize));
         runtime.inner.relay_boundary_fanouts.insert(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, incoming.clone()),
             fanout.clone(),
         );
-        let mut input =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
         let owner = NodeUnitRef::new(
             NodeRef::new(ModelKind::Junction, named::<ModelName>("ends")),
             Unit::SINGLE,
         );
+        let mut input = fanout.register_reader(&owner.node, AckMode::Attached);
+        let services = test_services_of(fanout);
         let counters = runtime.unit_quiesce_counters(&domain, owner.clone());
-        let registered =
-            NodeQuiesceInputs::register(counters.clone(), vec![(incoming, input.backlog())]);
-        let publication = fanout
-            .consumers()
-            .runtime_consumer_broadcast_for_mode(AckMode::Attached);
-        publication
-            .broadcast(quiesce_test_batch())
+        let registered = NodeQuiesceInputs::register(
+            counters.clone(),
+            vec![(incoming.clone(), input.backlog())],
+        );
+        runtime
+            .ingest_stream_boundary_message(&domain, &incoming, &services, &quiesce_test_batch())
             .await
             .assured("the queue has room for one batch");
 
@@ -83,8 +82,8 @@ fn a_processor_is_empty_only_once_it_is_done_with_what_was_queued() {
         });
         // The second batch is in the queue before the swap begins to wait, as one is that left the
         // relay before the swap held it.
-        publication
-            .broadcast(quiesce_test_batch())
+        runtime
+            .ingest_stream_boundary_message(&domain, &incoming, &services, &quiesce_test_batch())
             .await
             .assured("the queue has room once the first batch is taken");
 

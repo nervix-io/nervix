@@ -4156,10 +4156,6 @@ pub(crate) struct RelayMetricsHandle {
 }
 
 impl RelayMetricsHandle {
-    pub(crate) fn from_recorders(inner: Arc<RelayMetricRecorders>) -> Self {
-        Self { inner }
-    }
-
     pub(crate) fn observe_batch(
         &self,
         messages: u64,
@@ -4405,6 +4401,14 @@ impl RuntimeMetrics {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "resolves and caches one relay or branch's retained metric series once per \
+                      ownership lifetime"
+        )
+    )]
     pub(crate) fn resolve_relay_metrics(
         &self,
         domain: &DomainName,
@@ -4691,6 +4695,14 @@ impl RuntimeMetrics {
 
     /// Withdraws one branch's per-branch relay series in O(1) when the relay owner retires that
     /// branch.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "retires one branch's relay metric series once when the partition ends the \
+                      branch"
+        )
+    )]
     pub(crate) fn remove_relay_branch(
         &self,
         domain: &DomainName,

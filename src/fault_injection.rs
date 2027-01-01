@@ -123,6 +123,7 @@ mod processor_flush;
 mod processor_forward;
 mod registry_view_build;
 mod relay_partition_fanout;
+mod relay_reads;
 mod relay_slicing;
 mod room_fill;
 mod run_admission_decision;
@@ -519,6 +520,9 @@ struct FaultInjectionState {
     /// The execution budgets each node's relay work charges, registered as the node joins its
     /// cluster so a scenario can fill its room at once.
     room_fill_executors: DashMap<ClusterNodeName, Executor, RandomState>,
+    /// The domains whose relays keep what they hold: from the emitters that read them, or from the
+    /// readers on other nodes. An emitter and a delivery wait for the end of the hold here.
+    held_relay_reads: watch::Sender<relay_reads::HeldRelayReads>,
     /// The owner pauses one buffered batch before it acquires a dispatch permit and loads routes.
     owner_relay_fanout_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// The owner of one unit of one relay pauses its first buffered batch the same way, while the
@@ -816,6 +820,7 @@ impl Default for FaultInjection {
                 health_round_holds: DashMap::default(),
                 room_fills: DashMap::default(),
                 room_fill_executors: DashMap::default(),
+                held_relay_reads: watch::channel(relay_reads::HeldRelayReads::default()).0,
                 owner_relay_fanout_pauses: DashMap::default(),
                 owner_relay_unit_fanout_pauses: DashMap::default(),
                 owner_relay_fanout_delays: DashMap::default(),
@@ -1796,6 +1801,24 @@ impl FaultInjection {
         );
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "one short lookup checks whether a scenario-owned remote dispatch pause is \
+                      armed",
+            key = "one test domain",
+            bound = "one keyed read; guard ends before return"
+        )
+    )]
+    pub(crate) fn has_remote_relay_dispatch_pause(&self, domain: &DomainName) -> bool {
+        let key = domain.as_str().to_ascii_lowercase();
+        let Some(entry) = self.inner.remote_relay_dispatch_pauses.get(&key) else {
+            return false;
+        };
+        !entry.one_shot || !entry.pause.claimed.load(Ordering::Acquire)
+    }
+
     pub async fn wait_for_remote_relay_dispatch_pause(&self, domain: &str) {
         let pause = self.remote_relay_dispatch_pause(&domain.to_ascii_lowercase());
         pause.wait_until_reached().await;
@@ -2654,6 +2677,16 @@ impl FaultInjection {
         pause.wait_until_released().await;
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a scenario-owned relay fanout pause records delivery once at fanout \
+                      completion",
+            key = "one test domain",
+            bound = "one keyed lookup; the guard drops before return"
+        )
+    )]
     pub(crate) fn mark_owner_relay_fanout_complete(&self, domain: &DomainName) {
         let key = domain.as_str().to_ascii_lowercase();
         if let Some(pause) = self.inner.owner_relay_fanout_pauses.get(&key) {

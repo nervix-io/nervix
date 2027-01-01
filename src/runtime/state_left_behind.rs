@@ -70,10 +70,13 @@ impl Runtime {
         for unit in state.confirming_units() {
             let tenure = if unit.node.kind == ModelKind::Relay {
                 let relay = RelayName::from(&unit.node.identifier);
-                execution
-                    .relay_owner_tasks
-                    .get(&RelayUnitRef::new(relay, unit.unit))
-                    .map(|owner| &owner.tenure)
+                if let Some(services) = execution.relay_services.get(&relay)
+                    && let Some(relay_unit) = services.unit(unit.unit)
+                {
+                    Some(relay_unit.tenure())
+                } else {
+                    None
+                }
             } else {
                 execution.node_tasks.get(unit).map(|task| &task.tenure)
             };

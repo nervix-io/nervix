@@ -25,7 +25,7 @@ mod parts;
 
 use parts::GeneratorParts;
 
-use super::{materialized_read::MaterializedGenerationReadCache, *};
+use super::{materialized_read::MaterializedGenerationReadCache, relay_sending::Sending, *};
 
 /// Every way a generator fails to start on this node, or its task fails to prepare or run one
 /// route for its branch. A failure to start reports its step beneath
@@ -448,6 +448,8 @@ pub(in crate::runtime) struct GeneratorRouteBranchTaskState {
     /// What the pending messages carry, in the node's line for generators' output, until the
     /// route flushes them or the state is dropped with them.
     held: Option<nervix_execution::HeldBytes>,
+    /// The part of the route's relay that this branch has, from the first flush on.
+    output: Option<PartUse>,
 }
 
 /// How a generator's task reports its output to the node's held memory, resolved when the task
@@ -575,14 +577,14 @@ pub(super) struct GeneratorFlushContext<'a> {
     pub(super) output_schema: &'a Arc<CompiledSchema>,
     pub(super) output_services: &'a Arc<RelayBoundaryServices>,
     pub(super) task_events: &'a RuntimeEvents,
-    /// The generator unit's executor, which a delivery of its output to another node reserves
-    /// through.
     pub(super) executor: &'a Executor,
 }
 
-/// Sends the rows one route buffered for one branch, or for unparametrized work.
+/// Sends the rows one route buffered for one branch, or for unparametrized work, into `output`, the
+/// part of the route's relay they belong to.
 pub(super) async fn flush_generator_rows(
     context: GeneratorFlushContext<'_>,
+    output: error_stack::Result<PartUse, RelayRefusal>,
     messages: Vec<RelayMessage>,
 ) {
     let GeneratorFlushContext {
@@ -611,17 +613,24 @@ pub(super) async fn flush_generator_rows(
     // The flushed batch stays the generator's output until a relay takes it.
     batch.claim_once(&held.pool);
     let _output = held.line.hold_shared(batch.held_bytes());
-    let admitted = match runtime
-        .ingest_stream_boundary_message(
-            domain,
-            output_relay,
-            output_services,
-            &batch,
-            executor,
-            OwnerEntry::Produced,
-        )
-        .await
-    {
+    let dispatched = match output {
+        Ok(part) => {
+            output_services
+                .send(Sending {
+                    runtime,
+                    domain,
+                    relay: output_relay,
+                    part: part.part(),
+                    batch: &batch,
+                    executor,
+                    producer: None,
+                    departure: None,
+                })
+                .await
+        }
+        Err(cause) => Err(RelayRejection::unplaced(&batch, cause)),
+    };
+    let admitted = match dispatched {
         Ok(()) => batch.acks.len(),
         Err(unadmitted) => {
             task_events.report_error(format!(
@@ -687,6 +696,7 @@ impl Runtime {
                     task_events: &self.inner.events,
                     executor,
                 },
+                branch.output_part(parts, route_index, &route.output_services),
                 pending,
             )
             .await;
@@ -1209,6 +1219,11 @@ impl Runtime {
                                                     task_events: &task_events,
                                                     executor: &task_executor,
                                                 },
+                                                branch.output_part(
+                                                    &parts,
+                                                    route_index,
+                                                    &route.output_services,
+                                                ),
                                                 pending,
                                             )
                                             .await;
@@ -1339,8 +1354,9 @@ impl Runtime {
                                     output_schema: &route.output_schema,
                                     output_services: &route.output_services,
                                     task_events: &task_events,
-                                    executor: &task_executor,
+                                    executor: &outside_quiesce,
                                 },
+                                branch.output_part(&parts, route_index, &route.output_services),
                                 pending,
                             )
                             .await;
@@ -1500,18 +1516,15 @@ mod tests {
         let relay = named("generated_rows");
         let tracker = runtime.domain_ack_root_tracker(&domain);
         let services = Arc::new(RelayBoundaryServices::new(
-            RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1)),
-            0,
-            0,
-            Vec::new(),
+            RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1)),
+            &RemoteRuntimeConsumers::default(),
             None,
             RelayPartitioning::Whole,
             tracker.clone(),
         ));
-        let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-        let owner = runtime
-            .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
-            .expect("the fixture relay owns one unit");
+        let mut consumer = services
+            .fanout
+            .register_reader(&test_reader("consumer"), AckMode::Attached);
         let schema = test_schema(&[("value", ParseAsType::I64)]);
         let flush_context = || GeneratorFlushContext {
             runtime: &runtime,
@@ -1537,7 +1550,7 @@ mod tests {
                 acks: refused,
             },
         ];
-        flush_generator_rows(flush_context(), messages).await;
+        flush_generator_rows(flush_context(), services.bind_part(&None, None), messages).await;
 
         let budget = Duration::from_secs(5);
         let delivered = nervix_primitives::time::timeout(budget, consumer.recv())
@@ -1575,12 +1588,7 @@ mod tests {
         );
         drop(delivered);
 
-        owner
-            .stop(TaskStopWait::Finish {
-                report_after: budget,
-            })
-            .await
-            .expect("the relay owner should stop");
+        services.fanout.end_execution(RelayEnd::Stopped);
 
         let (unadmitted, completion) = AckSet::tracked_root(tracker);
         let messages = vec![RelayMessage {
@@ -1588,12 +1596,12 @@ mod tests {
             record: test_runtime_row([("value".to_string(), RuntimeValue::I64(3))]),
             acks: unadmitted,
         }];
-        flush_generator_rows(flush_context(), messages).await;
+        flush_generator_rows(flush_context(), services.bind_part(&None, None), messages).await;
         assert_eq!(
             nervix_primitives::time::timeout(budget, completion.wait())
                 .await
                 .expect("the relay refusal must resolve the root"),
-            AckOutcome::NoAck("relay owner buffer is unavailable".to_string()),
+            AckOutcome::NoAck(RelayRefusal::ServiceLifetimeEnded.to_string()),
         );
         assert_eq!(
             runtime.local_domain_drain_status(&domain).outstanding_acks,
@@ -1926,21 +1934,17 @@ mod tests {
         let domain = domain("generator_departing_flush");
         install_unpaced_test_domain(&runtime, &domain);
         let generator = named("sampler");
-        let relay = named("samples");
+        let relay = named::<RelayName>("samples");
         let tracker = runtime.domain_ack_root_tracker(&domain);
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(4));
+        let mut consumer = fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
         let services = Arc::new(RelayBoundaryServices::new(
-            RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(4)),
-            0,
-            0,
-            Vec::new(),
+            fanout,
+            &RemoteRuntimeConsumers::default(),
             None,
             RelayPartitioning::Whole,
             tracker.clone(),
         ));
-        let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-        let owner = runtime
-            .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
-            .expect("the fixture relay owns one unit");
         let schema = test_schema(&[("value", ParseAsType::I64)]);
         let output = ProcessorOutput {
             relay: relay.clone(),
@@ -2146,12 +2150,5 @@ mod tests {
                 .is_err(),
             "the active branch's buffered row was not flushed early"
         );
-
-        owner
-            .stop(TaskStopWait::Finish {
-                report_after: budget,
-            })
-            .await
-            .expect("the relay owner should stop");
     }
 }

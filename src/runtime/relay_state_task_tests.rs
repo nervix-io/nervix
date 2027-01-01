@@ -132,12 +132,11 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
 
     let beta = string_branch_key("tenant", "beta");
     input
-        .broadcast(
+        .publish(
             RelayRecordBatch::single(schema, beta.clone(), relay_row(1, 1), AckSet::empty())
                 .expect("materialized batch should build"),
         )
-        .await
-        .expect("materialized batch should queue");
+        .await;
     // No unit of the previous count answers in this runtime, so the batch waits for the catalog
     // of the rows they hold, holding its work. It is the work of this unit, whose move waits for it.
     let counters = runtime.unit_quiesce_counters(
@@ -393,7 +392,7 @@ async fn assert_refused(completion: AckCompletion, reason: &str) {
 async fn hand_in(
     runtime: &Runtime,
     unit: &DomainNodeUnitRef,
-    input: &RelayBroadcast<RelayRecordBatch>,
+    input: &ReadersOnlyRelay,
     batch: RelayRecordBatch,
 ) {
     let counters = runtime.unit_quiesce_counters(
@@ -405,10 +404,7 @@ async fn hand_in(
         0,
         "nothing of an earlier batch holds up the unit's node"
     );
-    input
-        .broadcast(batch)
-        .await
-        .assured("the state task accepts the row");
+    input.publish(batch).await;
     timeout(Duration::from_secs(30), async {
         while counters.outstanding_work() == 0 {
             sleep(Duration::from_millis(5)).await;
@@ -423,7 +419,7 @@ struct ClaimantFixture {
     unit: DomainNodeUnitRef,
     transition: UnitPartitionTransition,
     task: RelayStateTask,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ReadersOnlyRelay,
     read: MaterializedRelayStateRead,
     schema: Arc<CompiledSchema>,
 }
@@ -535,7 +531,7 @@ async fn start_claimant(runtime: &Runtime) -> ClaimantFixture {
 
 struct HolderFixture {
     task: RelayStateTask,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ReadersOnlyRelay,
     read: MaterializedRelayStateRead,
     subject: PartitionClaimSubject,
     schema: Arc<CompiledSchema>,
@@ -611,7 +607,7 @@ fn inherited_tenant(name: &str) -> BranchKey {
 async fn bring_back(
     key: &BranchKey,
     schema: &Arc<CompiledSchema>,
-    input: &RelayBroadcast<RelayRecordBatch>,
+    input: &ReadersOnlyRelay,
     commands: &mpsc::Sender<RelayStateCommand>,
     read: &MaterializedRelayStateRead,
 ) {
@@ -622,10 +618,7 @@ async fn bring_back(
         AckSet::empty(),
     )
     .assured("the row builds");
-    input
-        .broadcast(batch)
-        .await
-        .assured("the state task takes the row");
+    input.publish(batch).await;
     // A newer row of a branch that already holds one announces nothing, so the test reads it. The
     // unit takes commands before records, and a location that it hears before the record settles
     // nothing for the record. So the unit is told again.
@@ -718,17 +711,14 @@ impl HolderFixture {
     }
 
     async fn submit_gamma(&self) {
-        self.input
-            .broadcast(gamma_batch(&self.schema))
-            .await
-            .assured("the state task accepts the sibling row");
+        self.input.publish(gamma_batch(&self.schema)).await;
     }
 }
 
 /// One unit of the relay `profiles` in the transition its state task is about to start in.
 struct PreparedUnit {
     spec: RelayStateTaskSpec,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ReadersOnlyRelay,
     read: MaterializedRelayStateRead,
     persistence: MaterializedRelayStatePersistence,
     schema: Arc<CompiledSchema>,
@@ -771,14 +761,14 @@ async fn prepare_unit(
             .await
             .assured("the unit retains the row it starts with");
     }
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
     let spec = RelayStateTaskSpec {
         relay,
         unit: transition.unit,
         partitioning: transition.current,
         state,
         parametrizer: Some(transition.parametrizer.clone()),
-        receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+        receiver: input.new_reader(),
         transition: Some(transition),
         parked_capacity: 2,
     };
@@ -1142,7 +1132,7 @@ struct MovingRows {
 /// One unit of the relay `profiles` whose state task runs.
 struct RunningUnit {
     read: MaterializedRelayStateRead,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ReadersOnlyRelay,
     schema: Arc<CompiledSchema>,
 }
 
@@ -1156,10 +1146,7 @@ impl RunningUnit {
             AckSet::empty(),
         )
         .assured("the next record builds");
-        self.input
-            .broadcast(batch)
-            .await
-            .assured("the unit takes the next record");
+        self.input.publish(batch).await;
     }
 
     fn holds(&self, tenant: &str) -> bool {
@@ -1625,7 +1612,7 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
         .take()
         .assured("the unit can update the relay rows");
     let read = state.read().clone();
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
     let task = runtime.spawn_relay_state_task(
         &domain,
         RelayStateTaskSpec {
@@ -1634,14 +1621,14 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
             partitioning: RelayPartitioning::Whole,
             state,
             parametrizer: Some(named("by_tenant")),
-            receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+            receiver: input.new_reader(),
             transition: None,
             parked_capacity: 2,
         },
     );
     for (key, value) in [(&acme, 1), (&beta, 2)] {
         input
-            .broadcast(
+            .publish(
                 RelayRecordBatch::single(
                     schema.clone(),
                     key.clone(),
@@ -1650,8 +1637,7 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
                 )
                 .assured("the row builds"),
             )
-            .await
-            .assured("the state task takes the row");
+            .await;
     }
     until_rows(&read, || {
         read.record(&acme).is_some() && read.record(&beta).is_some()

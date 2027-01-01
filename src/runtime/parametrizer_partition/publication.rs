@@ -15,7 +15,10 @@
 
 use std::future::Future;
 
-use super::{followers::FollowerNews, *};
+use super::{
+    followers::{FollowerNews, FollowerTellRefusal},
+    *,
+};
 
 /// What became of a table that this node read from the partition's owner by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,8 +265,9 @@ impl ParametrizerPartitionService {
     /// cut short no longer waits for the table it asked for, while this node may still be fetching
     /// it. By the time it arrives the owner may have brought this node further, and counts on that.
     /// The fetch starts over then, and fails if the owner has moved past the table it asked for.
-    /// What this node counts in the view by itself meanwhile is carried over. A view that this node
-    /// gave up meanwhile keeps the table it has.
+    /// What this node counts in the view by itself meanwhile is carried over, and the table takes
+    /// over any parts that joined or left a branch meanwhile. A view that this node gave up
+    /// meanwhile keeps the table it has.
     ///
     /// The table answers every question asked before the fetch began, and nobody is told of the
     /// table before that.
@@ -296,7 +300,7 @@ impl ParametrizerPartitionService {
         followed: &OwnersTable,
         former: &FormerViews,
     ) -> Option<HeldBranchTable> {
-        {
+        let step = {
             let Some(_updating) = self.view_updates.begin() else {
                 return Some(self.held_table());
             };
@@ -304,8 +308,9 @@ impl ParametrizerPartitionService {
             if current.heard != heard {
                 return None;
             }
-            self.store_view(current.following(followed, &self.counts(former)));
-        }
+            self.store_view(current.following(followed, &self.counts(former)))
+        };
+        step.tell_all_relay_parts();
         // Whoever the announcement wakes may go by the table at once.
         self.confirmation.owner_answered(question);
         self.repeat_finished_branches();
@@ -324,7 +329,7 @@ impl ParametrizerPartitionService {
         followed: OwnersTable,
         former: &FormerViews,
     ) -> OwnReading {
-        let taken = {
+        let step = {
             let Some(_updating) = self.view_updates.begin() else {
                 return OwnReading::GivenUp;
             };
@@ -334,7 +339,8 @@ impl ParametrizerPartitionService {
             }
             self.follow_table(&current, followed, former)
         };
-        if taken {
+        if let Some(step) = step {
+            step.tell_all_relay_parts();
             // Whoever the announcement wakes may go by the table at once.
             self.confirmation.table_read(question);
         }
@@ -376,15 +382,21 @@ impl FollowerNews for Runtime {
         &self,
         follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
+    ) -> Result<HeldBranchTable, FollowerTellRefusal> {
         let subject = subject_failure(news.subject());
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return Err(BranchExchangeRefusal::Operation(
+            return Err(FollowerTellRefusal::Operation(
                 RemoteOperationFailure::not_ready(subject),
             ));
         };
         match dispatcher.request(follower, news).await {
-            Ok(response) => response.result,
+            Ok(response) => response.result.map_err(FollowerTellRefusal::from),
+            Err(error)
+                if nervix_interconnect::RetryEnd::of(&error)
+                    == Some(nervix_interconnect::RetryEnd::MemberLeft) =>
+            {
+                Err(FollowerTellRefusal::LeftCluster)
+            }
             Err(error) => match error.current_context() {
                 // A restarting peer opens its interconnect before initial parameter discovery and
                 // handler registration, so it runs no graph yet and holds no stale branch view.
@@ -394,19 +406,19 @@ impl FollowerNews for Runtime {
                 nervix_interconnect::RequestError::RemoteRejected {
                     failure: nervix_interconnect::RemoteRequestFailure::HandlerNotRegistered,
                     ..
-                } => Err(BranchExchangeRefusal::RunsNoGraph),
+                } => Err(FollowerTellRefusal::RunsNoGraph),
                 nervix_interconnect::RequestError::TargetLeft { .. }
                 | nervix_interconnect::RequestError::ShuttingDown { .. } => Err(
-                    BranchExchangeRefusal::Operation(RemoteOperationFailure::unavailable(subject)),
+                    FollowerTellRefusal::Operation(RemoteOperationFailure::unavailable(subject)),
                 ),
                 nervix_interconnect::RequestError::RemoteRejected { failure, .. }
                     if failure.later_send_may_avoid() =>
                 {
-                    Err(BranchExchangeRefusal::Operation(
+                    Err(FollowerTellRefusal::Operation(
                         RemoteOperationFailure::not_ready(subject),
                     ))
                 }
-                _ => Err(BranchExchangeRefusal::Operation(
+                _ => Err(FollowerTellRefusal::Operation(
                     RemoteOperationFailure::failed(subject, format!("{error:#}")),
                 )),
             },

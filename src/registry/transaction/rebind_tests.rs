@@ -304,7 +304,7 @@ fn rebind_rejects_a_version_that_has_not_completed() {
 
 #[test]
 fn a_tls_rebinding_refreshes_the_https_listener_without_pausing_a_running_domain() {
-    let domain = named("default");
+    let domain: DomainName = named("default");
     let node = ClusterNodeName::parse("node-a")
         .assured("the scheduler fixture node is an identifier-shaped literal");
     let mut snapshot = scheduled_snapshot(DomainStatus::Running, [stored_tls_vhost("api", 1)]);
@@ -368,7 +368,7 @@ fn a_tls_rebinding_refreshes_the_https_listener_without_pausing_a_running_domain
 /// names the reset over that whole branch and the batch pauses the processor to activate it.
 #[test]
 fn a_wasm_rebinding_reports_a_guest_state_reset_over_every_branch() {
-    let domain = named("default");
+    let domain: DomainName = named("default");
     let node = ClusterNodeName::parse("node-a")
         .assured("the scheduler fixture node is an identifier-shaped literal");
     let mut snapshot = scheduled_snapshot(
@@ -499,4 +499,153 @@ fn a_wasm_rebinding_to_the_bound_version_reports_no_guest_state_reset() {
         .planned();
     assert_eq!(planned.pause.level(), QuiesceLevel::Dynamic);
     assert!(planned.effects.state_resets.is_empty());
+}
+
+#[test]
+fn a_client_mount_rebinding_is_dynamic_for_emitters_and_pauses_domain_for_ingestors() {
+    use nervix_models::{
+        ClientConfig, ClientConfigEntry, ClientResourceMount, CreateClientHttp, Model,
+    };
+
+    let domain: DomainName = named("default");
+    let node = ClusterNodeName::parse("node-a")
+        .assured("the scheduler fixture node is an identifier-shaped literal");
+    let client = Model::ClientHttp(CreateClientHttp {
+        labels: Default::default(),
+        name: named("api"),
+        max_requests: None,
+        mount: Some(ClientResourceMount {
+            resource: named("api_auth"),
+            version: 1,
+        }),
+        config: ClientConfig::from(vec![
+            ClientConfigEntry {
+                key: "endpoint".to_string(),
+                value: "https://api.example".to_string(),
+            },
+            ClientConfigEntry {
+                key: "timeout_ms".to_string(),
+                value: "5000".to_string(),
+            },
+        ]),
+    });
+
+    let plan_for = |models: Vec<Model>| {
+        let mut snapshot = scheduled_snapshot(DomainStatus::Running, models);
+        snapshot
+            .resources
+            .insert(named("api_auth"), nervix_models::EntityLabels::default());
+        snapshot.resource_uploads = fixture_uploads(
+            "api_auth",
+            &[
+                (1, FixtureUploadOutcome::Completed),
+                (2, FixtureUploadOutcome::Completed),
+            ],
+        );
+        let domain = domain.clone();
+        let node = node.clone();
+        Registry::plan_transaction(
+            snapshot,
+            &[Statement::RebindResource(RebindResource {
+                resource: named("api_auth"),
+                version: RequestedResourceVersion::Number(2),
+                selection: RebindResourceSelection::Members(RebindResourceMembers::new(
+                    node_ref(ModelKind::Client, "api"),
+                    std::iter::empty(),
+                )),
+            })],
+            0,
+            false,
+            move |graph, _current, _attribution| {
+                Ok(TransactionScheduleDecision {
+                    schedule: graph.map(|graph| {
+                        graph
+                            .schedule_for_domain(
+                                &domain,
+                                std::slice::from_ref(&node),
+                                0,
+                                None,
+                                &crate::registry::uniform_records(std::slice::from_ref(&node)),
+                            )
+                            .assured("the fixture topology resolves")
+                    }),
+                    ownership_moves: CanonicalImpactSet::default(),
+                    depends_on: ChangeDependencies::default(),
+                })
+            },
+        )
+        .assured("rebinding a client resource mount plans cleanly")
+    };
+
+    let emitter_only_plan = plan_for(vec![client.clone()]);
+    let emitter_only_planned = emitter_only_plan
+        .first_step()
+        .verified("the rebind forms one model run")
+        .impact
+        .planned();
+    assert_eq!(emitter_only_planned.pause, PauseRequirement::NoPause);
+    assert_eq!(emitter_only_planned.pause.level(), QuiesceLevel::Dynamic);
+    assert!(emitter_only_planned.effects.rebuilds.is_empty());
+    assert!(emitter_only_planned.effects.force_flushes.is_empty());
+
+    let ingestor = Model::Ingestor(nervix_models::CreateIngestor {
+        labels: Default::default(),
+        memory_request: None,
+        name: named("poller"),
+        output_routes: crate::registry::test_fixtures::with_inherit_all(
+            nervix_models::ProcessorOutputs::new(vec![nervix_models::ProcessorOutput {
+                relay: named("raw_events"),
+                construction: nervix_models::RouteConstruction::default(),
+                flush_policy: Some(nervix_models::FlushPolicy::Immediate),
+                error_arms: nervix_models::ErrorArms::NONE,
+                parametrization: Some(nervix_models::RouteParametrization::Unparametrized),
+            }]),
+        ),
+        input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
+            source: nervix_models::IngestorEntity::Http(nervix_models::HttpIngestor::Request(
+                nervix_models::HttpRequestIngestor {
+                    client: named("api"),
+                    method: "GET".to_string(),
+                    headers: Vec::new(),
+                    max_body_size: None,
+                    responses: nervix_models::HttpResponseRules {
+                        body: None,
+                        arms: vec![nervix_models::HttpResponseArm {
+                            statuses: vec![nervix_models::HttpStatusPattern::Hundred(2)],
+                            condition: None,
+                            outcome: nervix_models::HttpResponseOutcome::Ok,
+                        }],
+                        any: nervix_models::HttpResponseOutcome::Retry,
+                    },
+                    every: nervix_models::DomainClockPeriod::from_nanos(nonzero_ext::nonzero!(
+                        1_000_000_000u64
+                    )),
+                    mode: nervix_models::HttpRequestIngestMode::NoAck,
+                    quiesce: nervix_models::IngestQuiesceMode::Suspend,
+                },
+            )),
+            codec: named("events_codec"),
+        }),
+        timestamp_source: None,
+        error_arms: nervix_models::ErrorArms::NONE,
+        filter_where: None,
+    });
+    let with_ingestor_models = vec![
+        client,
+        schema("events"),
+        crate::registry::test_fixtures::wire_schema("event_wire"),
+        crate::registry::test_fixtures::codec("events_codec", "events"),
+        crate::registry::test_fixtures::relay("raw_events", "events"),
+        ingestor,
+    ];
+    let with_ingestor_plan = plan_for(with_ingestor_models);
+    let with_ingestor_planned = with_ingestor_plan
+        .first_step()
+        .verified("the rebind forms one model run")
+        .impact
+        .planned();
+    assert_eq!(
+        with_ingestor_planned.pause.level(),
+        QuiesceLevel::DomainPause
+    );
 }

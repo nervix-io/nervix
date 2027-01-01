@@ -178,6 +178,11 @@ async fn a_batch_its_receiver_will_not_read_about_is_refused_early_and_leaves_it
             ),
             "the receiver's own reason reaches the sender, not {refusal:?}"
         );
+        assert_eq!(
+            progress.undecided_run(),
+            None,
+            "the receiver holds nothing of it"
+        );
     }
     assert!(!RelayGrantRefusal::RowDescriptions.is_capacity());
     for (transport, direction) in [

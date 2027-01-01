@@ -78,11 +78,15 @@ impl BranchExecutionRuntime {
     /// individual removal inspects only that key in O(1), while a rescan (after a partition
     /// replacement, whole-table install, or ring wrap) reconciles all retained branches in one
     /// linear pass.
+    ///
+    /// `lanes` is only read. Borrowing it mutably keeps the supervisor's task sendable: the
+    /// dispatches in hand can move between threads, but no two threads can share them.
     pub(super) async fn handle_entrypoint_branch_table_change(
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
         instances: &mut EntrypointBranches,
+        lanes: &mut BranchDispatchLanes,
         change: super::super::parametrizer_partition::ParametrizerBranchChange,
     ) {
         match change {
@@ -92,30 +96,35 @@ impl BranchExecutionRuntime {
                     domain,
                     template,
                     instances,
+                    lanes,
                     &branch_key,
                 )
                 .await;
             }
             super::super::parametrizer_partition::ParametrizerBranchChange::Rescan => {
-                Self::remove_branches_absent_from_owner(runtime, domain, template, instances).await;
+                Self::remove_branches_absent_from_owner(
+                    runtime, domain, template, instances, lanes,
+                )
+                .await;
             }
         }
     }
 
     /// Ends one branch when its partition's owner no longer holds it in the lifetime this entry
-    /// point runs, unless a dispatch still delivers it.
+    /// point runs, unless a dispatch in `lanes` still delivers it.
     async fn remove_branch_if_absent_from_owner(
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
         instances: &mut EntrypointBranches,
+        lanes: &mut BranchDispatchLanes,
         branch_key: &BranchKey,
     ) {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
         };
         let key = Some(branch_key.clone());
-        if instances.get(&key).is_some_and(|state| !state.delivers())
+        if !lanes.active.contains(&key)
             && Self::absent_from_owner(runtime, domain, parametrizer, instances, &key)
         {
             Self::end_branch(instances, &key).await;
@@ -124,25 +133,25 @@ impl BranchExecutionRuntime {
 
     /// Ends every branch whose partition's owner no longer holds it in the lifetime this entry
     /// point runs, as the parametrizer's limit, its TTL or a claim retires it, unless a dispatch
-    /// still delivers it. Ending a branch whose delivery is in hand would refuse that batch and
-    /// the batches queued behind it, and an acknowledging source would send them all again. Such a
-    /// branch ends when its last dispatch completes (`finish_dispatch`), or a batch for its key
-    /// replaces it then.
+    /// in `lanes` still delivers it. Ending a branch whose delivery is in hand would refuse that
+    /// batch and the batches queued behind it, and an acknowledging source would send them all
+    /// again. Such a branch ends when its last dispatch completes (`finish_dispatch`), or a batch
+    /// for its key replaces it then.
     pub(super) async fn remove_branches_absent_from_owner(
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
         instances: &mut EntrypointBranches,
+        lanes: &mut BranchDispatchLanes,
     ) {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
         };
-        let removed = instances.remove_matching_states(|key, incarnation, state| {
+        let removed = instances.remove_matching_states(|key, incarnation, _| {
             let Some(branch_key) = key.as_ref() else {
                 return false;
             };
-            // A draining branch still delivers what it has in motion.
-            !state.delivers()
+            !lanes.active.contains(key)
                 && runtime
                     .kept_branch_incarnation(domain, parametrizer, branch_key)
                     .is_ok_and(|owner| owner != Some(incarnation))

@@ -158,7 +158,8 @@ impl ClaimedLifecycle {
         self.claimed.is_some()
     }
 
-    /// Whether nothing waits any more once the lifecycle of `revision` is stored.
+    /// Whether `revision` covers every lifecycle revision that claims and forgets currently wait
+    /// for.
     pub(super) fn is_covered_by(&self, revision: u64) -> bool {
         self.stored.are_covered_by(revision)
     }

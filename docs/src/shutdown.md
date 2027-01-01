@@ -1816,40 +1816,49 @@ for a peer that has stopped. It then stops every domain's ingestors, and after t
 domain's execution to stop at the same moment, so no domain runs on, taking in what other nodes send
 it, while another one ends. Before it publishes the stops, it gives every emitter the deadline by
 which the emitter finishes its emitter once the stop ends its task: the domain drain timeout from
-the moment the teardown of the executions began, the same for every domain. It publishes each
-domain's stop to its processors, emitters, generators, reingestors, and the placement tasks that
-replicate state at once. It then waits for one domain at a time, and for the domain's tasks kind by
-kind: relay owners and materialized relay state, each of which is told to stop when its turn comes,
-then processors, emitters, generators, reingestors with their routes, and the placement tasks that
-replicate state. No task has a stop limit of its own: each is waited for until it has finished the
-work in its hands and ended, and one still stopping after the node's `--runtime-stop-report-after`
-is reported once at `warn`, as `stopping task is still finishing the work it holds; waiting for it`
-with the domain, the task's kind and its name, or with the relay owner, relay state or processor
-branch wording for those tasks, and waited for further. Here, in terminal teardown, the node's
-termination limits that wait: a task still running once the shutdown timeout has passed is ended at
-once and reported, as [Saving What The Node Holds](#saving-what-the-node-holds) describes for an
-execution no save stopped. An emitter finishes its emitter by the deadline its domain's stop gave
-it, so its own wait ends there, and the node's termination limits that wait too. Once the domain's
-tasks have ended, its stop tells the checkpoint writer of each placement's state to make its last
-write, and waits for those writes and for the last write of each of its deduplicator, window,
-stateful inferencer, reorderer, correlator and WASM processor branches, which a branch ended at once
-left to its snapshot task, before teardown moves to the next domain.
+the moment the teardown of the executions began, the same for every domain. The domain's relays then
+take nothing more on this node. What they took goes on to their readers, here and on other nodes,
+and a batch sent into one of them from then on is refused, so its source presents it again. The
+teardown publishes each domain's stop to its processors, emitters, generators, reingestors, and the
+placement tasks that replicate state at once. It waits for one domain at a time, and for the
+domain's tasks kind by kind: materialized relay state, each unit of which is told to stop when its
+turn comes, then processors, emitters, generators, reingestors with their routes, the placement
+tasks that replicate state, and last the batches a relay still delivers to its readers on other
+nodes. A task that reads a relay takes everything the relay holds for it at that moment before it
+ends, so the state of a materialized relay has every record the relay took. What reaches a reader
+after it looked for the last time is refused too, so no task waits for a relay that nobody reads any
+more. No task has a stop limit of its own: each is waited for until it has finished the work in its
+hands and ended, and one still stopping after the node's `--runtime-stop-report-after` is reported
+once at `warn`, as `stopping task is still finishing the work it holds; waiting for it` with the
+domain, the task's kind and its name, or with the relay state, relay delivery or processor branch
+wording for those, and waited for further. Here, in terminal teardown, the node's termination limits
+that wait: a task still running once the shutdown timeout has passed is ended at once and reported,
+as [Saving What The Node Holds](#saving-what-the-node-holds) describes for an execution no save
+stopped. An emitter finishes its emitter by the deadline its domain's stop gave it, so its own wait
+ends there, and the node's termination limits that wait too. Once the domain's tasks have ended, its
+stop tells the checkpoint writer of each placement's state to make its last write, and waits for
+those writes and for the last write of each of its deduplicator, window, stateful inferencer,
+reorderer, correlator and WASM processor branches, which a branch ended at once left to its snapshot
+task, before teardown moves to the next domain.
 
-The routes of an ingestor or a reingestor that divide rows into branches have no limit of their
-own either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
+The routes of an ingestor or a reingestor that divide rows into branches have no limit of their own
+either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
 other tasks, and a reingestor's routes once the reingestor's own tasks have ended. A route that
-waits for the owner of a branch's partition takes no more input, which holds up the tasks that feed
-it, so the stop tells every route how it ends before it waits for those tasks. Each route takes
-the input it was handed, waits for every branch's delivery in hand and every one queued behind it,
-writes its final branch snapshot and removes its branches, however long those deliveries wait. A
-delivery that waits on a peer ends at that peer's request deadline, or when failure detection judges
-the peer gone. An enforced stop ends the routes at once instead: the delivery of every branch ends,
-every batch a route still holds is refused with a reason, and the route still writes its final
-branch snapshot and removes its branches. A delivery whose batch had already reached its receiver
-asks that receiver first whether it admitted the batch, and the receiver's answer is the batch's
-outcome. A receiver that has stopped never answers, so such a delivery ends once failure detection
-judges the receiver gone, as [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines)
-describes, and reports the batch's outcome as indeterminate.
+waits for the owner of a branch's partition, or for the relay to take the batch in its hand, takes
+no more input, which holds up the tasks that feed it, so the stop tells every route how it ends
+before it waits for those tasks. Each route takes the input it was handed, one batch after the
+other, waits until every batch of it is delivered, writes its final branch snapshot and removes its
+branches, however long those deliveries wait. A delivery that waits on a peer ends at that peer's
+request deadline, or when failure detection judges the peer gone. An enforced stop ends the routes
+at once instead. From its announcement on a route holds nothing back and refuses every batch that
+would wait behind one of its branch, so the tasks that feed it end. Then the delivery of every
+branch ends, every batch the route still holds is refused with a reason, and the route still writes
+its final branch snapshot and removes its branches. A delivery whose batch had already reached its
+receiver asks that receiver first whether it admitted the batch, and the receiver's answer is the
+batch's outcome. A receiver that has stopped never answers, so such a delivery ends once failure
+detection judges the receiver gone, as [Liveness And
+Deadlines](./interconnect.md#liveness-and-deadlines) describes, and reports the batch's outcome as
+indeterminate.
 
 ### A Domain's Stop
 
@@ -2031,34 +2040,34 @@ itself just before it releases it, because the storage engine's own synchronizat
 reports a failure only as the log line `Flush error on drop`: a synchronization that fails there
 stops the node with a local database failure that names the close.
 
-The interconnect rejects new admission, cancels pool and operation waiters, and retires the pool
-and peer protocol owners. An ending peer owner cancels unadmitted records and releases item and
+The interconnect rejects new admission, cancels pool and operation waiters, and retires the pool and
+peer protocol owners. An ending peer owner cancels unadmitted records and releases item and
 terminal-outcome permits even if the runtime retains an intake already admitted; that intake's
 verdict remains admitted. A batch the runtime holds back until its relay is instantiated on the node
-is unadmitted, so that cancellation ends its hold, and so does the end of the relay intake lane
-when the node stops; it is never admitted afterwards. The relay intake ends with the background
-tasks, before the interconnect. Until the interconnect stops, the node refuses every new relay grant
-for capacity instead of taking a batch that nothing would admit, so its peers hold their batches
-back, as [Held Deliveries](./interconnect.md#held-deliveries) describes, and a node that returns
-before membership removes it takes them as a new run. Decoded metadata stays charged while a
-borrower keeps it. Runtime
-teardown cancels and joins its charged ACK watcher tasks, closes delivery and admission routing
-queues, and negatively resolves remaining volatile correlations exactly once. The once-a-second
-acknowledgement sweep is one of the joined tasks. A sweep is synchronous, so its task cannot observe the
-cancellation while one runs, and a sweep that overran the second between sweeps finds the next tick
-already due, which does not suspend the task. The task therefore returns to its executor after every
-sweep and observes the cancellation there, whatever the sweep took, so the join waits for the sweep
-in progress and for no other. The receiver-side acknowledgement watchers the same join waits for
-have no cadence that can fall behind: each of their steps takes one row's progress and awaits its
-delivery to the forwarding node, so they return to the executor within their cooperative budget. A
-sweep, like the resolution that follows, visits only the correlation positions the node's deliveries
-and admissions have claimed, never its fixed capacity, which is what keeps it inside that second. No
-ACK owner state is stored for restart. The interconnect also retires the pool
-connections the node opened, giving their leased streams up to the task grace period,
-`--shutdown-task-grace-period`, before closing whatever remains. Connections that peers opened to the node close at once, together with the handlers still
-serving their streams, so a peer's request the node has not answered fails instead of completing.
-A forced ending skips this entirely, so peers observe the connections ending exactly as they do
-when a process crashes.
+is unadmitted, so that cancellation ends its hold, and so does the end of the relay intake lane when
+the node stops; it is never admitted afterwards. The relay intake ends with the background tasks,
+before the interconnect. Until the interconnect stops, the node refuses every new relay grant for
+capacity instead of taking a batch that nothing would admit, so its peers hold their batches back,
+as [Held Deliveries](./interconnect.md#held-deliveries) describes, and a node that returns before
+membership removes it takes them as a new run. Decoded metadata stays charged while a borrower keeps
+it. Runtime teardown cancels and joins its charged ACK watcher tasks, seals the delivery and
+admission positions and ends the waits for one, and negatively resolves remaining volatile
+correlations exactly once. The once-a-second acknowledgement sweep is one of the joined tasks. A
+sweep is synchronous, so its task cannot observe the cancellation while one runs, and a sweep that
+overran the second between sweeps finds the next tick already due, which does not suspend the task.
+The task therefore returns to its executor after every sweep and observes the cancellation there,
+whatever the sweep took, so the join waits for the sweep in progress and for no other. The
+receiver-side acknowledgement watchers the same join waits for have no cadence that can fall behind:
+each of their steps takes one row's progress and awaits its delivery to the forwarding node, so they
+return to the executor within their cooperative budget. A sweep, like the resolution that follows,
+visits only the correlation positions the node's deliveries and admissions have claimed, never its
+fixed capacity, which is what keeps it inside that second. No ACK owner state is stored for restart.
+The interconnect also retires the pool connections the node opened, giving their leased streams up
+to the task grace period, `--shutdown-task-grace-period`, before closing whatever remains.
+Connections that peers opened to the node close at once, together with the handlers still serving
+their streams, so a peer's request the node has not answered fails instead of completing. A forced
+ending skips this entirely, so peers observe the connections ending exactly as they do when a
+process crashes.
 
 Runtime teardown stops a Kafka ingestor's instances like any other ingestor's, and a Kafka emitter
 like any other emitter, and each stopped instance hands its consumer, and each emitter its producer,
@@ -2918,20 +2927,23 @@ and `interaction_stopped` when its relay interaction ended without either:
 transient error and an error event.
 
 Runtime teardown records, once at `warn`, every domain task still stopping after the node's
-`--runtime-stop-report-after`, and goes on waiting for it:
-`stopping task is still finishing the work it holds; waiting for it` carries the `domain`, the
-task's entity as `ingestor`, its `task_kind` (`scheduled node`, `scheduled emitter`, `generator`,
-`reingestor`, `scheduled node placement` or `domain execution`) and the time `waited`, and a relay's
-owner and state tasks and a processor's branch tasks record the same wording for their kind. The
-generators and the reingestors of a domain still stopping at the threshold are recorded at the
-same moment, one record for each. A task terminal teardown ends because the limit of the node's
-termination passed while it was still finishing its work is recorded once at `warn`:
-`stopping task was still finishing the work it holds when the limit of its stop passed; ending it`
-carries the same `domain`, `ingestor` and `task_kind`, an ingestor's source recording the
-`task_kind` `ingestor`. `relay owner task did not stop cleanly` and
-`relay state task did not stop cleanly` carry the `domain`, the `relay` and the `reason` of a relay
-task that failed as it ended, or that the limit ended, whose reason then says it
-`was still finishing the work it holds when the limit of its stop passed, and was ended`.
+`--runtime-stop-report-after`, and goes on waiting for it: `stopping task is still finishing the
+work it holds; waiting for it` carries the `domain`, the task's entity as `ingestor`, its
+`task_kind` (`scheduled node`, `scheduled emitter`, `generator`, `reingestor`, `scheduled node
+placement` or `domain execution`) and the time `waited`, and a relay's state tasks and a processor's
+branch tasks record the same wording for their kind. The generators and the reingestors of a domain
+still stopping at the threshold are recorded at the same moment, one record for each. A relay with a
+batch still on its way to a reader on another node records `a stopping relay still delivers batches
+to readers on other nodes; waiting for them` with the `domain`, the `relay` and the time `waited`. A
+task terminal teardown ends because the limit of the node's termination passed while it was still
+finishing its work is recorded once at `warn`: `stopping task was still finishing the work it holds
+when the limit of its stop passed; ending it` carries the same `domain`, `ingestor` and `task_kind`,
+an ingestor's source recording the `task_kind` `ingestor`. `relay state task did not stop cleanly`
+carries the `domain`, the `relay`, the `unit` and the `reason` of a relay state task that was
+cancelled or that the limit ended, whose reason then says it `was still finishing the work it holds
+when the limit of its stop passed, and was ended`. For the batches a relay still delivered then, `a
+stopping relay still delivered batches to readers on other nodes when the limit of its stop passed`
+carries the `domain` and the `relay`.
 
 Existing metric families move during shutdown without naming it. Interconnect stream resets count
 `reason="shutdown"`. The ingestor quiesce families change as intake stops, but they carry no cause

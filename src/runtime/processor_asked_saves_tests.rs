@@ -53,9 +53,11 @@ struct TwoWindows {
     runtime: Runtime,
     domain: DomainName,
     branches: TwoBranches,
+    partition: crate::runtime::parametrizer_partition::TestBranchPartition,
+    seeded: nervix_primitives::sync::atomic::AtomicBool,
     /// Fails a write of the server's store when a test asks for it.
     failures: StdArc<RecordedFailures>,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ProcessorFeed,
     _directory: tempfile::TempDir,
 }
 
@@ -121,13 +123,24 @@ impl TwoWindows {
             ModelKind::WindowProcessor,
             fixture.processor.clone(),
         );
+        let branches = TwoBranches::new();
+        let partition = runtime.install_test_branch_partition(
+            &domain,
+            &named("by_tenant"),
+            fixture.template.owner.unit,
+            named("node-1"),
+            [],
+        );
+        let input = fixture.feed(&runtime, &domain);
         Self {
             fixture,
             runtime,
             domain,
-            branches: TwoBranches::new(),
+            branches,
+            partition,
+            seeded: nervix_primitives::sync::atomic::AtomicBool::new(false),
             failures,
-            input: RelayBroadcast::with_capacity(nonzero_capacity(4)),
+            input,
             _directory: directory,
         }
     }
@@ -135,6 +148,18 @@ impl TwoWindows {
     /// Leaves in the store what an earlier run of the unit left there: its list, numbered [`LIST`],
     /// and the window each branch has open.
     async fn leave_branches(&self) {
+        self.seeded
+            .store(true, nervix_primitives::sync::atomic::Ordering::Relaxed);
+        self.partition.replace(
+            1,
+            [
+                (
+                    self.branches.alpha.clone().expect("alpha key is present"),
+                    3,
+                ),
+                (self.branches.beta.clone().expect("beta key is present"), 4),
+            ],
+        );
         self.branches
             .store(&self.fixture, &self.runtime, &self.domain)
             .await;
@@ -149,13 +174,27 @@ impl TwoWindows {
     /// Hands the unit one row for each branch, and waits until each window confirmed its row, which
     /// it does as it takes the row in.
     async fn take(&self, alpha: i64, beta: i64) {
+        if !self
+            .seeded
+            .swap(true, nervix_primitives::sync::atomic::Ordering::Relaxed)
+        {
+            self.partition.replace(
+                1,
+                [
+                    (
+                        self.branches.alpha.clone().expect("alpha key is present"),
+                        1,
+                    ),
+                    (self.branches.beta.clone().expect("beta key is present"), 1),
+                ],
+            );
+        }
         let mut confirmations = Vec::with_capacity(2);
         for (branch, latency) in [(&self.branches.alpha, alpha), (&self.branches.beta, beta)] {
             let (acks, confirmed) = AckSet::root();
             self.input
-                .broadcast(self.fixture.input_batch(branch, latency, acks))
-                .await
-                .expect("the row queues");
+                .publish(self.fixture.input_batch(branch, latency, acks))
+                .await;
             confirmations.push(confirmed);
         }
         for confirmed in confirmations {
@@ -461,8 +500,8 @@ async fn a_sync_waits_until_the_unit_has_brought_its_branches_back() {
 #[nervix_primitives::test]
 async fn a_window_that_closes_by_time_says_so_before_its_result_leaves() {
     let executor = single_worker_executor();
-    let unit = TwoWindows::of(closing_by_time(), executor.clone());
-    let output = unit.fixture.start_output(&unit.runtime, &unit.domain);
+    let mut unit = TwoWindows::of(closing_by_time(), executor.clone());
+    let _output = unit.fixture.build_output(&unit.runtime, &unit.domain);
     unit.leave_branches().await;
     let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let processor = unit.start();
@@ -490,10 +529,6 @@ async fn a_window_that_closes_by_time_says_so_before_its_result_leaves() {
         "the store holds each window without the rows whose result has left"
     );
     processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture's output relay owner stops");
 }
 
 /// A unit that ends before it has brought its branches back cannot answer for them. The sync hears

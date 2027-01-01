@@ -686,10 +686,10 @@ schedule the domain runs:
   it stops its parts. A relay belongs to the stage after the last one in which something still
   delivers into it. That is a part an earlier stage stops, and also a node the swap leaves in place,
   which goes on handing on the rows it took from a relay of an earlier stage.
-- When the owner of a relay leaves the node with the swap, it ends in the stage that holds the
-  relay, before any part of that stage stops. It first hands on what its buffer holds, and with it
-  what a part of an earlier stage delivered last. Every reader of the relay here still runs then. A
-  relay whose partition count changes ends every owner it has here in the same way.
+- When the owner of a relay leaves the node with the swap, the stage holds the relay before any
+  part of that stage stops so what its parts hold is handed on, including what a part of an earlier
+  stage delivered last, while every reader of the relay here still runs. A relay whose partition
+  count changes drains its previous parts here in the same way.
 - A stage stops the reingestors the swap replaces or moves that read its relays, and the processors
   and emitters among them whose rows can reach a relay the swap holds. Such a part takes the input
   it already received and delivers what it holds, through its routes, through every error arm that
@@ -727,6 +727,12 @@ last branch snapshot it writes is the one its replacement reads. An ingestor who
 changes stops under the identity installed before the swap, since a unit the new layout removes has
 none afterwards.
 
+Until the swap installs its routes, a part that stops still follows the graph before it. On a node
+that catches up on a change it had missed, a relay's former owner may already run the newer graph
+and give a batch back. Such a batch waits for this node's next route only while no stop of the
+installation waits for work in hand; otherwise its rows fail ([Cancellation And Branch
+Changes](interconnect.md#cancellation-and-branch-changes)).
+
 The force flush of an entity swap covers the domain's full current execution graph, as engaging any
 entity gate does ([Transaction Quiescence](transaction-quiescence.md)), on every node that applies
 the swap, including a node whose own units the change leaves in place. A failover or forced
@@ -762,8 +768,8 @@ queues the rollback stops:
   never fails the swap: an ingestor's own step fails a committed change only while an MQTT
   replacement prepares or retires a broker session, as described below, so its units start again
   when another part of the change fails;
-- a relay gets back its previous partition count's services and every owner task the swap ended,
-  and a rebound or materialized node its previous placement and state tasks;
+- a relay gets back its previous partition count's services and owners, and a rebound or
+  materialized node its previous placement and state tasks;
 - every consumer registration a previous task had is restored, and the state identities and relay
   capacities the swap staged are discarded, so the domain keeps what it last published.
 
@@ -829,60 +835,58 @@ own, and no limit covers a whole handover. A plan is complete even for a narrow 
 rather than reconstructing one from live tasks.
 
 The swap sequence fences delivery before stopping an owner, prepares new local placement and
-programs, replaces relay owner and remote-consumer edges, and publishes the routing snapshot
-before waking materialized-state waiters. An owner that still executes locally across a placement
-change keeps its task; a moved owner rebinds only its affected runtime and state placement. A
-partition a node keeps owning keeps its owner task, while its relay-state task restarts around the
-rebinding with the originator the new assignment issued, as
-[Materialized relay entries](data-plane-concurrency.md#materialized-relay-entries) describes. A
-reassignment rebinds the replicated state of every node it names. Rebinding an ingestor's domain
-offsets hands the unit that keeps running on them the originator the new binding issues, inside the
-critical section that supersedes the one the unit held, so a commit the rebinding overtook is
-recorded under its successor. A change that only replaces a replica of those offsets therefore never
-refuses the unit's commits, and neither does one that fails afterwards: the restore of the previous
-placement rebinds them the same way. A unit the schedule stopped keeps the originator it last held,
-which every later binding refuses. An ingestor whose instance layout
-changes, such as an `INSTANCES` alteration of a domain-offset Kafka ingestor, retires the placement
-tasks of every unit it had, those a shrink removes included, and rebinds every unit it has, those
-whose owner stays included: the planned handoff captured each unit's offsets, and only a new binding
-issues their originator again, so every unit reads under the new layout with authority over its
-offsets.
+programs, replaces relay owner and remote-consumer edges, and publishes the routing snapshot before
+waking materialized-state waiters. An owner that still executes locally across a placement change
+keeps its task; a moved owner rebinds only its affected runtime and state placement. A relay
+partition that a node keeps owning keeps the batches its branches hold, while its relay-state task
+restarts around the rebinding with the originator the new assignment issued, as [Materialized relay
+entries](data-plane-concurrency.md#materialized-relay-entries) describes. A reassignment rebinds the
+replicated state of every node it names. Rebinding an ingestor's domain offsets hands the unit that
+keeps running on them the originator the new binding issues, inside the critical section that
+supersedes the one the unit held, so a commit the rebinding overtook is recorded under its
+successor. A change that only replaces a replica of those offsets therefore never refuses the unit's
+commits, and neither does one that fails afterwards: the restore of the previous placement rebinds
+them the same way. A unit the schedule stopped keeps the originator it last held, which every later
+binding refuses. An ingestor whose instance layout changes, such as an `INSTANCES` alteration of a
+domain-offset Kafka ingestor, retires the placement tasks of every unit it had, those a shrink
+removes included, and rebinds every unit it has, those whose owner stays included: the planned
+handoff captured each unit's offsets, and only a new binding issues their originator again, so every
+unit reads under the new layout with authority over its offsets.
 
-The affected relay gates remain closed through publication. An already buffered owner batch takes
-its permit before fan-out: it finishes under the prior consumer set if admitted before the fence, or
-waits for the swap and fans out to the published consumer set. Only an owner that ends with the swap
-hands its batches on under the hold. A producer whose batch finds the owner's buffer full waits for
-room before it takes its permit, so the fence never waits for a producer that waits for the owner,
-whose next fan-out waits for the swap. A node that tries a failed swap again while records are still
-in motion therefore reaches its swap at once.
+The affected relay gates remain closed through publication. A batch that comes to a closed gate
+already has its place. It waits there without a permit and then enters for the consumers the swap
+published. A batch that entered before belongs to the consumers it was stored for, and a replacement
+on this node reads what the one before it left. The fence therefore waits only for the batches being
+stored at that moment, never for a producer that waits for a place and never for another node. A
+node that tries a failed swap again while records are still in motion reaches its swap at once.
 
-A forced ownership change additionally identifies the input relays of its reassigned nodes. Once
-their local dispatch gates close, installation retires the preceding channel generation of each
-selected relay whose owner or remote-consumer routes change, before waiting for existing dispatch
-permits. It leaves the preceding routes published and creates no successor channel until normal
-post-swap publication. A dispatch already using a retired channel cancels its unresolved remote
-admission; another destination or branch selected during the fence cannot open a fresh delivery
-under the preceding routes. The routes of an owner that leaves this node with the swap stay open
-until the owner has handed on along them what it holds. Before the swap stops or holds anything, it
-tells each such owner that it leaves, and the owner then waits for a reader's node this node has yet
-to hear from ([Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes)). Unchanged
-routing and completed planned handoffs retain their ordinary drain path.
+A forced ownership change additionally identifies the input relays of its reassigned nodes. The swap
+installs the next owner and remote-consumer routes of these relays under the closed gates, like any
+other route, and ends each route it replaces as one whose node was given up. A delivery along such a
+route does not need that node's answer: it settles once this node cannot reach the node either, and
+its cancellation goes on in the background. After a planned handoff the former owner still answers,
+and the delivery waits for that answer. The routes of an owner that leaves this node with the swap
+stay open until its parts have handed on along them what they hold; before the swap stops or holds
+anything, it tells each such owner that it leaves, and deliveries then wait for a reader's node this
+node has yet to hear from ([Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes)).
+A route that does not change keeps its channels, and no sender can open a delivery along a replaced
+route, because the gates open only after the swap.
 
 The decision requires an actual execution-owner change: retained recovery metadata on a later
-replica-only assignment change does not retire delivery channels.
+replica-only assignment change ends no route.
 
-This removes the remote admission wait on a paused or partitioned former owner from graph
-installation. Admission reconciliation asks the former owner again until it answers, membership
-removes it, or the delivery's admission bound passes, independently of the entity gate deadline.
-Other local preparation and drain work retain their own bounds. Admission that already won keeps
-its record-ACK obligations. Rows the former owner confirms it never admitted go to the replacement
-owner through the published routes. An unconfirmed outcome fails the obligations and the
-acknowledged ingestor retries using the replacement channel. Recovery can replay records already
-processed, so this is not an exactly-once guarantee. Prepared forced-recovery checkpoints still
-activate under the desired placement before its tasks start. [Cluster
-Interconnect](./interconnect.md#cancellation-and-branch-changes) owns cancellation and its
+Graph installation therefore waits for the admission answer of a former owner that is paused or cut
+off only while this node still reaches that owner. Admission reconciliation asks the former owner
+again until it answers, membership removes it, or the delivery's admission bound passes,
+independently of the entity gate deadline. Other local preparation and drain work retain their own
+bounds. Admission that already won keeps its record-ACK obligations. Rows the former owner confirms
+it never admitted go to the replacement owner through the published routes. An unconfirmed outcome
+fails the obligations and the acknowledged ingestor retries using the replacement channel. Recovery
+can replay records already processed, so this is not an exactly-once guarantee. Prepared
+forced-recovery checkpoints still activate under the desired placement before its tasks start.
+[Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes) owns cancellation and its
 uncertainty; [Data-Plane Concurrency](./data-plane-concurrency.md#dispatch-gate-engagement) owns the
-local routing-generation fence.
+gates and the routes they protect.
 
 Dynamic processor revisions reuse unchanged prepared plans, while a changed node gets a new
 typed plan identity. [Transaction Quiescence And Impact Inspection](./transaction-quiescence.md)

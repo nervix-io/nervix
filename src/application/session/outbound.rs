@@ -181,9 +181,27 @@ struct LaneWithdrawal {
 }
 
 /// One subscription generation's place on its session's subscription lane.
+#[derive(Clone)]
 pub(in crate::application) struct SubscriptionLane {
     sender: mpsc::Sender<LaneFrame>,
     withdrawal: Arc<LaneWithdrawal>,
+}
+
+/// Room on the subscription lane for one frame. Its holder decides without waiting whether to use
+/// it.
+pub(in crate::application) struct SubscriptionPlace<'a> {
+    permit: mpsc::Permit<'a, LaneFrame>,
+    withdrawal: Arc<LaneWithdrawal>,
+}
+
+impl SubscriptionPlace<'_> {
+    /// Queues `frame`, behind every frame queued before it.
+    pub(in crate::application) fn queue(self, frame: EncodedFrame<ServerFrame>) {
+        self.permit.send(LaneFrame {
+            frame,
+            withdrawal: self.withdrawal,
+        });
+    }
 }
 
 /// What a session keeps to withdraw one of its subscription generations.
@@ -371,6 +389,24 @@ impl LaneWithdrawal {
 }
 
 impl SubscriptionLane {
+    /// Waits for room on the lane for one frame until the generation is withdrawn or its session
+    /// ends.
+    pub(in crate::application) async fn reserve(
+        &self,
+    ) -> Result<SubscriptionPlace<'_>, LaneClosed> {
+        nervix_primitives::select! {
+            biased;
+            _ = self.withdrawal.stop.cancelled() => Err(LaneClosed),
+            reserved = self.sender.reserve() => match reserved {
+                Ok(permit) => Ok(SubscriptionPlace {
+                    permit,
+                    withdrawal: self.withdrawal.clone(),
+                }),
+                Err(_) => Err(LaneClosed),
+            },
+        }
+    }
+
     /// Queues a frame, waiting for room until the generation is withdrawn or its session ends.
     pub(in crate::application) async fn send(
         &self,
