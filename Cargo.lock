@@ -7530,7 +7530,6 @@ dependencies = [
  "chrono",
  "error-stack",
  "futures-util",
- "headers",
  "http",
  "meticulous",
  "nervix-connector",

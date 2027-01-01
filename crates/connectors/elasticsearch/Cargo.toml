@@ -32,7 +32,6 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 error-stack = { workspace = true }
 futures-util = { workspace = true }
-headers = { workspace = true }
 http = { workspace = true }
 meticulous = { workspace = true }
 nervix-connector = { workspace = true }

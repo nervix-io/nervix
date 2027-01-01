@@ -25,8 +25,7 @@ use std::{fs, io::Read as _, path::Path};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use error_stack::{Report, ResultExt as _};
-use headers::{Authorization, Header, HeaderMapExt as _};
-use http::{HeaderMap, HeaderValue, StatusCode, header};
+use http::{HeaderValue, StatusCode, header};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BackoffHint, ClientConfigReader, ClientPlaces, ClientResourceMounts, ConfiguredDeadline,
@@ -182,18 +181,48 @@ fn api_key_authorization(
     Ok(header)
 }
 
-fn encode_authorization(authorization: impl Header) -> HeaderValue {
-    let mut headers = HeaderMap::new();
-    headers.typed_insert(authorization);
-    headers
-        .remove(header::AUTHORIZATION)
-        .assured("authorization encodes one header")
+enum Credential<'a> {
+    ApiKey(HeaderValue),
+    Basic {
+        username: &'a str,
+        password: Zeroizing<String>,
+    },
+    Bearer(Zeroizing<String>),
 }
 
-fn basic_authorization(
-    username: &str,
+impl Credential<'_> {
+    fn into_header(
+        self,
+        http: &reqwest::Client,
+        origin: &Url,
+    ) -> error_stack::Result<HeaderValue, OfflineClientConfigError> {
+        // Build the authorization header with the HTTP client's request builder for this origin.
+        let (request, key) = match self {
+            Self::ApiKey(value) => return Ok(value),
+            Self::Basic { username, password } => (
+                http.head(origin.clone())
+                    .basic_auth(username, Some(password.as_str())),
+                PASSWORD_FILE.name,
+            ),
+            Self::Bearer(token) => (
+                http.head(origin.clone()).bearer_auth(token.as_str()),
+                BEARER_TOKEN_FILE.name,
+            ),
+        };
+        let mut request = request
+            .build()
+            .change_context_lazy(|| OfflineClientConfigError::key(key))?;
+        Ok(request
+            .headers_mut()
+            .remove(header::AUTHORIZATION)
+            .assured("a checked credential encodes one authorization header"))
+    }
+}
+
+fn basic_credential<'a>(
+    username: &'a str,
     bytes: &[u8],
-) -> error_stack::Result<HeaderValue, OfflineClientConfigError> {
+) -> error_stack::Result<Credential<'a>, OfflineClientConfigError> {
     let maximum = usize::try_from(MAX_CREDENTIAL_FILE_BYTES).assured("the credential bound fits");
     if username.is_empty()
         || username.len() > maximum
@@ -208,31 +237,28 @@ fn basic_authorization(
         return Err(Report::new(CredentialSyntax::Password)
             .change_context(OfflineClientConfigError::key(PASSWORD_FILE.name)));
     }
-    Ok(encode_authorization(Authorization::basic(
-        username, password,
-    )))
+    Ok(Credential::Basic {
+        username,
+        password: Zeroizing::new(password.to_owned()),
+    })
 }
 
-fn bearer_authorization(
+fn bearer_credential(
     bytes: &[u8],
-) -> error_stack::Result<HeaderValue, OfflineClientConfigError> {
+) -> error_stack::Result<Credential<'static>, OfflineClientConfigError> {
     let token = credential_line(bytes, BEARER_TOKEN_FILE.name)?;
     let invalid = || OfflineClientConfigError::key(BEARER_TOKEN_FILE.name);
     if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(Report::new(CredentialSyntax::Token).change_context(invalid()));
     }
-    let header = Authorization::bearer(token)
-        .map_err(|_| CredentialSyntax::Token)
-        .change_context_lazy(invalid)?;
-    Ok(encode_authorization(header))
+    Ok(Credential::Bearer(Zeroizing::new(token.to_owned())))
 }
 
 /// Validate and load the selected credential through the same path before commit and at open.
-/// Only the installed client's sensitive header carries the material after this call.
-fn authorization(
-    reader: ClientConfigReader<'_>,
+fn read_credential<'a>(
+    reader: ClientConfigReader<'a>,
     mounts: Option<&ClientResourceMounts>,
-) -> error_stack::Result<HeaderValue, OfflineClientConfigError> {
+) -> error_stack::Result<Credential<'a>, OfflineClientConfigError> {
     let api_key = reader.optional(&API_KEY_FILE);
     let username = reader.optional(&USERNAME);
     let password = reader.optional(&PASSWORD_FILE);
@@ -241,15 +267,16 @@ fn authorization(
     match (api_key, username, password, bearer) {
         (Some(path), None, None, None) => {
             let bytes = read_credential_file(mounts, API_KEY_FILE.name, path)?;
-            api_key_authorization(credential_line(&bytes, API_KEY_FILE.name)?)
+            let encoded = credential_line(&bytes, API_KEY_FILE.name)?;
+            Ok(Credential::ApiKey(api_key_authorization(encoded)?))
         }
         (None, Some(username), Some(path), None) => {
             let bytes = read_credential_file(mounts, PASSWORD_FILE.name, path)?;
-            basic_authorization(username, &bytes)
+            basic_credential(username, &bytes)
         }
         (None, None, None, Some(path)) => {
             let bytes = read_credential_file(mounts, BEARER_TOKEN_FILE.name, path)?;
-            bearer_authorization(&bytes)
+            bearer_credential(&bytes)
         }
         (None, Some(_), None, None) => Err(Report::new(OfflineClientConfigError::key(
             PASSWORD_FILE.name,
@@ -295,7 +322,7 @@ pub fn validate_client_configuration(
     config: &ResolvedClientConfig,
 ) -> error_stack::Result<(), OfflineClientConfigError> {
     let reader = ClientConfigReader::for_connector::<ElasticsearchDeclarations>(&config.entries);
-    authorization(reader, config.mounts.as_deref())?;
+    read_credential(reader, config.mounts.as_deref())?;
     if let Some(ca) = reader.optional(&TLS_CA) {
         mounted_ca(config.mounts.as_deref(), ca)?;
         TlsFile::read(ca.into(), "TLS CA certificate")
@@ -330,8 +357,8 @@ impl Client {
         let executor = host.executor();
         let reader =
             ClientConfigReader::for_connector::<ElasticsearchDeclarations>(&config.entries);
-        // Basic authentication can hold the password and combined identity while producing the
-        // header. The CA file can overlap its decoded certificate data.
+        // A Basic header encodes both the username and the password. The CA file can overlap
+        // its decoded certificate data.
         let credential_buffers = if reader.has(&PASSWORD_FILE) { 8 } else { 4 };
         let bytes = MAX_CREDENTIAL_FILE_BYTES * credential_buffers
             + u64::from(reader.optional(&TLS_CA).is_some()) * MAX_CA_FILE_BYTES * 3;
@@ -350,8 +377,8 @@ impl Client {
                 let endpoint = reader.required(&ENDPOINT).change_context_lazy(invalid)?;
                 ENDPOINT.validate(endpoint).change_context_lazy(invalid)?;
                 let origin = Url::parse(endpoint).change_context_lazy(invalid)?;
-                let authorization =
-                    authorization(reader, config.mounts.as_deref()).change_context_lazy(invalid)?;
+                let credential = read_credential(reader, config.mounts.as_deref())
+                    .change_context_lazy(invalid)?;
                 if let Some(ca) = reader.optional(&TLS_CA) {
                     mounted_ca(config.mounts.as_deref(), ca).change_context_lazy(invalid)?;
                 }
@@ -373,6 +400,9 @@ impl Client {
                 let http = HttpClientConfig::new(reader, CONNECTOR, &dns, &tls)
                     .with_connect_deadline(connect_deadline)
                     .build()
+                    .change_context_lazy(invalid)?;
+                let authorization = credential
+                    .into_header(&http, &origin)
                     .change_context_lazy(invalid)?;
                 Ok(Self {
                     http,
@@ -587,15 +617,12 @@ mod tests {
                     .collect();
                 let reader =
                     ClientConfigReader::for_connector::<ElasticsearchDeclarations>(&entries);
-                let result = authorization(reader, Some(&mounts));
+                let result = read_credential(reader, Some(&mounts));
                 assert_eq!(
                     result.is_ok(),
                     matches!(selected, 0b0001 | 0b0110 | 0b1000) && path == &inside,
                     "wrong disposition for selection {selected:04b}"
                 );
-                if let Ok(header) = result {
-                    assert!(header.is_sensitive());
-                }
             }
         }
     }
@@ -604,8 +631,9 @@ mod tests {
     fn basic_refuses_empty_delimited_or_overlong_usernames() {
         let oversized = "a".repeat(4097);
         for username in ["", "two:names", "a\nb", "a\u{0085}b", &oversized] {
-            let error = basic_authorization(username, b"synthetic-secret")
-                .expect_err("the invalid username cannot create an authorization header");
+            let error = basic_credential(username, b"synthetic-secret")
+                .err()
+                .assured("the invalid username cannot create an authorization header");
             assert!(matches!(
                 error.current_context(),
                 OfflineClientConfigError::InvalidKey { key } if key == USERNAME.name
@@ -619,6 +647,12 @@ mod tests {
             .with_iterations(128)
             .with_max_len(128)
             .for_each(|bytes: &[u8]| {
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .assured("build the test request client");
+                let origin =
+                    Url::parse("https://search.example.net").assured("the test origin is HTTPS");
                 let ending = match bytes.first().copied().unwrap_or(0) % 3 {
                     0 => "",
                     1 => "\n",
@@ -633,9 +667,10 @@ mod tests {
                 let bearer = format!("synthetic-{suffix}.42_~+/=");
                 let api_key = STANDARD.encode(format!("synthetic-id:{suffix}-secret"));
 
-                let header =
-                    basic_authorization(&username, format!("{password}{ending}").as_bytes())
-                        .assured("the complete UTF-8 identity is valid");
+                let header = basic_credential(&username, format!("{password}{ending}").as_bytes())
+                    .assured("the complete UTF-8 identity is valid")
+                    .into_header(&http, &origin)
+                    .assured("encode the Basic credential into a request header");
                 assert!(header.is_sensitive());
                 let encoded = header
                     .as_bytes()
@@ -648,8 +683,10 @@ mod tests {
                     format!("{username}:{password}").as_bytes()
                 );
 
-                let header = bearer_authorization(format!("{bearer}{ending}").as_bytes())
-                    .assured("the complete visible token is valid");
+                let header = bearer_credential(format!("{bearer}{ending}").as_bytes())
+                    .assured("the complete visible token is valid")
+                    .into_header(&http, &origin)
+                    .assured("encode the bearer token into a request header");
                 assert!(header.is_sensitive());
                 assert_eq!(header.as_bytes(), format!("Bearer {bearer}").as_bytes());
 
@@ -676,13 +713,15 @@ mod tests {
                 file.extend(bytes.iter().map(|byte| b'a' + byte % 26));
                 file.extend_from_slice(b"tail\r\n");
                 for refusal in [
-                    basic_authorization("fixture-user", &file),
-                    bearer_authorization(&file),
-                    basic_authorization("fixture-user", b"\r\n"),
-                    bearer_authorization(b"\r\n"),
-                    bearer_authorization(b"Bearer synthetic-secret"),
+                    basic_credential("fixture-user", &file),
+                    bearer_credential(&file),
+                    basic_credential("fixture-user", b"\r\n"),
+                    bearer_credential(b"\r\n"),
+                    bearer_credential(b"Bearer synthetic-secret"),
                 ] {
-                    let error = refusal.expect_err("a malformed credential never becomes a header");
+                    let error = refusal
+                        .err()
+                        .assured("a malformed credential never becomes a header");
                     assert!(!format!("{error:?} {error:#}").contains("synthetic-secret"));
                 }
             });
