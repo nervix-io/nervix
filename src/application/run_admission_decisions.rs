@@ -108,26 +108,34 @@ impl SessionServiceImpl {
             {
                 continue;
             }
-            if topology
+            let is_lost_run = topology
                 .lost_runs()
                 .iter()
-                .any(|lost| lost.node_id() == node)
-            {
-                continue;
-            }
-            if inputs.member_runs.identity(node) != Some(&request.admission.run)
-                || inputs.member_runs.is_terminating(node)
-            {
-                continue;
-            }
+                .any(|lost| lost == &request.admission.run);
+            let (assigned_units, authorized_clock_domains) = if is_lost_run {
+                // A run currently marked lost receives no placed units and no clock-authority
+                // grant, and only receives a zero-unit decision after failover has moved all
+                // placed units off it so it can still install the post-failover state (dropping
+                // moved-away units, holding handed-over hostnames, and observing the cluster's
+                // clock authority).
+                if !authorized_units_for_node(inputs, node).is_empty() {
+                    continue;
+                }
+                (Vec::new(), Vec::new())
+            } else {
+                if inputs.member_runs.identity(node) != Some(&request.admission.run)
+                    || inputs.member_runs.is_terminating(node)
+                {
+                    continue;
+                }
+                let mut clock_domains: Vec<DomainName> =
+                    runtime_state.domains.keys().cloned().collect();
+                clock_domains.sort();
+                (authorized_units_for_node(inputs, node), clock_domains)
+            };
             if basis_log_index < request.request_log_index {
                 continue;
             }
-
-            let assigned_units = authorized_units_for_node(inputs, node);
-            let mut authorized_clock_domains: Vec<DomainName> =
-                runtime_state.domains.keys().cloned().collect();
-            authorized_clock_domains.sort();
 
             // Recheck leader tenure and local run evidence immediately before proposing.
             if self.inner.consensus.current_leader_tenure().as_ref()
@@ -135,17 +143,20 @@ impl SessionServiceImpl {
             {
                 return false;
             }
-            let fresh_evidence = self.run_evidence().await;
-            let fresh_runs = MemberRuns::of(topology, &fresh_evidence);
-            if fresh_runs.identity(node) != Some(&request.admission.run)
-                || fresh_runs.is_terminating(node)
-            {
-                info!(
-                    node = %node,
-                    admission = %request.admission,
-                    "discarded a pending run-admission decision because run eligibility changed"
-                );
-                continue;
+            if !is_lost_run {
+                let fresh_evidence = self.run_evidence().await;
+                let fresh_runs = MemberRuns::of(topology, &fresh_evidence);
+                if fresh_runs.identity(node) != Some(&request.admission.run)
+                    || fresh_runs.is_terminating(node)
+                {
+                    info!(
+                        node = %node,
+                        admission = %request.admission,
+                        "discarded a pending run-admission decision because run eligibility \
+                         changed"
+                    );
+                    continue;
+                }
             }
 
             let assigned_count = assigned_units.len();

@@ -572,17 +572,14 @@ mod kani_proofs {
 
         assert!(result.is_ok() == expected_ok);
         kani::cover!(result.is_ok());
+        kani::cover!(matches!(result, Err(RunAdmissionRejection::RunMismatch)));
         kani::cover!(matches!(
             result,
-            Err(RunAdmissionRejection::IncarnationMismatch { .. })
+            Err(RunAdmissionRejection::GenerationMismatch)
         ));
         kani::cover!(matches!(
             result,
-            Err(RunAdmissionRejection::GenerationMismatch { .. })
-        ));
-        kani::cover!(matches!(
-            result,
-            Err(RunAdmissionRejection::DecisionNotAfterRequest { .. })
+            Err(RunAdmissionRejection::DecisionNotAfterRequest)
         ));
     }
 

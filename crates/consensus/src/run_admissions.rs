@@ -295,7 +295,12 @@ pub(super) fn commit_decision(
             refusal: RunAdmissionRefusal::InputsChanged,
         });
     }
-    if state.node_losses.contains_key(node) {
+    // A run currently recorded lost may receive only an explicit zero-unit, zero-clock-authority
+    // decision so it can install the post-failover state (dropping moved-away units, holding
+    // handed-over hostnames, and observing replacement clocks) without taking any placed work.
+    if state.node_losses.contains_key(node)
+        && (!proposed.assigned_units.is_empty() || !proposed.authorized_clock_domains.is_empty())
+    {
         return AppliedConsensusCommand::conflict(ConsensusConflict::RunAdmission {
             refusal: RunAdmissionRefusal::RunRecordedLost,
         });

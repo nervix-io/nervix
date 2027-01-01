@@ -172,10 +172,23 @@ impl SessionServiceImpl {
             self.require_leading_move_holder(&request.operation, &request.domain)?;
         }
         // A returning server takes part in a statement's entity gate only after it is admitted
-        // and has prepared the base runtime revision the statement builds on, so it cannot close
-        // a relay while still running an ingestor that an earlier revision already dropped.
+        // and has completed its initial post-return installation through the statement's base
+        // revision, so it cannot close a relay while still running an ingestor that a change
+        // committed while it was away already dropped. An already-admitted server that has
+        // already prepared a revision in its current admission generation does not stall here
+        // if another domain fails an entity swap or its installation is transiently lagging.
         if let Some(required_revision) = request.required_revision
             && required_revision > 0
+            && (!self
+                .inner
+                .runtime_admission
+                .verify_still_admitted(&self.inner.consensus)
+                || self
+                    .inner
+                    .application_progress
+                    .local()
+                    .runtime_prepared
+                    .is_none())
         {
             let ready = async {
                 let mut admitted = self.inner.runtime_admission.subscribe_admitted();

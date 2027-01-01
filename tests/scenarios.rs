@@ -40082,19 +40082,21 @@ async fn then_prometheus_exposition_does_not_contain(
     }
 }
 
-async fn scrape_running_nodes_prometheus_exposition(
+async fn try_scrape_running_nodes_prometheus_exposition(
     world: &ScenarioWorld,
     host: &str,
     path: &str,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, String> {
     let mut results = Vec::new();
     for node in world.cluster().running_node_ids() {
         let response = world
             .cluster()
             .request_endpoint(&node, reqwest::Method::GET, host, path, None)
             .await
-            .unwrap_or_else(|error| panic!("could not scrape {node}: {error}"));
-        assert_eq!(response.status(), reqwest::StatusCode::OK, "{node}");
+            .map_err(|error| format!("could not scrape {node}: {error}"))?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(format!("{node} answered with HTTP {}", response.status()));
+        }
         assert_eq!(
             response.headers()[reqwest::header::CONTENT_TYPE],
             "text/plain; version=0.0.4; charset=utf-8",
@@ -40103,7 +40105,17 @@ async fn scrape_running_nodes_prometheus_exposition(
         let body = response.text().await.expect("the scrape body is UTF-8");
         results.push((node, body));
     }
-    results
+    Ok(results)
+}
+
+async fn scrape_running_nodes_prometheus_exposition(
+    world: &ScenarioWorld,
+    host: &str,
+    path: &str,
+) -> Vec<(String, String)> {
+    try_scrape_running_nodes_prometheus_exposition(world, host, path)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
 }
 
 #[then(
@@ -40224,25 +40236,35 @@ async fn then_specific_node_serves_prometheus_exposition_and_others_empty(
         .collect();
     loop {
         nervix_primitives::task::consume_budget().await;
-        let scrapes = scrape_running_nodes_prometheus_exposition(world, &host, &path).await;
-        let owner_matches = scrapes.iter().any(|(node, body)| {
-            node == &owner
-                && expected
+        match try_scrape_running_nodes_prometheus_exposition(world, &host, &path).await {
+            Ok(scrapes) => {
+                let owner_matches = scrapes.iter().any(|(node, body)| {
+                    node == &owner
+                        && expected
+                            .iter()
+                            .all(|line| body.lines().any(|actual| actual == line))
+                });
+                let others_empty = scrapes
                     .iter()
-                    .all(|line| body.lines().any(|actual| actual == line))
-        });
-        let others_empty = scrapes
-            .iter()
-            .filter(|(node, _)| node != &owner)
-            .all(|(_, body)| body.is_empty());
-        if owner_matches && others_empty {
-            return;
+                    .filter(|(node, _)| node != &owner)
+                    .all(|(_, body)| body.is_empty());
+                if owner_matches && others_empty {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Prometheus exposition for host '{host}' path '{path}' did not match owner \
+                     '{owner}' within {timeout}; expected {expected:?}, got {scrapes:?}"
+                );
+            }
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "Prometheus exposition for host '{host}' path '{path}' did not match owner \
+                     '{owner}' within {timeout}; last scrape error: {error}"
+                );
+            }
         }
-        assert!(
-            Instant::now() < deadline,
-            "Prometheus exposition for host '{host}' path '{path}' did not match owner '{owner}' \
-             within {timeout}; expected {expected:?}, got {scrapes:?}"
-        );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
 }
