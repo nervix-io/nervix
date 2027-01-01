@@ -67,7 +67,11 @@ pub(in crate::runtime) fn fixture_payload(
             ack_timing: timing,
             decoded_bytes: encoded.decoded_bytes,
             delivery,
-            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], first_row)),
+            route: RelayPayloadRoute::Routed(Box::new(nervix_interconnect::RoutedRelayBatch {
+                first: RelayMessagePosition::new([1; 16], first_row),
+                readers: Vec::new(),
+                sessions: nervix_interconnect::RoutedSessions::Served,
+            })),
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,

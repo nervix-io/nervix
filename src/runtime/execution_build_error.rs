@@ -85,11 +85,6 @@ pub(crate) enum ExecutionBuildError {
     #[error("relay dispatch gate fence did not complete before the local node swap deadline")]
     GateFenceTimeout,
     #[error(
-        "relay '{relay}' cannot leave this node yet: a reader took none of the batches the \
-         relay's owner here still holds for as long as one batch may take"
-    )]
-    RelayHandOnStalled { relay: RelayName },
-    #[error(
         "{} '{}' cannot end on this node yet: relay '{relay}' further down let nothing through for \
          as long as one batch may take, so the rows still held here have nowhere to go",
         .node.kind.as_str(),
@@ -149,8 +144,6 @@ pub(crate) enum ExecutionBuildError {
     PrepareMaterializedRestore { relay: RelayName },
     #[error("failed to refresh promoted materialized relay replica '{relay}'")]
     RefreshPromotedReplica { relay: RelayName },
-    #[error("failed to drain relay '{relay}' before its reassignment")]
-    DrainRelay { relay: RelayName },
     #[error("failed to stop the state task of relay '{relay}'")]
     StopRelayStateTask { relay: RelayName },
     #[error("failed to bind the domain clock")]

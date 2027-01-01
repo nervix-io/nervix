@@ -18,9 +18,10 @@ use std::num::NonZeroUsize;
 use arrow_array::{cast::AsArray as _, types::TimestampNanosecondType};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, StateTableBranchPosition, StateTableReach, StateTableRef, StateTableRowPositions, Unit,
+    AckMode, ModelName, NodeRef, StateTableBranchPosition, StateTableReach, StateTableRef,
+    StateTableRowPositions, Unit,
 };
-use nervix_primitives::{sync::watch, time::timeout};
+use nervix_primitives::time::timeout;
 
 use super::{
     super::fixtures::{
@@ -31,9 +32,9 @@ use super::{
 };
 use crate::{
     runtime::{
-        RelayBoundaryFanout, RelayBoundaryServices, RelayBroadcast, RelayOwnerOrder,
-        RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RelayStateTaskSpec, TaskStopWait,
-        named,
+        RelayBoundaryFanout, RelayBoundaryServices, RelayPartitioning, RelayRecordBatch,
+        RelayStateTaskSpec, TaskStopWait, named, relay_boundary::RemoteRuntimeConsumers,
+        relay_readers::ReadersOnlyRelay,
     },
     runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue},
@@ -290,30 +291,22 @@ async fn a_record_is_listed_once_the_relays_task_applied_it() {
     };
 
     let services = RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
-        1,
-        0,
-        Vec::new(),
+        RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
+        &RemoteRuntimeConsumers::default(),
         None,
         RelayPartitioning::Whole,
         Arc::new(AckRootTracker::default()),
     );
     let mut subscription = services.subscription_receiver();
-    let materializer = services
-        .fanout
-        .runtime_consumer_receiver_for_mode(AckMode::Attached);
+    let materializer = services.fanout.register_reader(
+        &NodeRef::new(ModelKind::Relay, ModelName::from(&relay)),
+        AckMode::Attached,
+    );
     let row = text_record("five", 5);
     let batch = RelayRecordBatch::single(text_schema(), None, row, AckSet::empty())
         .assured("one valid row forms a relay batch");
-    services
-        .fanout_owner_batch(
-            &node.domain,
-            &relay,
-            Unit::SINGLE,
-            &batch,
-            &node.runtime.inner.fault_injection,
-            &watch::channel(RelayOwnerOrder::Serve).1,
-        )
+    node.runtime
+        .ingest_stream_boundary_message(&node.domain, &relay, &services, &batch)
         .await
         .assured("the relay hands the batch to both of its consumers");
     let delivered = timeout(PATIENCE, subscription.recv())
@@ -340,7 +333,7 @@ async fn a_record_is_listed_once_the_relays_task_applied_it() {
             partitioning: RelayPartitioning::Whole,
             state: records.state,
             parametrizer: None,
-            receiver: RelayRuntimeFanIn::new(materializer),
+            receiver: materializer,
             transition: None,
             parked_capacity: 1,
         },
@@ -369,7 +362,7 @@ async fn a_page_leaves_out_no_record_kept_while_the_partitions_owner_was_away() 
         records,
     } = RecordedRelay::of(node, &text_schema());
     let two = NonZeroUsize::new(2).assured("two is not zero");
-    let input = RelayBroadcast::with_capacity(two);
+    let input = ReadersOnlyRelay::with_capacity(two);
     // The unit starts without a branch, so it needs no word about its node's table yet.
     let task = node.runtime.spawn_relay_state_task(
         &node.domain,
@@ -379,7 +372,7 @@ async fn a_page_leaves_out_no_record_kept_while_the_partitions_owner_was_away() 
             partitioning: RelayPartitioning::Whole,
             state: records.state,
             parametrizer: Some(named("test_branch")),
-            receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+            receiver: input.new_reader(),
             transition: None,
             parked_capacity: 1,
         },
@@ -389,10 +382,7 @@ async fn a_page_leaves_out_no_record_kept_while_the_partitions_owner_was_away() 
         let batch =
             RelayRecordBatch::single(text_schema(), Some(tenant(name)), row, AckSet::empty())
                 .assured("one valid row forms a relay batch");
-        input
-            .broadcast(batch)
-            .await
-            .assured("the relay's task takes both batches");
+        input.publish(batch).await;
     }
     let stop = task.stop(TaskStopWait::Finish {
         report_after: PATIENCE,

@@ -39,7 +39,7 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 
 | Graph node | What it holds | Declared by |
 | --- | --- | --- |
-| Relay | The batches it keeps for its consumers, once for each partition | `CAPACITY` batches of the largest `MAX BATCH SIZE` among the routes that write the relay |
+| Relay | The batches it keeps for each branch's consumers | `CAPACITY` batches of the largest `MAX BATCH SIZE` among the routes that write the relay |
 | Relay with materialized state | The last row of each branch | Nothing |
 | Ingestor | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | | What `ON QUIESCE BUFFER` keeps during a pause, once for each instance | `MAX SIZE` |

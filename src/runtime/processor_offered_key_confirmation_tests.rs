@@ -90,7 +90,7 @@ async fn offered_keys_are_forgotten_together_once_the_replica_has_them() {
         })
     );
     assert!(
-        claims.admit(&beta, 40).is_some(),
+        claims.runs(&beta),
         "a moved key's record waits for no replica"
     );
     holder
@@ -169,10 +169,13 @@ async fn a_key_its_holder_got_back_is_forgotten_only_while_every_replica_has_it(
     unit.replica_stored_claimed_window("node-2", &beta);
     holder.forgets(&beta).await;
 
-    let recorded = claims
-        .instances
+    assert!(
+        claims.parts.contains_key(&Some(beta.clone())),
+        "the key's branch runs in the claimant"
+    );
+    claims
+        .parts
         .touch(&Some(beta.clone()), Timestamp::from_unix_nanos(2_000));
-    assert!(recorded.is_some(), "the key's branch runs in the claimant");
     assert_eq!(
         end_of(claims.offer(&beta)).await,
         PartitionKeyOfferEnd::Forget

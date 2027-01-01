@@ -58,16 +58,17 @@ use crate::{
     registry::{EntitySwapExecution, StateLeftBehind, SwapStopOrder},
     runtime::{
         BranchTemplate, DomainExecution, EntityGateLease, ProcessorRuntimeContext,
-        ProcessorUnitRead, RelayBroadcast, RelayDispatchGate, RelayRecordBatch, RelayRuntimeFanIn,
-        RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment, decode_branch_lru_snapshot,
+        ProcessorUnitRead, RelayDispatchGate, RelayRecordBatch, RuntimeEnvironment,
+        RuntimeSettings, ScheduledStateAssignment, decode_branch_lru_snapshot,
         handoff_releases::test_fixtures::{FollowedRun, ReleaseQuestions, serve_handoff_releases},
         partition_claims::{ReadCatalog, UnitPartitionTransition},
         processor_branch_task::{ProcessorNodeCommand, spawn_processor_node_runtime},
         processor_partition_moves::ClaimProgress,
         test_fixtures::{
             attach_loopback_cluster_over, connect_transports, domain, holder_start,
-            junction_branch_template, named, nonzero_capacity, publish_unit_state_identity,
-            scheduled_model, scheduled_statement, test_junction, test_schema, unpaced_domain_state,
+            junction_branch_template, named, nonzero_capacity, processor_feed::ProcessorFeed,
+            publish_unit_state_identity, scheduled_model, scheduled_statement, test_junction,
+            test_schema, unpaced_domain_state,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckProgress, AckSet},
@@ -75,6 +76,10 @@ use crate::{
 };
 
 const WAIT: Duration = Duration::from_secs(30);
+
+/// How many batches of one key a processor unit's relay holds: the one that waits for the key's
+/// partition, and one behind it.
+const PLACES_PER_KEY: usize = 2;
 
 /// How `by_tenant` divides its keys into partitions.
 #[derive(Clone, Copy)]
@@ -1257,7 +1262,7 @@ impl UnansweredClaim {
 /// The running unit of a junction that `by_tenant` parametrizes, a part of the domain its node runs.
 struct RunningUnit {
     runtime: Runtime,
-    input: RelayBroadcast<RelayRecordBatch>,
+    orders: ProcessorFeed,
     commands: mpsc::Sender<ProcessorNodeCommand>,
     reads: mpsc::Sender<ProcessorUnitRead>,
 }
@@ -1287,6 +1292,10 @@ impl RunningUnit {
         unit: Unit,
         partition_transition: Option<UnitPartitionTransition>,
     ) -> Self {
+        let partitioning = match &partition_transition {
+            Some(transition) => transition.current,
+            None => RelayPartitioning::Whole,
+        };
         let junction = junction_branch_template("route_orders", "orders");
         let node = junction.owner.node.clone();
         publish_unit_state_identity(
@@ -1303,7 +1312,14 @@ impl RunningUnit {
             ..junction
         };
         let unit = template.owner.clone();
-        let input = RelayBroadcast::with_capacity(nonzero_capacity(1));
+        let orders = ProcessorFeed::divided(
+            runtime,
+            &domain("default"),
+            &named("orders"),
+            PLACES_PER_KEY,
+            partitioning,
+        );
+        let input = orders.input(&unit);
         let mut execution = runtime
             .inner
             .executions
@@ -1313,10 +1329,7 @@ impl RunningUnit {
             ProcessorRuntimeContext::new(runtime.clone(), domain("default")),
             &execution.shutdown,
             template,
-            vec![(
-                named("orders"),
-                RelayRuntimeFanIn::new(input.new_receiver()),
-            )],
+            vec![input],
             Duration::from_secs(3_600),
         );
         let commands = task.commands.clone();
@@ -1325,7 +1338,7 @@ impl RunningUnit {
         drop(execution);
         Self {
             runtime: runtime.clone(),
-            input,
+            orders,
             commands,
             reads,
         }
@@ -1363,7 +1376,8 @@ impl RunningUnit {
             .expect("the unit takes what its search found");
     }
 
-    /// Hands the unit a batch of one record of `key`. Returns what the record's source is told.
+    /// Puts a batch of one record of `key` into the unit's relay. Returns what the record's source is
+    /// told.
     async fn hand(&self, key: &BranchKey) -> AckCompletion {
         let (acks, told) = AckSet::root();
         let batch = RelayRecordBatch::single(
@@ -1373,10 +1387,9 @@ impl RunningUnit {
             acks,
         )
         .expect("one record forms a batch");
-        self.input
-            .broadcast(batch)
+        timeout(WAIT, self.orders.publish(batch))
             .await
-            .expect("the unit reads its relay");
+            .expect("the relay has a place left for the key");
         told
     }
 

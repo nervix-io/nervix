@@ -1,5 +1,5 @@
 //! What a whole unit with state spends on each batch while no statement runs on it, measured from
-//! the relay that feeds it: a deduplicator, whose supervisor hands every batch to its branch, which
+//! the relay that feeds it: a deduplicator, whose branch takes every batch from the relay itself,
 //! remembers each key and passes each row on, and a materialized relay, whose state task keeps each
 //! row as the newest record.
 

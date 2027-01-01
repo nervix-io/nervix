@@ -72,7 +72,7 @@ use super::{
     entity_gate::EntityGateHold,
     entity_swap::ProcessorChange,
     entity_swap_restore::{EntitySwapJournal, EntitySwapStep, IngestorSwap},
-    relay_owner_order::{RelayOwnerHandOnOutcome, RelayOwnerOrder},
+    installation_wait::BusyEnd,
     *,
 };
 
@@ -103,31 +103,19 @@ pub(super) struct SwapStops<'a> {
 }
 
 /// The relays whose preceding routes a swap ends as it holds them, because a forced recovery takes
-/// them or their consumers over, with where the swap's revision routes them.
+/// them or their consumers over.
 pub(super) struct ForcedRecoveryRoutes {
     pub(super) relays: BTreeSet<RelayName>,
-    /// The consumers on other nodes the revision gives each relay this node owns, computed once for
-    /// all the holds of the swap. Empty where no relay is recovered.
-    pub(super) remote_consumers: HashMap<RelayName, Vec<RemoteRuntimeConsumer>>,
 }
 
 impl ForcedRecoveryRoutes {
     pub(super) fn of(
         change: &EntitySwapExecution,
-        revision: &ExecutionRevision,
-        local_node_id: Option<&ClusterNodeName>,
+        _revision: &ExecutionRevision,
+        _local_node_id: Option<&ClusterNodeName>,
     ) -> Self {
         let relays = BTreeSet::from_iter(change.forced_recovery_relays.iter().cloned());
-        let remote_consumers = match local_node_id {
-            Some(local_node_id) if !relays.is_empty() => {
-                Runtime::remote_runtime_consumers_for_revision(revision, local_node_id)
-            }
-            _ => HashMap::default(),
-        };
-        Self {
-            relays,
-            remote_consumers,
-        }
+        Self { relays }
     }
 }
 
@@ -239,9 +227,9 @@ impl Runtime {
                         continue;
                     }
                     if let Some(current_owner) = services.owner_of(unit)
-                        && current_owner.node != *local_node_id
+                        && current_owner != *local_node_id
                     {
-                        moved.push((unit, current_owner.node));
+                        moved.push((unit, current_owner));
                     }
                 }
                 moved
@@ -516,7 +504,7 @@ impl Runtime {
         revision: &ExecutionRevision,
         stops: SwapStops<'_>,
         holds: &mut Vec<EntityGateHold>,
-        fenced_routes: &mut Vec<(RelayName, Vec<Unit>)>,
+        _fenced_routes: &mut Vec<(RelayName, Vec<Unit>)>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         self.hold_state_reads_of_lost_owners(domain, stops, holds);
@@ -527,12 +515,13 @@ impl Runtime {
         while let Some((stage, further_down)) = ahead.split_first() {
             nervix_primitives::task::consume_budget().await;
             ahead = further_down;
-            self.hold_swapped_relays(domain, revision, stops, &stage.holds, holds, fenced_routes)
-                .await?;
-            self.end_leaving_relay_owners(domain, revision, stops, &stage.holds, journal)
+            self.hold_swapped_relays(domain, stops, &stage.holds, holds)
                 .await?;
             self.hold_routed_batches(domain, &changing_readers, &stage.holds, holds)
                 .await?;
+            // Signal any busy part in this stage before emptying processors so a batch given back
+            // by a former owner stops waiting for a newer route instead of deadlocking the flush.
+            let _stage_waiting = self.wait_for_stage_end(domain, revision, stops, stage);
             // Kept until the parts below have ended: a unit that is still there when this goes away
             // learns that it stays.
             let _leaving = self
@@ -576,7 +565,7 @@ impl Runtime {
                     continue;
                 }
                 let owned = RelayUnitRef::new(relay.clone(), member.unit);
-                if !execution.relay_owner_tasks.contains_key(&owned) {
+                if !execution.relay_unit_owners.contains_key(&owned) {
                     lost.push(member.clone());
                     relays.insert(relay);
                 }
@@ -612,8 +601,74 @@ impl Runtime {
             &relays,
             targets,
             self.swap_hold_lease(),
-            RelayDispatchGateHold::StateReads,
+            RelayHold::StateReads,
         )
+    }
+
+    /// Signals that this node waits for the end of a busy part in `stage`, or answers `None` when
+    /// every part in `stage` is idle.
+    fn wait_for_stage_end(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+        stage: &SwapStopStage,
+    ) -> Option<BusyEnd<'_>> {
+        for part in &stage.stops {
+            let waiting = self.wait_for_reader_end(domain, revision, stops, part);
+            if waiting.is_some() {
+                return waiting;
+            }
+        }
+        None
+    }
+
+    /// Says that this node waits for the end of `part` when one of its units can wait for work in
+    /// hand. No count shows what a processor unit still sends as its state ends with it.
+    fn wait_for_reader_end(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+        part: &NodeRef,
+    ) -> Option<BusyEnd<'_>> {
+        let installed = self.inner.executions.get(domain)?.revision.clone();
+        let units = match part.kind {
+            ModelKind::Reingestor => {
+                if self.reingestor_runs_here(domain, part) {
+                    vec![Unit::SINGLE]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => self.running_units_to_swap(
+                domain,
+                part,
+                revision,
+                stops.explicitly_replaced.contains(part),
+                stops.local_node_id,
+            ),
+        };
+        for unit in units {
+            if part.kind.is_processor() {
+                let owner = NodeUnitRef::new(part.clone(), unit);
+                if stops.processor_change(part).course_of(
+                    &owner,
+                    &installed,
+                    revision,
+                    stops.local_node_id,
+                ) == UnitCourse::Ends
+                {
+                    return Some(self.wait_for_busy_end(domain));
+                }
+            }
+            let unit = DomainNodeUnitRef::new(part.clone().in_domain(domain), unit);
+            let waiting = self.wait_for_unit_end(&unit);
+            if waiting.is_some() {
+                return waiting;
+            }
+        }
+        None
     }
 
     /// Stops what the swap replaces or moves of the reingestor, processor or emitter `part` on this
@@ -634,6 +689,7 @@ impl Runtime {
         if ends_here {
             identities.install(self, revision, part, journal);
         }
+        let _waiting = self.wait_for_reader_end(domain, revision, stops, part);
         match part.kind {
             ModelKind::Reingestor => {
                 self.stop_swapped_reingestor(domain, part, revision, stops.local_node_id, journal)
@@ -838,11 +894,9 @@ impl Runtime {
     async fn hold_swapped_relays(
         &self,
         domain: &DomainName,
-        revision: &ExecutionRevision,
         stops: SwapStops<'_>,
         relays: &[RelayName],
         holds: &mut Vec<EntityGateHold>,
-        fenced_routes: &mut Vec<(RelayName, Vec<Unit>)>,
     ) -> error_stack::Result<(), RuntimeError> {
         if relays.is_empty() {
             return Ok(());
@@ -852,18 +906,8 @@ impl Runtime {
             relays,
             stops.targets,
             self.swap_hold_lease(),
-            RelayDispatchGateHold::ProducersAndHandOn,
+            RelayHold::SwappedEntries,
         );
-        if let Some(local_node_id) = stops.local_node_id {
-            let fenced = self.fence_forced_recovery_routes(
-                domain,
-                revision,
-                relays,
-                stops.forced_recovery,
-                local_node_id,
-            );
-            fenced_routes.extend(fenced);
-        }
         Self::fence_swap_hold(domain, hold, holds).await
     }
 
@@ -922,93 +966,6 @@ impl Runtime {
             }
         }
         leaving
-    }
-
-    /// Ends the owner of each unit of a relay in `held` that leaves this node, once it has handed
-    /// on what its buffer holds, along the routes the relay has.
-    ///
-    /// The swap has just held these relays, so nothing new reaches them. Every reader here still
-    /// runs, and the swap holds no relay further down. So the owners empty for as long as their
-    /// readers take batches, and each batch may take as long as an entity gate. Where a reader
-    /// takes nothing any more, the owners serve on, what they hold stays with them, and the swap
-    /// fails and is tried again, as it does when such a batch keeps a relay from being held at all.
-    async fn end_leaving_relay_owners(
-        &self,
-        domain: &DomainName,
-        revision: &ExecutionRevision,
-        stops: SwapStops<'_>,
-        held: &[RelayName],
-        journal: &mut EntitySwapJournal,
-    ) -> error_stack::Result<(), RuntimeError> {
-        let build = || RuntimeError::build_domain_execution(domain);
-        let mut leaving = BTreeSet::new();
-        if let Some(execution) = self.inner.executions.get(domain) {
-            for relay in held {
-                let units =
-                    Self::leaving_relay_owners(&execution, revision, relay, stops.local_node_id);
-                for unit in units {
-                    leaving.insert(RelayUnitRef::new(relay.clone(), unit));
-                }
-            }
-        }
-        if leaving.is_empty() {
-            return Ok(());
-        }
-        let (hand_on, mut answers) = RelayOwnerOrder::to_hand_on(leaving.clone());
-        self.order_relay_owners(domain, &leaving, hand_on);
-        match answers.until_emptied(self.entity_gate_deadline()).await {
-            RelayOwnerHandOnOutcome::Emptied => {}
-            RelayOwnerHandOnOutcome::Stalled { owner } => {
-                self.order_relay_owners(domain, &leaving, RelayOwnerOrder::Serve);
-                return Err(Report::new(ExecutionBuildError::RelayHandOnStalled {
-                    relay: owner.relay,
-                })
-                .change_context(build()));
-            }
-        }
-        // Every leaving owner ends, even after one fails to: each is waited for until it has ended,
-        // and a restore starts each again.
-        let mut stop_failure = None;
-        for owned in leaving {
-            nervix_primitives::task::consume_budget().await;
-            let owner = self
-                .inner
-                .executions
-                .get_mut(domain)
-                .and_then(|mut execution| execution.relay_owner_tasks.remove(&owned));
-            let Some(owner) = owner else {
-                continue;
-            };
-            let relay = owned.relay.clone();
-            journal.record_step(EntitySwapStep::RelayOwner(owned));
-            if let Err(error) = owner.stop(self.graceful_task_stop()).await
-                && stop_failure.is_none()
-            {
-                stop_failure =
-                    Some(error.change_context(ExecutionBuildError::DrainRelay { relay }));
-            }
-        }
-        match stop_failure {
-            Some(error) => Err(error.change_context(build())),
-            None => Ok(()),
-        }
-    }
-
-    /// Gives `order` to each of the relay owners `owned` that this node runs.
-    fn order_relay_owners(
-        &self,
-        domain: &DomainName,
-        owned: &BTreeSet<RelayUnitRef>,
-        order: RelayOwnerOrder,
-    ) {
-        let Some(execution) = self.inner.executions.get(domain) else {
-            return;
-        };
-        for unit in owned {
-            if let Some(owner) = execution.relay_owner_tasks.get(unit) {
-                owner.follow(order.clone());
-            }
-        }
     }
 
     /// Whether the swap stops anything of the reingestor, processor or emitter `part` on this node.

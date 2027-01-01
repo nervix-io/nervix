@@ -1512,32 +1512,6 @@ impl AckSet {
         self.attached_for_receivers(1)
     }
 
-    /// Another share of the message for readers that keep no branch alive: the message's source
-    /// waits for this share's answer, but no branch does.
-    pub(crate) fn attached_for_readers(&self) -> Self {
-        let mut attached = self.attached();
-        attached.leave_to_readers();
-        attached
-    }
-
-    /// Leaves the message to such readers: its source goes on waiting for the answer of these
-    /// shares, but no branch does.
-    pub(crate) fn leave_to_readers(&mut self) {
-        self.take_work();
-        match &mut self.0 {
-            AckSetParts::Neither | AckSetParts::ClientRow(_) | AckSetParts::Work(_) => {}
-            AckSetParts::Share(handle) => {
-                handle.awaited_by = None;
-            }
-            AckSetParts::Both(both) => {
-                for handle in &mut both.roots {
-                    handle.awaited_by = None;
-                }
-                both.rows_awaited_by.clear();
-            }
-        }
-    }
-
     /// Gives each row of an admitted client batch its own shares under the one tracked root.
     pub(crate) fn attach_client_batch(&self, rows: NonZeroU32) -> ClientBatchAcks {
         let ([root], []) = self.parts() else {

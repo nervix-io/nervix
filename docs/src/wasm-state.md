@@ -738,20 +738,20 @@ request reference with a different scope or reason is rejected.
    already admitted to that scope. It asks the nodes one after another, a node that sends batches
    into such a relay owned by another node before that owner
    ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)). The gate holds
-   back new input alone. What a relay accepted before still flows to the owner, and [waits
+   back new input alone. What a relay accepted before stays in its branch's part and [waits
    there](#input-during-a-reset).
 2. **Prepare.** The owner stops each selected branch at its callback boundary through the
-   processor's command lane. The input that has reached the owner drains first, and completed
-   callbacks with their buffered output are finalized once through the ordinary output, save, and
-   acknowledgement paths. Work suspended on a materialized dependency is discarded and negatively acknowledged, and
-   the old timeout handles are cancelled. The owner then creates a fresh instance for every selected
-   branch, initializes it without `nervix_load_state`, and keeps its first save in memory. A failure
-   here restores the stopped branch tasks and releases the gate; the previous lifetime goes on. The
-   preparation waits for no disk either. The last write of a stopped branch goes on beside it, and
-   stores nothing once the reset is published. The preparation runs on a task of its own beside the
-   processor's unit, so the unit keeps taking the input of the branches outside the scope and
-   answering its other commands while it runs ([Control Commands Beside Data
-   Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
+   processor's command lane. A selected branch first runs the input that already waits for it, and
+   completed callbacks with their buffered output are finalized once through the ordinary output,
+   save, and acknowledgement paths. Work suspended on a materialized dependency is discarded and
+   negatively acknowledged, and the old timeout handles are cancelled. The owner then creates a
+   fresh instance for every selected branch, initializes it without `nervix_load_state`, and keeps
+   its first save in memory. A failure here restores the stopped branch tasks and releases the gate;
+   the previous lifetime goes on. The preparation waits for no disk either. The last write of a
+   stopped branch goes on beside it, and stores nothing once the reset is published. The preparation
+   runs on a task of its own beside the processor's unit, so the unit keeps taking the input of the
+   branches outside the scope and answering its other commands while it runs ([Control Commands
+   Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
 3. **Publishing.** The leader commits the schedule that hands out the next generation and records
    the reset with its request, scope, reason, the generation it begins and the `Publishing` phase. Only the runs that hold the
    gate can activate it, so the commit is refused once one of them ended or the record of a unit of
@@ -797,9 +797,9 @@ Snapshots](./domain-clock.md#execution-time-snapshots).
 
 ### Input During A Reset
 
-The gate stops new input of the scope at the relays, but what they accepted before can still reach
-the owner while the reset runs. The owner keeps that input in its order, and what becomes of it
-depends on how the reset goes on:
+The gate stops new input of the scope at the relays, but what they accepted before can still wait
+for the owner while the reset runs. That input stays in its order, and what becomes of it depends on
+how the reset goes on:
 
 | The reset | The input of its scope that waits |
 | --- | --- |
@@ -811,19 +811,18 @@ A reset has stopped once its gate is open although the owner has yet to complete
 That takes a genuine failure after `Publishing`, a leader that is lost before it finished, or a reset
 that takes longer than `ENTITY_GATE_DEADLINE`. After a lost leader, the next one goes on with the same
 request, and an owner that had only learned of the reset too late goes on by itself. A reset that was
-reported as failed [is not taken up again](#failure-and-retry). Input kept
-while a reset is stopped would fill the relays, and the request that goes on could not close their
-gate behind it. An ingestor with acknowledgements sends the refused input again.
+reported as failed [is not taken up again](#failure-and-retry). Input kept while a reset is stopped
+would fill the relays, and the request that goes on could not close their gate behind it. An ingestor
+with acknowledgements sends the refused input again.
 
 An owner that ends during a reset refuses the input that waits in the same way, for example when its
 node stops or a forced recovery has given the unit to another node. It does so as soon as it learns
 that it ends, because its node goes on with the reset only after the change that ends it. Dropping
 the processor releases that input as done, like everything else the processor holds.
 
-What waits is bounded by what the relays keep. Once as many batches wait as the processor's input
-relays may buffer for the unit (their `CAPACITY`), the owner leaves all further input in the relays
-until the reset has ended, the input of sibling branches included. While the owner is still
-preparing, one batch that waits is enough for that, until the preparation has ended.
+Because each branch has its own part in the relay, waiting batches of a branch covered by the reset
+stay unread in that branch's part (bounded by the relay's `CAPACITY`) and hold back only that
+branch's senders, while sibling branches outside the reset's scope keep reading.
 
 ### Branches That Are Moving
 

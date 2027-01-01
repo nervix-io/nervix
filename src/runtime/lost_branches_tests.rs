@@ -26,7 +26,7 @@ use nervix_models::{
     WasmRejectedStatePolicy, WindowBound, WindowStateLimit,
 };
 use nervix_primitives::{
-    sync::{CancellationToken, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 use nonzero_ext::nonzero;
@@ -45,7 +45,7 @@ use crate::{
         processor_branch_task::{ProcessorNodeChannels, ProcessorUnitStart, run_processor_unit},
         test_fixtures::{
             OptionalTestField, construction, domain, expression, install_unpaced_test_domain,
-            lost_branches_of, named, nonzero_capacity, publish_state_identity,
+            lost_branches_of, named, processor_feed::ProcessorFeed, publish_state_identity,
             schedule_parametrizer, string_branch_key, test_correlation_key_plan,
             test_inherited_key_plan, test_relay_boundary_services, test_schema,
         },
@@ -337,11 +337,9 @@ struct StandIn {
 impl StandIn {
     /// A stand-in for the branch that `work` counts.
     fn of(work: Option<BranchWork>) -> Self {
-        let (input, input_rx) = mpsc::channel(1);
         let (commands, mut command_rx) = mpsc::channel(1);
         let (stopping, told_to_stop) = oneshot::channel();
         let task = nervix_primitives::task::spawn(async move {
-            let _input = input_rx;
             let Some(command) = command_rx.recv().await else {
                 return;
             };
@@ -352,19 +350,8 @@ impl StandIn {
                 .send(())
                 .means_peer_left("test observer of a branch's stop");
         });
-        let branch = ProcessorBranchTask {
-            input,
-            commands,
-            delivery_lifetime: CancellationToken::new(),
-            task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            work,
-            continued_copy: None,
-            wasm_generation: None,
-            claimed: None,
-            rest_tx: None,
-            claim_rest: None,
-            claimed_copy: None,
-        };
+        let mut branch = ProcessorBranchTask::of_test_task(commands, task);
+        branch.work = work;
         Self {
             branch,
             told_to_stop,
@@ -477,10 +464,10 @@ async fn lose_the_branch_of_beta(kind: &Kind, units_node: UnitsNode) -> Said {
         told_to_stop.insert(name, stand_in.told_to_stop);
     }
 
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(1));
     let mut inputs = Vec::new();
     for relay in &kind.inputs {
-        inputs.push((relay.clone(), RelayRuntimeFanIn::new(input.new_receiver())));
+        let feed = ProcessorFeed::of_tenants(&runtime, &domain, relay, 1);
+        inputs.push(feed.input(&template.owner));
     }
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (_commands, commands) = mpsc::channel(1);

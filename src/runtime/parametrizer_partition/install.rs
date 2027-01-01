@@ -312,8 +312,8 @@ impl Runtime {
 
     /// Makes `service` this node's service of its partition in place of any other, and wakes the
     /// questions that wait for a move to end: the next one goes to the owner this service names.
-    /// The followers of `replaced`, the service it takes the place of, wake too, so that each finds
-    /// this one, whose view holds the same parts.
+    /// It takes over what the view of `replaced`, the service it takes the place of, holds of the
+    /// branches, and the followers of that one wake too, so that each finds this one.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -328,7 +328,7 @@ impl Runtime {
             .insert(partition_key(&service.subject), service.clone())
             && !Arc::ptr_eq(&replaced, service)
         {
-            replaced.supersede();
+            service.take_over_relay_parts_from(&replaced);
         }
         service.parametrizer_changes.announce_rescan();
         self.announce_partition_services();

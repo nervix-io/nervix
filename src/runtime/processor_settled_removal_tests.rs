@@ -384,7 +384,7 @@ async fn a_withheld_removal_is_offered_once_the_other_keys_claim_settles() {
 
     holder.forget(&beta).await;
     holder.save_owed().await;
-    assert_eq!(holder.offered_list(), Some(holder.instances.version()));
+    assert_eq!(holder.offered_list(), Some(holder.parts.version()));
 }
 
 /// The save made for a settled removal starts once the one before it has ended. The unit can give up
@@ -411,7 +411,7 @@ async fn a_settled_removal_is_withheld_with_a_key_given_up_before_its_save_start
 
     holder.forget(&beta).await;
     holder.save_owed().await;
-    assert_eq!(holder.offered_list(), Some(holder.instances.version()));
+    assert_eq!(holder.offered_list(), Some(holder.parts.version()));
 }
 
 /// A branch that the holder has outside its partition can end for good, for example because it
@@ -427,16 +427,16 @@ async fn a_branch_that_ended_for_good_withholds_no_settled_removal() {
     let mut holder = DrivenClaims::begin(&unit, unit.restored_branches(&restored).await);
 
     holder.forget(&beta).await;
-    assert!(holder.instances.remove(&Some(zeta)).is_some());
-    holder.moves.retain_held(&holder.instances);
+    assert!(holder.parts.remove(&Some(zeta)).is_some());
+    holder.moves.retain_held(&holder.parts);
     assert_eq!(unit.counts(), holding(3));
 
     holder.forget(&upsilon).await;
     holder.save_owed().await;
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
-    assert_eq!(holder.offered_list(), Some(holder.instances.version()));
+    assert_eq!(holder.offered_list(), Some(holder.parts.version()));
     assert_eq!(unit.counts(), holding(2));
-    holder.moves.confirm_forgotten(holder.instances.version());
+    holder.moves.confirm_forgotten(holder.parts.version());
     assert_eq!(unit.counts(), holding(0));
 }
 
@@ -458,7 +458,7 @@ async fn a_removal_whose_save_failed_is_offered_with_the_save_of_a_later_forget(
     let snapshot_due =
         holder
             .moves
-            .lifecycle_saved(&unit.runtime, &unit.domain, Some(failed), &holder.instances);
+            .lifecycle_saved(&unit.runtime, &unit.domain, Some(failed), &holder.parts);
     assert!(!snapshot_due, "the unit's snapshot comes in its own time");
 
     // The holder has no branch of this key, so nothing waits for the key's claimant.
@@ -468,5 +468,5 @@ async fn a_removal_whose_save_failed_is_offered_with_the_save_of_a_later_forget(
         .await;
     holder.save_owed().await;
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
-    assert_eq!(holder.offered_list(), Some(holder.instances.version()));
+    assert_eq!(holder.offered_list(), Some(holder.parts.version()));
 }

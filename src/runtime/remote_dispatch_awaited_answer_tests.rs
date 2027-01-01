@@ -21,11 +21,15 @@ use super::{
     *,
 };
 use crate::{
-    runtime::test_fixtures::{
-        counted_branch, domain, install_test_domain_execution, install_unpaced_test_domain, named,
-        quiesce_test_batch, receiver_run::ReceiverRun, string_branch_key,
-        tenant_parametrizer_schedule, test_parametrization, test_relay_boundary_services,
-        test_schema,
+    runtime::{
+        relay_boundary::{ReadUnits, RemoteRuntimeConsumers},
+        relay_unit::RouteChange,
+        test_fixtures::{
+            counted_branch, domain, install_test_domain_execution, install_unpaced_test_domain,
+            named, quiesce_test_batch, receiver_run::ReceiverRun, string_branch_key,
+            tenant_parametrizer_schedule, test_parametrization, test_reader,
+            test_relay_boundary_services, test_schema,
+        },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckRootTracker, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -37,17 +41,15 @@ const INCARNATION: u64 = 7;
 /// The sending node's boundary of relay `orders`, whose consumers `consumers` names.
 fn orders(
     receiver: &RestartingReceiver,
-    consumers: Vec<RemoteRuntimeConsumer>,
-) -> RelayBoundaryServices {
-    RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
-        0,
-        0,
+    consumers: &RemoteRuntimeConsumers,
+) -> Arc<RelayBoundaryServices> {
+    Arc::new(RelayBoundaryServices::new(
+        RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
         consumers,
         Some(receiver.dispatcher()),
         RelayPartitioning::Whole,
         Arc::new(AckRootTracker::default()),
-    )
+    ))
 }
 
 /// One row that `branch` accepted, and what its source hears of it.
@@ -98,19 +100,24 @@ async fn answer_an_uncounted_row(
 #[nervix_primitives::test]
 async fn a_row_the_relays_owner_admitted_is_counted_by_the_owner_alone() {
     let (receiver, mut run) = RestartingReceiver::start(8).await;
-    let services = orders(&receiver, Vec::new());
-    services.replace_owner_routes(RelayOwnerRoutes::single(named("node-2")));
+    let domain = domain("default");
+    install_unpaced_test_domain(receiver.runtime(), &domain);
+    let services = orders(&receiver, &RemoteRuntimeConsumers::default());
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named("node-2")),
+        RouteChange::Planned,
+    );
     let acme = counted_branch("acme");
     let (batch, source) = accepted_row(&acme);
 
-    let domain = domain("default");
     let relay = named("orders");
-    let executor = nervix_execution::Executor::default();
     let (delivery, delivered) = tokio::join!(
-        services.dispatch_to_owner(&domain, &relay, &batch, Unit::SINGLE, &executor),
+        receiver
+            .runtime()
+            .ingest_stream_boundary_message(&domain, &relay, &services, &batch),
         run.admit_next_batch(),
     );
-    assert!(matches!(delivery, OwnerDelivery::Admitted), "{delivery:?}");
+    delivery.assured("the relay's owner admits the batch");
     batch.ack_success();
     drop(batch);
 
@@ -122,28 +129,40 @@ async fn a_row_the_relays_owner_admitted_is_counted_by_the_owner_alone() {
 #[nervix_primitives::test]
 async fn a_row_a_consumer_elsewhere_admitted_is_counted_by_the_consumer_alone() {
     let (receiver, mut run) = RestartingReceiver::start(8).await;
+    let domain = domain("default");
+    install_unpaced_test_domain(receiver.runtime(), &domain);
     let relay = named::<RelayName>("orders");
-    let services = orders(
-        &receiver,
-        vec![RemoteRuntimeConsumer {
-            node_id: named("node-2"),
-            relay: relay.clone(),
-            mode: Some(AckMode::Attached),
-            unit_modes: BTreeMap::new(),
-        }],
+    let mut consumers = RemoteRuntimeConsumers::default();
+    consumers.add(
+        Some(&named("node-2")),
+        &test_reader("consumer"),
+        AckMode::Attached,
+        ReadUnits::Every,
+    );
+    let services = orders(&receiver, &consumers);
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named("node-1")),
+        RouteChange::Planned,
     );
     let acme = counted_branch("acme");
     let (batch, source) = accepted_row(&acme);
 
-    let faults = receiver.dispatcher().fault_injection.clone();
-    let (_owner, owner_stop) = watch::channel(RelayOwnerOrder::Serve);
-    let domain = domain("default");
     let (handed_on, delivered) = tokio::join!(
-        services.fanout_owner_batch(&domain, &relay, Unit::SINGLE, &batch, &faults, &owner_stop,),
+        receiver
+            .runtime()
+            .ingest_stream_boundary_message(&domain, &relay, &services, &batch),
         run.admit_next_batch(),
     );
-    handed_on.assured("the consumer's node admits the batch");
+    handed_on.assured("the owner accepts the batch and starts its forwarder");
+    batch.ack_success();
     drop(batch);
+    timeout(HANG_GUARD, async {
+        while acme.read().accepted {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the owner stops counting the row once the consumer's node admitted it");
 
     answer_an_uncounted_row(&run, &delivered, source, &acme).await;
     run.stop().await;
@@ -180,7 +199,9 @@ impl AnsweringNode {
         );
         let schema = test_schema(&[("value", ParseAsType::I64)]);
         let services = test_relay_boundary_services();
-        let consumer = services.add_local_runtime_consumer(AckMode::Attached);
+        let consumer = services
+            .fanout
+            .register_reader(&test_reader("consumer"), AckMode::Attached);
         install_test_domain_execution(
             runtime,
             &domain,
@@ -231,7 +252,14 @@ impl AnsweringNode {
                 channel_incarnation: [5; 16],
                 sequence: 0,
             },
-            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+            route: RelayPayloadRoute::Routed(Box::new(nervix_interconnect::RoutedRelayBatch {
+                first: RelayMessagePosition::new([1; 16], 0),
+                readers: vec![nervix_interconnect::RoutedReader {
+                    node: test_reader("consumer"),
+                    mode: AckMode::Attached,
+                }],
+                sessions: nervix_interconnect::RoutedSessions::Served,
+            })),
             domain: domain("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,
@@ -252,7 +280,7 @@ impl AnsweringNode {
             admission: None,
         };
         runtime
-            .handle_remote_stream_payload_with_owner_ingress(payload, false)
+            .receive_from_test(payload)
             .await
             .assured("the relay's consumer runs on this node");
         timeout(HANG_GUARD, self.consumer.recv())

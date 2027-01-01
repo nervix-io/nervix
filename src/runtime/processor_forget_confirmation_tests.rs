@@ -66,13 +66,8 @@ impl RepartitionedUnit {
     /// The same unit under a parametrizer that inherits its partitions. No count tells where such a
     /// key lies, so the unit publishes every key it restored until input or a claim settles it.
     fn inheriting(mut self) -> Self {
-        let inherited = |count| {
-            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(count))
-        };
-        self.transition.current = inherited(PARTITIONS);
-        self.transition.previous = inherited(FORMER_PARTITIONS);
+        self.inherit_partitions();
         self.fixture.divide_relays_by(self.transition.current);
-        self.fixture.template.partition_transition = Some(self.transition.clone());
         self
     }
 
@@ -127,7 +122,7 @@ impl DrivenClaims<'_> {
         let started = begin_holder_step(
             &self.context,
             &self.template,
-            &mut self.instances,
+            &mut self.parts,
             &mut steps,
             Some(&mut self.moves),
             &clock,
@@ -152,12 +147,12 @@ impl DrivenClaims<'_> {
             finish_forget(
                 &self.context,
                 &self.template,
-                &mut self.instances,
+                &mut self.parts,
                 Some(&mut self.moves),
                 forgotten,
             );
         }
-        assert!(!self.instances.contains_key(&Some(key.clone())));
+        assert!(!self.parts.contains_key(&Some(key.clone())));
         let Ok(answer) = answer.try_recv() else {
             panic!("the unit answers once it dropped the key");
         };
@@ -184,7 +179,7 @@ fn holding_unit(snapshot_interval: Duration) -> RepartitionedUnit {
 /// The holder as its node runs it.
 struct Holder {
     unit: RepartitionedUnit,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ProcessorFeed,
     processor: RunningProcessor,
 }
 
@@ -214,7 +209,7 @@ impl Holder {
 
     /// Runs `unit` from what its node holds of it.
     async fn run(unit: RepartitionedUnit) -> Self {
-        let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let input = unit.feed();
         let processor = unit.start(&input).await;
         unit.run_beside(HOLDER, processor.commands.clone());
         Self {
@@ -363,7 +358,7 @@ async fn forgets_share_the_save_that_starts_after_them_and_a_later_one_waits_for
     holder.saved().await;
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
     assert_eq!(unit.counts(), holding(3));
-    holder.moves.confirm_forgotten(holder.instances.version());
+    holder.moves.confirm_forgotten(holder.parts.version());
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(later.now_or_never(), Some(true));
     holder.store_owed();
@@ -389,7 +384,7 @@ async fn a_forget_whose_save_failed_waits_for_the_units_own_snapshot() {
         Some(LifecycleSaveEnd::Failed(Report::new(
             BranchLruSnapshotError::Persist { lsm: 1 },
         ))),
-        &holder.instances,
+        &holder.parts,
     );
     assert!(!snapshot_due, "the unit's snapshot comes in its own time");
     holder.store_owed();
@@ -402,7 +397,7 @@ async fn a_forget_whose_save_failed_waits_for_the_units_own_snapshot() {
         &unit.runtime,
         &unit.domain,
         &holder.template,
-        &holder.instances,
+        &holder.parts,
         &mut persisted,
     )
     .expect("the unit's own snapshot stores the list");
@@ -497,17 +492,20 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     );
 
     assert!(
-        holder.admit(&kept_now, 20).is_none(),
+        !holder.runs(&kept_now),
         "the record waits until the holder knows where its key lies"
     );
     let located = holder.progress(ClaimProgress::Located {
-        key: kept_now,
+        key: kept_now.clone(),
         result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });
-    assert_eq!(
-        located.released.len(),
-        1,
+    assert!(
+        located.install.is_none() && located.refused.is_none(),
+        "the holder runs the key's branch already"
+    );
+    assert!(
+        holder.runs(&kept_now),
         "the record runs in the branch the holder has"
     );
     assert!(
@@ -527,7 +525,7 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
         "the holder's local save leaves no copy for a new claim"
     );
     assert_eq!(unit.counts(), holding(1));
-    holder.moves.confirm_forgotten(holder.instances.version());
+    holder.moves.confirm_forgotten(holder.parts.version());
     assert!(!unit.is_found_to_hold(&given_away).await);
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(unit.stored(), named_branches(&[&kept]));

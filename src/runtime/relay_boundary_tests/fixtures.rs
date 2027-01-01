@@ -1,38 +1,141 @@
-//! Single-unit relay boundary observations for owner tests.
+//! One relay a test sends into, and what it sends.
 //!
 //! Layer: test harness.
-//! - **Owns.** Ingress-cancellation and relay-metric fixture accessors.
-//! - **Depends on.** The relay boundary harness and its typed runtime observations.
+//! - **Owns.** A relay on a runtime of its own, and the ways a producer's batch and a routed batch
+//!   enter it.
+//! - **Depends on.** The relay boundary harness and its production owners.
 //! - **Must not know.** Production control-plane orchestration or external connectors.
 
-use super::{
-    BranchKey, DomainName, RELAY_BUFFER_DIRECTION_CONCRETE, RelayBoundaryServices,
-    RelayMetricsHandle, RelayName, Runtime, Unit,
+use nervix_interconnect::{RoutedReader, RoutedSessions};
+use nervix_relay_channel::PlacesUsage;
+
+use super::*;
+use crate::runtime::{
+    relay_readers::KeptReaders,
+    relay_sending::{NotEntered, Reached},
 };
 
-/// Whether the ingress channel a producer of `branch` binds now, on a relay that is not divided
-/// into partitions, is cancelled from the start.
-pub(super) fn single_ingress_cancelled(
-    services: &RelayBoundaryServices,
-    branch: &Option<BranchKey>,
-) -> bool {
-    services
-        .ingress_slot(branch, Unit::SINGLE)
-        .cancellation()
-        .is_cancelled()
+/// A relay on a runtime of its own, which no other node reads.
+pub(in crate::runtime::relay_boundary) struct RelayUnderTest {
+    pub(in crate::runtime::relay_boundary) runtime: Runtime,
+    pub(in crate::runtime::relay_boundary) domain: DomainName,
+    pub(in crate::runtime::relay_boundary) relay: RelayName,
+    pub(in crate::runtime::relay_boundary) services: Arc<RelayBoundaryServices>,
 }
 
-pub(super) fn relay_metrics(
-    runtime: &Runtime,
-    domain: &DomainName,
-    relay: &RelayName,
-) -> RelayMetricsHandle {
-    runtime.inner.metrics.resolve_relay_metrics(
-        domain,
-        relay,
-        Unit::SINGLE,
-        None,
-        RELAY_BUFFER_DIRECTION_CONCRETE,
-        None,
-    )
+impl RelayUnderTest {
+    /// An unparametrized relay.
+    pub(in crate::runtime::relay_boundary) fn with_places(places: NonZeroUsize) -> Self {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        Self {
+            runtime,
+            domain,
+            relay: named("orders"),
+            services: test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(places)),
+        }
+    }
+
+    /// Registers the graph node `name` as a reader of the relay.
+    pub(in crate::runtime::relay_boundary) fn reader(
+        &self,
+        name: &str,
+        mode: AckMode,
+    ) -> RelayRuntimeFanIn {
+        self.services
+            .fanout
+            .register_reader(&test_reader(name), mode)
+    }
+
+    /// Holds the registration of every reader the relay has now, as a swap does from before it stops
+    /// the first of them until their successors read.
+    pub(in crate::runtime::relay_boundary) fn kept_readers(&self) -> KeptReaders {
+        let mut kept = KeptReaders::default();
+        self.services.fanout.keep_readers(&mut kept);
+        kept
+    }
+
+    /// Sends `batch` as a producer on this node does. The batch's own share stays the caller's.
+    pub(in crate::runtime::relay_boundary) async fn send(
+        &self,
+        batch: &RelayRecordBatch,
+    ) -> RelayDispatchResult {
+        self.runtime
+            .ingest_stream_boundary_message(&self.domain, &self.relay, &self.services, batch)
+            .await
+    }
+
+    /// Hands `batch` to `readers`, as a batch that the relay's owner on another node routed to them
+    /// here.
+    pub(in crate::runtime::relay_boundary) async fn route(
+        &self,
+        batch: &RelayRecordBatch,
+        readers: &[RoutedReader],
+    ) -> Result<Reached, NotEntered> {
+        self.route_with_sessions(batch, readers, RoutedSessions::Served)
+            .await
+    }
+
+    /// Hands `batch` to `readers` with explicit session delivery handling.
+    pub(in crate::runtime::relay_boundary) async fn route_with_sessions(
+        &self,
+        batch: &RelayRecordBatch,
+        readers: &[RoutedReader],
+        sessions: RoutedSessions,
+    ) -> Result<Reached, NotEntered> {
+        RoutedTestBatch {
+            runtime: &self.runtime,
+            domain: &self.domain,
+            relay: &self.relay,
+            services: &self.services,
+            batch,
+            readers,
+        }
+        .enter_with_sessions(sessions)
+        .await
+    }
+
+    /// Closes the relay's gates as `hold` does, once every sender that passed them is through.
+    pub(in crate::runtime::relay_boundary) async fn held(
+        &self,
+        hold: RelayHold,
+    ) -> Vec<RelayDispatchGateLease> {
+        self.held_in(None, hold).await
+    }
+
+    /// As [`Self::held`], for one partition of the relay, or for all of it without one.
+    pub(in crate::runtime::relay_boundary) async fn held_in(
+        &self,
+        unit: Option<Unit>,
+        hold: RelayHold,
+    ) -> Vec<RelayDispatchGateLease> {
+        let mut leases = self.services.fanout.engage_hold(
+            unit,
+            hold,
+            Instant::now() + Duration::from_secs(60),
+            "a change holds the relay",
+        );
+        for lease in &mut leases {
+            assert!(lease.wait_quiescent().await);
+        }
+        leases
+    }
+
+    /// How the places of an unparametrized relay's one part are used now.
+    pub(in crate::runtime::relay_boundary) fn places(&self) -> PlacesUsage {
+        self.services
+            .bind_part(&None, None)
+            .expect("an unparametrized relay has one part for every batch")
+            .part()
+            .usage()
+    }
+}
+
+/// The reader `name`, as a routed batch names it.
+pub(in crate::runtime::relay_boundary) fn routed_to(name: &str, mode: AckMode) -> RoutedReader {
+    RoutedReader {
+        node: test_reader(name),
+        mode,
+    }
 }

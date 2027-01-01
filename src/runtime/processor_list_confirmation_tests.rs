@@ -135,7 +135,7 @@ impl ReturnedNode {
 #[nervix_primitives::test]
 async fn a_promoted_window_unit_goes_by_the_list_its_partitions_owner_sends() {
     let mut node = ReturnedNode::new(OpenWindowFixture::promoted()).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = node.fixture.feed(&node.runtime, &node.domain);
     let processor = node
         .fixture
         .start(&node.runtime, &node.domain, &input, Vec::new());
@@ -163,7 +163,7 @@ async fn a_promoted_window_unit_goes_by_the_list_its_partitions_owner_sends() {
 async fn a_promoted_window_unit_goes_by_the_list_its_partitions_owner_confirms() {
     let mut node = ReturnedNode::new(OpenWindowFixture::promoted()).await;
     node.receive_the_present_list().await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = node.fixture.feed(&node.runtime, &node.domain);
     let processor = node
         .fixture
         .start(&node.runtime, &node.domain, &input, Vec::new());
@@ -218,7 +218,7 @@ async fn a_promoted_window_unit_reports_lost_branches_once_its_partitions_list_a
         Unit::SINGLE,
         owner.node.clone(),
     );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     processor
@@ -258,7 +258,7 @@ async fn a_window_that_moves_to_a_node_with_an_outdated_list_goes_on() {
     let mut fixture = OpenWindowFixture::new();
     fixture.template.parametrizer = Some(named("by_tenant"));
     let mut node = ReturnedNode::new(fixture).await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = node.fixture.feed(&node.runtime, &node.domain);
     // The owner before ended `acme` with its partition, so it hands over `beta` alone.
     let processor = node.fixture.spawn(
         &node.runtime,
@@ -304,7 +304,7 @@ async fn a_unit_that_restored_no_branch_asks_about_no_list() {
         owner.node.clone(),
         [],
     );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     processor.until_it_runs(&[]).await;
@@ -324,7 +324,7 @@ struct UnitThatRanOn {
     domain: DomainName,
     acme: Option<BranchKey>,
     beta: Option<BranchKey>,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ProcessorFeed,
     processor: RunningProcessor,
     /// The partition as its next owner decides it, whose list has not arrived yet.
     partition: TestBranchPartition,
@@ -343,7 +343,7 @@ impl UnitThatRanOn {
         let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
         let lost = parametrize(&mut fixture, &runtime, &domain);
         fixture.publish_relay_schemas(&runtime, &domain);
-        let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let input = fixture.feed(&runtime, &domain);
         // The next owner's list comes in a view of its own. The unit looks for it with every scan.
         let processor = fixture.spawn(
             &runtime,
@@ -358,7 +358,7 @@ impl UnitThatRanOn {
         for (branch, latency) in [(&acme, 10), (&beta, 100)] {
             place(&lost, branch, 0).await;
             let batch = fixture.input_batch(branch, latency, AckSet::empty());
-            input.broadcast(batch).await.expect("the input queues");
+            input.publish(batch).await;
         }
         processor
             .until_it_runs(&[(acme.clone(), Self::ACME), (beta.clone(), Self::BETA)])
@@ -454,9 +454,8 @@ async fn a_lost_branch_whose_key_has_a_new_one_already_counts_once() {
 
     unit.receive_the_older_list(AGAIN, both.clone());
     unit.input
-        .broadcast(unit.fixture.input_batch(&unit.beta, 200, AckSet::empty()))
-        .await
-        .expect("the input queues");
+        .publish(unit.fixture.input_batch(&unit.beta, 200, AckSet::empty()))
+        .await;
     unit.processor.until_it_runs(&both).await;
 
     assert_eq!(unit.lost_branches(), Some(1));

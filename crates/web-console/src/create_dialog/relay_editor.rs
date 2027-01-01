@@ -91,7 +91,7 @@ pub(super) fn RelayEditor(
             <p class="create-reference-invalid" role="alert">"The selected parametrizer's domain changed. Select a parametrizer again."</p>
         </Show>
         <label class="create-field">
-            <span>"Capacity · batches the relay owner buffers"</span>
+            <span>"Capacity · batches each branch can hold"</span>
             <input class="create-capacity" type="number" min="1"
                 prop:value=move || signals.relay.get().capacity
                 disabled=pending

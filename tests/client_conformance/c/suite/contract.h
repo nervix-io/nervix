@@ -2019,11 +2019,11 @@ static void test_memory_warnings_say_what_a_change_needs_that_its_servers_lack(v
                                         &at_least, &basis));
     REQUIRE(suite_equal(kind, kind_len, "INGESTOR") && suite_equal(name, name_len, "orders_in"));
     REQUIRE(planned == (uint64_t)6000 << 20 && !at_least && basis == NX_PLAN_BASIS_REQUEST);
-    /* The relay keeps one batch in each partition, and their number is not known. */
+    /* The relay keeps one batch in each branch, up to 3,000 branches. */
     REQUIRE(nx_memory_warnings_awaiting(warnings, 1, &kind, &kind_len, &name, &name_len, &planned,
                                         &at_least, &basis));
     REQUIRE(suite_equal(kind, kind_len, "RELAY") && suite_equal(name, name_len, "orders"));
-    REQUIRE(planned == (uint64_t)1 << 20 && at_least && basis == NX_PLAN_BASIS_MAXIMUM);
+    REQUIRE(planned == (uint64_t)3000 << 20 && !at_least && basis == NX_PLAN_BASIS_MAXIMUM);
     REQUIRE(!nx_memory_warnings_awaiting(warnings, 2, &kind, &kind_len, &name, &name_len, NULL, NULL,
                                          NULL));
 }

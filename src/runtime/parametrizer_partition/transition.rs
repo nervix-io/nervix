@@ -874,7 +874,9 @@ impl Runtime {
     }
 
     /// Moves an installed partition's service to the ones that only answer nodes still running the
-    /// revision before. It is found in one place or the other throughout.
+    /// revision before. It is found in one place or the other throughout. Its followers end with
+    /// the schedule that named it. Waking them lets each notice that its partition no longer runs
+    /// here.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -887,13 +889,11 @@ impl Runtime {
         let Some(service) = self.inner.parametrizer_partitions.get(partition) else {
             return;
         };
-        // Its followers on this node end with the revision; waking them lets each notice that its
-        // partition unit no longer runs here.
-        service.supersede();
         self.inner
             .previous_parametrizer_partitions
-            .insert((partition.clone(), service.subject.epoch), service);
+            .insert((partition.clone(), service.subject.epoch), service.clone());
         self.withdraw_partition_service(partition);
+        service.supersede();
     }
 
     /// Whether the partition `claim` asks is owned here and already left the transition of the

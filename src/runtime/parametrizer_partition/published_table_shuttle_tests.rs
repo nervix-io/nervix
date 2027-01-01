@@ -29,6 +29,7 @@ use super::{
         expiry::tests::{drain_idle, remove_drained},
         tests::{at, ordered, tenant},
     },
+    followers::FollowerTellRefusal,
     tests::{Stored, TENANTS, Table, complete_table, node, owner_from, owning, service},
     *,
 };
@@ -69,9 +70,9 @@ impl FollowerNews for Way<'_> {
         &self,
         _follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
+    ) -> Result<HeldBranchTable, FollowerTellRefusal> {
         if self.loses {
-            return Err(BranchExchangeRefusal::Operation(
+            return Err(FollowerTellRefusal::Operation(
                 RemoteOperationFailure::failed(
                     subject_failure(news.subject()),
                     "the news got lost on its way",
@@ -84,7 +85,7 @@ impl FollowerNews for Way<'_> {
                 std::future::ready(complete_table(&self.nodes.home, version))
             })
             .await
-            .map_err(BranchExchangeRefusal::Operation)
+            .map_err(FollowerTellRefusal::Operation)
     }
 }
 

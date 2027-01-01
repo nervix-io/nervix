@@ -90,6 +90,9 @@ impl IngestorLoopServices for IndividualSplittingFakeHost {
     fn connector_host(&self) -> nervix_connector::IngestorHost {
         self.inner.connector_host()
     }
+    fn transport_reports(&self) -> Box<dyn nervix_connector::IngestorTransportReports> {
+        self.inner.transport_reports()
+    }
     fn record_read(&self, outcome: nervix_connector::IngestorReadOutcome) {
         self.inner.record_read(outcome);
     }
@@ -99,31 +102,23 @@ impl IngestorLoopServices for IndividualSplittingFakeHost {
     async fn intake_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
-        self.inner
-            .intake_unacknowledged(messages, maintenance)
-            .await
+        self.inner.intake_unacknowledged(messages).await
     }
     async fn intake_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
-        self.inner.intake_acknowledged(messages, maintenance).await
+        self.inner.intake_acknowledged(messages).await
     }
     async fn intake_acknowledged_individual_splitting(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        mut maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<SplitIndividualIntake> {
         let consumed = self.split_at.min(messages.len());
         let mut outcomes = Vec::with_capacity(consumed);
         for message in messages.into_iter().take(consumed) {
-            let ack = self
-                .inner
-                .intake_acknowledged(vec![message], reborrow_maintenance(&mut maintenance))
-                .await?;
+            let ack = self.inner.intake_acknowledged(vec![message]).await?;
             outcomes.push(IndividualIntakeOutcome::Acknowledged(ack));
         }
         Ok(SplitIndividualIntake {
@@ -255,9 +250,17 @@ async fn individual_splitting_batch_settles_prefix_independently_and_returns_pau
     )
     .with_rate_limit_return(true);
     let cadence = cadence_of(retry_policy());
+    let service = TransportService::new(host.transport_reports(), cadence.clone());
 
-    let disposition =
-        handle_batch(&mut connector, &mut host, policy, cadence.wait(), messages).await;
+    let disposition = handle_batch(
+        &mut connector,
+        &mut host,
+        &service,
+        policy,
+        cadence.wait(),
+        messages,
+    )
+    .await;
     assert!(matches!(disposition, BatchDisposition::Retry(_)));
     assert_eq!(*acknowledged.lock(), vec![vec![0]]);
     assert_eq!(*rejected.lock(), vec![vec![1]]);
@@ -313,9 +316,17 @@ async fn individual_splitting_batch_pauses_once_all_prefix_deliveries_succeed() 
     )
     .with_rate_limit_return(true);
     let cadence = cadence_of(retry_policy());
+    let service = TransportService::new(host.transport_reports(), cadence.clone());
 
-    let disposition =
-        handle_batch(&mut connector, &mut host, policy, cadence.wait(), messages).await;
+    let disposition = handle_batch(
+        &mut connector,
+        &mut host,
+        &service,
+        policy,
+        cadence.wait(),
+        messages,
+    )
+    .await;
     assert!(matches!(disposition, BatchDisposition::PauseUntil(until) if until == pause_until));
     let mut confirmed = acknowledged.lock().clone();
     confirmed.sort();

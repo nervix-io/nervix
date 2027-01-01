@@ -214,7 +214,8 @@ impl PreparedProcessorBranch {
         })
     }
 
-    /// Start the branch's task with the input still pending for it.
+    /// Start the branch's task with the messages it still holds parked. It takes no input before its
+    /// unit lets it read.
     #[cfg_attr(
         nervix_lint,
         nervix::context(lifecycle, reason = "one processor branch installs its task handles")
@@ -243,8 +244,7 @@ impl PreparedProcessorBranch {
             node.pending_materialized = pending_materialized;
             wasm_generation = node.wasm_generation();
         }
-        let (input_tx, input_rx) = mpsc::channel(PROCESSOR_HANDOFF_CAPACITY);
-        let (command_tx, command_rx) = mpsc::channel(PROCESSOR_HANDOFF_CAPACITY);
+        let (command_tx, command_rx) = mpsc::channel(BRANCH_COMMAND_CAPACITY);
         let (snapshot_shutdown_tx, _) = watch::channel(false);
         let spawned = match branch.processors.get(&processor) {
             Some(node) => node.spawn_snapshot_task(
@@ -267,6 +267,12 @@ impl PreparedProcessorBranch {
             .unit_quiesce_counters(&context.domain, branch.owner.clone());
         let awaited_listing = branch.awaited_listing(&processor);
         let work = branch.work.clone();
+        let intake = BranchIntake::new(
+            branch.domain_clock.clone(),
+            incarnation,
+            quiesce_counters.clone(),
+        );
+        let reading = intake.offer();
         // A branch can come back with a result that is due already. It counts as work in motion
         // before the unit says that its branches are back.
         if let Ok(snapshot) = branch.domain_clock.snapshot() {
@@ -304,7 +310,7 @@ impl PreparedProcessorBranch {
             identity,
             branch,
             BranchTaskChannels {
-                input: input_rx,
+                intake,
                 commands,
                 claim_rest: claim_rest_wait,
             },
@@ -313,7 +319,7 @@ impl PreparedProcessorBranch {
             move_control,
         ));
         ProcessorBranchTask {
-            input: input_tx,
+            reading,
             commands: command_tx,
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
