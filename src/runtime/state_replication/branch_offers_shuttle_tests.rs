@@ -1,38 +1,65 @@
-//! The wait of an owner for its first replica and per-replica changed-branch offers, explored
-//! under Shuttle.
+//! The wait of an owner for its first replica, the task that offers an entity's changes and the
+//! per-replica changed-branch offers, explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariants that the assignment giving an owner its first replica is never
-//!   missed, and that per-replica changed-branch offers coalesce onto one worker per replica,
-//!   deliver the newest catalog cursor across send completion, replica return and schedule changes,
-//!   and leave no waiting task behind once unassigned or ended.
-//! - **Depends on.** The production wait, the production `BranchOfferLedger` and the Shuttle runner
-//!   of the model harness.
-//! - **Must not know.** What the owner offers its replica, or how an assignment is committed.
+//!   missed, that an owner's offers end up naming the list a save beside its loop stored however
+//!   that races the changes of its branches, and that per-replica changed-branch offers coalesce
+//!   onto one worker per replica, deliver the newest catalog cursor across send completion, replica
+//!   return and schedule changes, and leave no waiting task behind once unassigned or ended.
+//! - **Depends on.** The production wait, the production loop over a production branch lifecycle,
+//!   the production `BranchOfferLedger` and the Shuttle runner of the model harness.
+//! - **Must not know.** How a save stores a list, what a replica does with an offer, or how an
+//!   assignment is committed.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::time::Duration;
+
 use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::ClusterNodeName;
+use nervix_models::{CheckpointLineage, CheckpointRevision, ClusterNodeName, SchemaFingerprint};
 use nervix_primitives::{
     sync::{
         Arc, CancellationToken, StdArc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        blocking::Mutex,
         oneshot, watch,
     },
     task::TaskTracker,
 };
 
-use super::{BranchOfferHooks, BranchOfferLedger, report_first_replica};
-use crate::runtime::remote_dispatch::RemoteDispatchError;
+use super::{
+    BranchOfferHooks, BranchOfferLedger, ChangeOfferHooks, offer_changes_until_ended,
+    report_first_replica,
+};
+use crate::runtime::{
+    CheckpointLineageHandle, RuntimeState,
+    branch_lifecycle_state::{
+        BranchLifecycleCheckpoint, ChangedBranches, LifecycleReach, ReplicatedBranchLifecycle,
+    },
+    remote_dispatch::RemoteDispatchError,
+    test_fixtures::{branch_lifecycle_snapshot, string_branch_key},
+};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
+
+/// The owner history the entity of these checks runs in.
+const HISTORY: CheckpointLineage = CheckpointLineage::new(0);
+
+/// The list of branches on offer before the one [`LATER_LIST`] numbers is stored.
+const EARLIER_LIST: u64 = 5;
+
+/// The list of branches a save beside the unit's loop stores.
+const LATER_LIST: u64 = 6;
+
+/// Between two offers the modelled clock lets every other task run, however short this is.
+const BETWEEN_OFFERS: Duration = Duration::from_nanos(1);
 
 fn replica() -> ClusterNodeName {
     ClusterNodeName::parse("node-2").assured("a literal node name is valid")
@@ -65,6 +92,92 @@ fn an_assignment_racing_the_wait_for_a_first_replica() {
 #[test]
 fn shuttle_an_assignment_racing_the_wait_for_a_first_replica_is_never_missed() {
     check_interleavings(an_assignment_racing_the_wait_for_a_first_replica);
+}
+
+/// A holder that gives up a key for a settled claim ends the key's branch, and a save beside its loop
+/// stores the list without the branch for the replicas. Each signals the task that offers the
+/// holder's changes, in any order and whatever that task does then: it may wait for a signal or
+/// for its interval, or be making an offer. In the end it has offered that list together with the
+/// branch's end, and it never made the same offer twice in a row. The forget waits for the replicas
+/// to copy that list. Without the save's signal the task could stop at the list before and wait for
+/// ever, which Shuttle reports as a deadlock.
+fn a_list_stored_beside_the_end_of_its_branch() {
+    shuttle::future::block_on(async {
+        let lifecycle = Arc::new(ReplicatedBranchLifecycle::default());
+        let branch = string_branch_key("tenant", "acme");
+        lifecycle.publish(branch_lifecycle_snapshot(
+            EARLIER_LIST,
+            std::slice::from_ref(&branch),
+        ));
+        let state = RuntimeState::Deduplicator {
+            schema: SchemaFingerprint::from_digest([7; 32]),
+        };
+        let registration = lifecycle.catalog().register(branch, state, 1);
+        let (making, mut made) = watch::channel(Vec::new());
+        let offering = nervix_primitives::task::spawn({
+            let lifecycle = Arc::clone(&lifecycle);
+            async move {
+                let read = Mutex::new(None);
+                offer_changes_until_ended(
+                    lifecycle.catalog(),
+                    &lifecycle.offers_ended(),
+                    BETWEEN_OFFERS,
+                    ChangeOfferHooks {
+                        changes: || {
+                            let changes = lifecycle.changed_branches();
+                            *read.lock() = Some(changes);
+                            Some(changes)
+                        },
+                        offer: || {
+                            let changes: Option<ChangedBranches> = *read.lock();
+                            let changes = changes.expect("the task reads what it offers");
+                            making.send_modify(|made| made.push(changes));
+                            true
+                        },
+                    },
+                )
+                .await;
+            }
+        });
+        let saving = nervix_primitives::task::spawn({
+            let lifecycle = Arc::clone(&lifecycle);
+            async move {
+                let list = StdArc::new(BranchLifecycleCheckpoint::new(branch_lifecycle_snapshot(
+                    LATER_LIST,
+                    &[],
+                )));
+                lifecycle.install_own(
+                    &list,
+                    &CheckpointLineageHandle::from(HISTORY),
+                    LifecycleReach::Replicas,
+                );
+                // The store writes the list here.
+                nervix_primitives::task::yield_now().await;
+                lifecycle.catalog().signal_news();
+            }
+        });
+        drop(registration);
+
+        let everything = ChangedBranches {
+            lifecycle: Some(CheckpointRevision::new(HISTORY, LATER_LIST)),
+            catalog: lifecycle.catalog().cursor(),
+        };
+        made.wait_for(|made| made.last() == Some(&everything))
+            .await
+            .expect("the task makes offers for as long as the entity's owner runs");
+        saving.await.assured(MODEL_TASK_JOINS);
+        lifecycle.offers_ended().cancel();
+        offering.await.assured(MODEL_TASK_JOINS);
+        let made = made.borrow().clone();
+        for pair in made.windows(2) {
+            assert_ne!(pair[0], pair[1], "the replicas hear nothing twice in a row");
+        }
+    });
+}
+
+#[test]
+fn shuttle_a_list_stored_beside_the_end_of_its_branch_is_offered_with_it() {
+    check_interleavings(a_list_stored_beside_the_end_of_its_branch);
 }
 
 /// Concurrent changed-branch publications, send completion / `TargetLeft`, replica return, and a

@@ -432,9 +432,8 @@ impl LatestSnapshotWriter {
 pub(in crate::runtime) enum CopySelection {
     /// Only in place of an older revision, or of none.
     Newer,
-    /// In place of the same revision too. A revision counts what changed in a state, and two copies
-    /// at the same one can still be different bytes: a relay's names the assignment it was captured
-    /// under, and its next owner refuses the copy of an earlier one.
+    /// In place of the same revision too, so that a move stores exactly what it captured and
+    /// describes to the next owner, whatever copy of that revision the placement had.
     NotOlder,
     /// In place of whatever the placement selected, as a key that moved into it is: a revision the
     /// placement kept from an earlier lifetime of the key is not newer than it.

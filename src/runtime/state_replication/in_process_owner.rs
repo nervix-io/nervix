@@ -92,10 +92,8 @@ impl InProcessOwner {
             .runtime
             .branch_lifecycle(list)
             .expect("the owner keeps the entity's lifecycle");
-        lifecycle.announce_branches_changed(
-            owned.offered().map(|offered| offered.revision()),
-            owned.catalog().cursor(),
-        );
+        let changes = owned.changed_branches();
+        lifecycle.announce_branches_changed(changes.lifecycle, changes.catalog);
     }
 
     /// Fail every catalog read from now on.

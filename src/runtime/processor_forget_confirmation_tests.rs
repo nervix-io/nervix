@@ -42,6 +42,13 @@ use crate::runtime::{
 #[path = "processor_moved_key_offer_tests.rs"]
 mod moved_key_offers;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_settled_removal_tests.rs"]
+mod settled_removals;
+
 /// How a holder's node answers a claimant's request.
 type HolderAnswer = Result<PartitionTransitionAnswer, RemoteOperationFailure>;
 
@@ -186,7 +193,11 @@ impl Holder {
     /// new count places in the claimant, as the lifetimes 3 and 2, and `gamma`, which stays, as the
     /// lifetime 4.
     async fn start(snapshot_interval: Duration) -> Self {
-        let unit = holding_unit(snapshot_interval);
+        Self::start_on(holding_unit(snapshot_interval)).await
+    }
+
+    /// Starts `unit` from the stored list that [`Self::start`] describes.
+    async fn start_on(unit: RepartitionedUnit) -> Self {
         let mut branches = Vec::new();
         for (name, incarnation, latency) in [("beta", 3, 10), ("zeta", 2, 15), ("gamma", 4, 20)] {
             branches.push(OpenBranch {

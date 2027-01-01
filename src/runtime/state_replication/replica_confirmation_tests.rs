@@ -116,8 +116,7 @@ impl ClaimingUnit {
     /// keep a state that replicas copy.
     pub(super) fn with_replicas(replicas: &[&str]) -> Self {
         let unit = Self::without_branch_states(replicas);
-        // The first branch that publishes a state starts the unit's offers, once.
-        assert!(unit.lifecycle.claim_changed_branch_offers());
+        unit.lifecycle.note_published_branch_state();
         unit
     }
 

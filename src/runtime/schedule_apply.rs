@@ -2027,7 +2027,7 @@ impl Runtime {
                 Some(local_node_id),
             );
             if let Some(writer) =
-                self.spawn_materialized_stream_snapshot_task(assignment.persistence)
+                self.spawn_materialized_stream_snapshot_task(assignment.persistence.clone())
             {
                 placement
                     .tasks
@@ -2053,6 +2053,7 @@ impl Runtime {
                 if let Some(task) = self.spawn_materialized_stream_replica_poll_task(
                     shutdown_tx,
                     installer,
+                    assignment.persistence,
                     tasks.copies.clone(),
                 ) {
                     tasks.replication.push(task);
