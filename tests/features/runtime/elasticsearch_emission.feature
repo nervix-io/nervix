@@ -284,3 +284,202 @@ Feature: Elasticsearch index emission
       | cluster_size |
       | 1            |
       | 3            |
+
+  Scenario Outline: Replacing a refused Elasticsearch credential delivers a pending write without stopping the graph
+    Given a <cluster_size> node nervix cluster is started
+    And an Elasticsearch read-only resource is prepared
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE es_identity;
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE es_identity VERSION "{{es_readonly_identity}}";
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA reading (id STRING, device STRING, reading I64);
+      CREATE SCHEMA device_key (device STRING);
+      CREATE PARAMETRIZER by_device SCHEMA device_key TTL 5m MAX BRANCHES 64 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_device;
+      CREATE CLIENT PRODUCER INGESTOR measurements FROM SCHEMA reading
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO readings INHERIT ALL PARAMETRIZED BY by_device SET device = message.device
+        FLUSH IMMEDIATE;
+      CREATE ELASTICSEARCH CLIENT writer MAX REQUESTS 4 MOUNT es_identity VERSION 1
+        CONFIG { endpoint = '{{es_origin}}', connect_timeout_ms = 5000,
+                 api_key_file = '{{ es_identity }}/encoded-api-key', tls_ca_file = '{{ es_identity }}/ca.pem' }
+        EMITTER { timeout_ms = 15000 };
+      CREATE ELASTICSEARCH INDEX EMITTER stored FROM readings ATTACHED
+        TO writer INDEX '{{es_index}}' PROVISIONED DOCUMENT ID input.id
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
+        VALUES { 'device' = input.device, 'reading' = input.reading }
+        BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH IMMEDIATE;
+      START;
+      """
+    Given client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "id STRING, device STRING, reading I64"
+    And producer "measurements" submits batch "refused_pending" with rows
+      | id  | device | reading |
+      | one | alpha  | 10      |
+      | two | beta   | 20      |
+    Then within "30s" DESCRIBE EMITTER "stored" on the leader node contains
+      """
+      misconfigured:
+      """
+    And batch "refused_pending" remains pending for "300ms"
+    And the Elasticsearch index contains exactly these documents
+      """
+      []
+      """
+    When valid and invalid Elasticsearch writer replacements are prepared
+    And these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE es_identity VERSION "{{es_invalid_replacement}}";
+      UPLOAD RESOURCE es_identity VERSION "{{es_valid_replacement}}";
+      """
+    And these Plexus commands fail with "invalid client config key 'api_key_file'"
+      """
+      REBIND RESOURCE es_identity TO VERSION 2 FOR CLIENT writer;
+      """
+    Then batch "refused_pending" remains pending for "200ms"
+    When these Plexus commands are executed on the leader node
+      """
+      REBIND RESOURCE es_identity TO VERSION 3 FOR CLIENT writer;
+      """
+    Then the last command output contains
+      """
+      quiesce level: DYNAMIC
+      """
+    And the last command output contains
+      """
+      - kind=client name=writer from=1 to=3
+      """
+    And batch "refused_pending" completes
+    And within "30s" DESCRIBE EMITTER "stored" on the leader node contains
+      """
+      status: OK
+      """
+    And the Elasticsearch index contains exactly these documents
+      """
+      [{"device":"alpha","reading":10},{"device":"beta","reading":20}]
+      """
+    When producer "measurements" submits batch "after_repair" with rows
+      | id    | device | reading |
+      | three | alpha  | 30      |
+    Then batch "after_repair" completes
+    And the Elasticsearch index contains exactly these documents
+      """
+      [{"device":"alpha","reading":10},{"device":"beta","reading":20},{"device":"alpha","reading":30}]
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: Live Elasticsearch credential rebind preserves in-flight replies and ambiguous delivery handling
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE es_identity;
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE es_identity VERSION "{{es_identity}}";
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA reading (id STRING, device STRING, reading I64);
+      CREATE SCHEMA device_key (device STRING);
+      CREATE PARAMETRIZER by_device SCHEMA device_key TTL 5m MAX BRANCHES 64 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_device;
+      CREATE CLIENT PRODUCER INGESTOR measurements FROM SCHEMA reading
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO readings INHERIT ALL PARAMETRIZED BY by_device SET device = message.device
+        FLUSH IMMEDIATE;
+      CREATE ELASTICSEARCH CLIENT writer MAX REQUESTS 4 MOUNT es_identity VERSION 1
+        CONFIG { endpoint = '{{es_origin}}', connect_timeout_ms = 5000,
+                 api_key_file = '{{ es_identity }}/encoded-api-key', tls_ca_file = '{{ es_identity }}/ca.pem' }
+        EMITTER { timeout_ms = 15000 };
+      CREATE ELASTICSEARCH INDEX EMITTER stored FROM readings ATTACHED
+        TO writer INDEX '{{es_index}}' PROVISIONED DOCUMENT ID input.id
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
+        VALUES { 'device' = input.device, 'reading' = input.reading }
+        BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH IMMEDIATE;
+      START;
+      """
+    Given client "app" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "id STRING, device STRING, reading I64"
+    And producer "measurements" submits batch "confirmed_before" with rows
+      | id  | device | reading |
+      | one | alpha  | 10      |
+    Then batch "confirmed_before" completes
+    When valid and invalid Elasticsearch writer replacements are prepared
+    And another valid Elasticsearch writer replacement is prepared
+    And these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE es_identity VERSION "{{es_valid_replacement}}";
+      UPLOAD RESOURCE es_identity VERSION "{{es_second_valid_replacement}}";
+      """
+    And the next Elasticsearch bulk reply waits after forwarding
+    And producer "measurements" submits batch "held_reply" with rows
+      | id  | device | reading |
+      | two | beta   | 20      |
+    Then within "30s" the held Elasticsearch bulk exchange is waiting
+    Given client "operator" is connected to the leader node
+    When client "operator" begins executing these Plexus commands in the background
+      """
+      REBIND RESOURCE es_identity TO VERSION 2 FOR CLIENT writer;
+      """
+    Then the background Plexus execution is still running after "500ms"
+    When the held Elasticsearch bulk exchange is released
+    Then within "30s" the background Plexus execution succeeds after the release
+    And the last command output contains
+      """
+      quiesce level: DYNAMIC
+      """
+    And the last command output contains
+      """
+      - kind=client name=writer from=1 to=2
+      """
+    And batch "held_reply" completes
+    When the original Elasticsearch writer key is revoked
+    And producer "measurements" submits batch "after_held_rebind" with rows
+      | id    | device | reading |
+      | three | alpha  | 30      |
+    Then batch "after_held_rebind" completes
+    When the next Elasticsearch bulk reply will be lost after Elasticsearch accepts the write
+    And producer "measurements" submits batch "ambiguous_in_flight" with rows
+      | id   | device | reading |
+      | four | beta   | 40      |
+    Then within "30s" the held Elasticsearch bulk exchange is waiting
+    When client "operator" begins executing these Plexus commands in the background
+      """
+      REBIND RESOURCE es_identity TO VERSION 3 FOR CLIENT writer;
+      """
+    Then the background Plexus execution is still running after "500ms"
+    When the held Elasticsearch bulk exchange is released
+    Then within "30s" the background Plexus execution succeeds after the release
+    And batch "ambiguous_in_flight" reports only row 1 rejected
+    When producer "measurements" submits batch "after_ambiguous_rebind" with rows
+      | id   | device | reading |
+      | five | alpha  | 50      |
+    Then batch "after_ambiguous_rebind" completes
+    And Elasticsearch received exactly these create attempts by document ID
+      """
+      {"one":1,"two":1,"three":1,"four":1,"five":1}
+      """
+    And the Elasticsearch index contains exactly these documents
+      """
+      [{"device":"alpha","reading":10},{"device":"beta","reading":20},{"device":"alpha","reading":30},{"device":"beta","reading":40},{"device":"alpha","reading":50}]
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
