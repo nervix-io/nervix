@@ -181,12 +181,6 @@ impl RateLimit {
         }
         Ok(period)
     }
-
-    /// Whether every payload costs one unit of this allowance, so that the allowance alone bounds
-    /// how many payloads a read may take.
-    pub fn counts_payloads(&self) -> bool {
-        self.measure.is_none()
-    }
 }
 
 /// The `RATE LIMIT` clauses of one ingestor body, in the order it writes them. A payload is
@@ -318,29 +312,21 @@ const PAUSE_AND_SKIP: &[RateLimitBehavior] = &[RateLimitBehavior::Pause, RateLim
 /// `SKIP` only.
 const SKIP_ONLY: &[RateLimitBehavior] = &[RateLimitBehavior::Skip];
 
-/// How a `PAUSE`-capable ingestor entity leaves excess messages at its transport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RateLimitReturn {
-    /// Transitional pre-read budgeting for entities whose transport return operation has not
-    /// landed yet; removed by Rate Limit Behavior 09.
-    BudgetedRead,
-    /// The entity returns unconsumed positions to its transport when a `PAUSE` clause stops a
-    /// batch, and `guarantee` states what the transport has done when the operation answers.
-    Return { guarantee: &'static str },
-}
-
 /// Which `RATE LIMIT` behaviors an entity's delivery modes accept, and why any omitted behavior is
 /// refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitDeclaration {
-    /// Every declared delivery mode takes both `PAUSE` and `SKIP`.
-    PauseAndSkip { returns: RateLimitReturn },
-    /// `pause_modes` take both `PAUSE` and `SKIP`; every other declared delivery mode takes `SKIP`
-    /// only and refuses `PAUSE` with `pause_refusal`.
+    /// Every declared delivery mode takes both `PAUSE` and `SKIP`. When a `PAUSE` clause stops a
+    /// batch, the entity returns unconsumed positions to its transport, and `return_guarantee`
+    /// states what the transport has done when the operation answers.
+    PauseAndSkip { return_guarantee: &'static str },
+    /// `pause_modes` take both `PAUSE` and `SKIP` (returning unconsumed positions with
+    /// `return_guarantee`); every other declared delivery mode takes `SKIP` only and refuses
+    /// `PAUSE` with `pause_refusal`.
     PauseIn {
         pause_modes: &'static [IngestDeliveryKind],
         pause_refusal: RateLimitPauseRefusal,
-        returns: RateLimitReturn,
+        return_guarantee: &'static str,
     },
     /// Every declared delivery mode takes `SKIP` only and refuses `PAUSE` with `pause_refusal`.
     SkipOnly {
@@ -402,32 +388,19 @@ impl RateLimitDeclaration {
     }
 
     /// Whether this entity returns read messages to its transport unconsumed on `PAUSE` in
-    /// `delivery`, rather than sizing reads before taking messages from the transport.
+    /// `delivery`.
     pub fn supports_return(self, delivery: IngestDeliveryKind) -> bool {
         self.return_guarantee(delivery).is_some()
     }
 
-    /// The return guarantee declared for this entity's `PAUSE`-capable delivery modes, if the
-    /// entity declares a transport return operation.
+    /// The return guarantee declared for this entity's `PAUSE`-capable delivery modes.
     pub const fn return_guarantee_in_some_mode(self) -> Option<&'static str> {
         match self {
-            Self::PauseAndSkip {
-                returns: RateLimitReturn::Return { guarantee },
-            }
+            Self::PauseAndSkip { return_guarantee }
             | Self::PauseIn {
-                returns: RateLimitReturn::Return { guarantee },
-                ..
-            } => Some(guarantee),
-            Self::PauseAndSkip {
-                returns: RateLimitReturn::BudgetedRead,
-            }
-            | Self::PauseIn {
-                returns: RateLimitReturn::BudgetedRead,
-                ..
-            }
-            | Self::SkipOnly { .. }
-            | Self::Unheld
-            | Self::Paced => None,
+                return_guarantee, ..
+            } => Some(return_guarantee),
+            Self::SkipOnly { .. } | Self::Unheld | Self::Paced => None,
         }
     }
 
@@ -459,15 +432,13 @@ impl RateLimitDeclaration {
         }
     }
 
-    /// The refusal of one `RATE LIMIT` clause in `delivery`, checking entity support, `PAUSE`
-    /// eligibility in that delivery mode, and whether the entity declares a return operation for
-    /// measured `PAUSE`.
+    /// The refusal of one `RATE LIMIT` clause in `delivery`, checking entity support and `PAUSE`
+    /// eligibility in that delivery mode.
     pub fn behavior_refusal(
         self,
         entity: IngestorEntityKind,
         delivery: IngestDeliveryKind,
         behavior: RateLimitBehavior,
-        measured: bool,
     ) -> Option<RateLimitRefusal> {
         if let Some(refusal) = self.refusal(entity, delivery) {
             return Some(refusal);
@@ -497,9 +468,6 @@ impl RateLimitDeclaration {
                 }
                 Self::Unheld | Self::Paced => {}
             }
-            if measured && !self.supports_return(delivery) {
-                return Some(RateLimitRefusal::MeasuredPauseUnsupported { entity });
-            }
         }
         None
     }
@@ -510,23 +478,19 @@ impl RateLimitDeclaration {
         self,
         entity: IngestorEntityKind,
         behavior: RateLimitBehavior,
-        measured: bool,
     ) -> Option<RateLimitRefusal> {
         match self {
             Self::Paced => return Some(RateLimitRefusal::Paced { entity }),
             Self::Unheld => return None,
             Self::PauseAndSkip { .. } | Self::PauseIn { .. } | Self::SkipOnly { .. } => {}
         }
-        if behavior == RateLimitBehavior::Pause {
-            if let Self::SkipOnly { pause_refusal } = self {
-                return Some(RateLimitRefusal::PauseUnsupportedForEntity {
-                    entity,
-                    reason: pause_refusal,
-                });
-            }
-            if measured && !self.supports_return_in_some_mode() {
-                return Some(RateLimitRefusal::MeasuredPauseUnsupported { entity });
-            }
+        if behavior == RateLimitBehavior::Pause
+            && let Self::SkipOnly { pause_refusal } = self
+        {
+            return Some(RateLimitRefusal::PauseUnsupportedForEntity {
+                entity,
+                reason: pause_refusal,
+            });
         }
         None
     }
@@ -566,11 +530,6 @@ pub enum RateLimitRefusal {
         entity: IngestorEntityKind,
         reason: RateLimitPauseRefusal,
     },
-    #[error(
-        "{entity} ingestors cannot return a read message yet, so a measured RATE LIMIT clause \
-         cannot use PAUSE"
-    )]
-    MeasuredPauseUnsupported { entity: IngestorEntityKind },
 }
 
 #[cfg(test)]

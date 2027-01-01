@@ -323,10 +323,10 @@ producers all share it. An allowance starts full when its unit starts, after an 
 the unit or when the unit moves to another node, and nothing of it is stored. Its waits are on the
 node's physical clock, not the domain clock, so a paced or stopped domain clock changes nothing.
 
-Entities that declare `PAUSE` handle it in one of three ways:
+Entities that declare `PAUSE` handle it in one of two ways:
 
-- **Stop and return (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `SQS QUEUE`):** The ingestor
-  reads its delivery mode's full window without a pre-read budget, judges each payload in read
+- **Stop and return (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `RABBITMQ QUEUE`, `SQS QUEUE`):** The ingestor
+  reads its delivery mode's full window, judges each payload in read
   order against the clauses in written order, accepts or skips leading payloads, and stops at the
   first payload a `PAUSE` clause refuses. That payload and every payload read after it return to
   the transport unconsumed, their held bytes are released immediately, and the ingestor waits for

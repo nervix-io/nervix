@@ -2465,7 +2465,7 @@ the rejection of the refused batch and at the commit that reads it again; the mo
 regressions and the one- and three-node broker restart scenario own the driver evidence.
 
 The same lock keeps which partitions a
-[rate-limit return or read hold](./connector-contract.md#read-budgets-returning-excess-reads-and-rate-limit-holds)
+[rate-limit return or read hold](./connector-contract.md#returning-excess-reads-and-rate-limit-holds)
 paused, from the job that pauses them to the job that resumes them, and whether the driver refused to
 pause one the group assigned. Returning excess read positions on `PAUSE` records their earliest
 offsets in `RejectionFloors` under that same lock, pauses the assigned returned partitions
@@ -7266,7 +7266,7 @@ A read lasts until the host has taken in everything the read returned, and ends 
 returned nothing. The host counts what it takes in as its unit's work before the read ends, so a
 drain that looks at the reads first and at the work second misses neither. The read covers nothing
 that comes after the intake: no acknowledgement, no confirmation on the transport and no wait before
-another attempt, including a pre-read [`RATE LIMIT` allowance](#ingestor-rate-limit-allowances)
+another attempt, including a [`RATE LIMIT` allowance](#ingestor-rate-limit-allowances) pause
 wait. A drain waits for the answer to a read the loop has already
 [cancelled](./connector-contract.md#interrupted-reads) and for the intake or refusal of what it
 returned.
@@ -9571,29 +9571,33 @@ where it is answered.
 
 An ingestor that writes `RATE LIMIT` gives each execution unit one allowance, a
 `nervix-rate-limit` limiter of direct clauses that the one task admitting the unit's payloads owns:
-the broker loop's host, or a client connector's request intake. Admission and the read budget
-borrow it exclusively, so the allowance takes no lock and publishes nothing; the hold, rejection and
+the broker loop's host, or a client connector's request intake. Admission borrows it exclusively, so
+the allowance takes no lock and publishes nothing; the hold, return, rejection and
 program-rejection counters are children the unit resolves when it starts and withdraws with its
 other series. No shared map is reached by a read, a payload or a hold.
 
-A source-holding broker loop may wait for allowance before starting a read. Its timer ends at the
-allowance deadline or an intake change, and the loop services its ingest group's flush cadence
-meanwhile. The read count starts only when the loop asks the transport. At intake an excess
-payload becomes a `THROTTLED` refusal, so the read and its batch settlement can finish without
-waiting for allowance. A client producer's worker judges each row of a submitted batch in order:
+Every broker loop reads its delivery mode's full window without querying its allowance beforehand.
+At intake, `SKIP` consumes excess payloads as `THROTTLED` refusals, while on entities that support
+`PAUSE` (`KAFKA TOPIC`, `NATS STREAM`, `PULSAR TOPIC`, `RABBITMQ QUEUE` in acknowledged modes, and
+`SQS QUEUE`), `PAUSE` stops at the first refused payload, releases returned bytes, settles the
+consumed prefix, returns the remaining suffix through `BrokerIngestorConnector::return_positions`,
+and waits on the allowance deadline (`hold_for_allowance`). That wait ends at the allowance
+deadline or an intake change, and the loop services its ingest group's flush cadence and
+`IngestorReadHold` maintenance meanwhile. The read count covers only the read and its intake, not
+the return or pause wait. A client producer's worker judges each row of a submitted batch in order:
 `SKIP` consumes excess rows as `THROTTLED` errors and reports them with their wait duration, while
 `PAUSE` stops at the first excess row, admits earlier rows, answers the remaining suffix `NotTaken`
 (releasing credit immediately), and tells the endpoint to suspend admission across all producers of
 the ingestor until the limiter's refill instant.
 
 `shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops`
-exercises the pre-read wait. `shuttle_planned_operations_settle_an_excess_payload_once` covers
-a read that reaches its rate-limit decision while a planned operation drains the unit.
+exercises the post-return pause wait and transport maintenance across quiesce changes and stops.
+`shuttle_planned_operations_settle_an_excess_payload_once` covers a read that reaches its
+rate-limit decision while a planned operation drains the unit.
 `shuttle_per_row_judgement_answers_every_row_once_and_reopens_admission_no_earlier_than_the_limiter`
 exercises per-row client-producer judgement and `NotTaken` admission pauses against quiesce
 changes, producer ends and stops. The allowance's exclusive transactions keep the engine's Shuttle
-and Loom evidence. `rate-limit-capacity` holds the read budget's capacity equal to what admission
-takes at the same instant. The host path is async and takes no tracked lock.
+and Loom evidence. The host path is async and takes no tracked lock.
 
 Kafka's allowance maintenance pauses the consumer's fetches in one job of the existing per-consumer
 connector control turn and then polls the driver's stream on the ingestor's own task, as a read does,

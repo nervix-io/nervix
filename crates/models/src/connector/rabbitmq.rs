@@ -418,13 +418,11 @@ impl IngestorDeclaration for RabbitMqQueueIngestor {
                 crate::IngestDeliveryKind::AckParallel,
             ],
             pause_refusal: crate::RateLimitPauseRefusal::BrokerDeletesNoAck,
-            returns: crate::RateLimitReturn::Return {
-                guarantee: "the consumer is cancelled so the broker stops pushing deliveries, \
-                            every returned delivery and any unread buffered delivery is \
-                            negatively acknowledged with requeue on the channel it arrived on, \
-                            and the channel stays open for already-accepted deliveries and \
-                            heartbeats",
-            },
+            return_guarantee: "the consumer is cancelled so the broker stops pushing deliveries, \
+                               every returned delivery and any unread buffered delivery is \
+                               negatively acknowledged with requeue on the channel it arrived on, \
+                               and the channel stays open for already-accepted deliveries and \
+                               heartbeats",
         },
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",

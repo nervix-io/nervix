@@ -7256,21 +7256,6 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "crates/rate-limit/src/__fuzz__/tests__bolero_unit_capacity_is_exactly_what_admission_takes_before_it_waits/corpus"
-domain_version = 1
-features = []
-id = "rate-limit-capacity"
-invariant = "For up to three direct clauses and a forward clock, the unit capacity the read budget asks for is exactly how many one-unit payloads admission takes at that instant before one waits, an exhausted capacity returns at the instant admission names, and admission succeeds at that instant."
-manifest = "Cargo.toml"
-max_input_bytes = 64
-package = "nervix-rate-limit"
-random_iterations = 256
-source = "crates/rate-limit/src/tests.rs"
-test = "tests::bolero_unit_capacity_is_exactly_what_admission_takes_before_it_waits"
-test_target = "lib"
-
-[[target]]
-case_timeout_seconds = 10
 corpus = "crates/rate-limit/src/__fuzz__/tests__bolero_utc_generations_preserve_all_fields_at_the_same_anchor/corpus"
 domain_version = 1
 features = []

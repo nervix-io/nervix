@@ -164,7 +164,7 @@ impl RateLimitDraft {
         };
         if let Some(refusal) = IngestorEntityCapabilities::of(kind)
             .rate_limit
-            .behavior_refusal(kind, delivery, behavior, measure.is_some())
+            .behavior_refusal(kind, delivery, behavior)
         {
             return Err(Report::new(IngestorEntityDraftError::RateLimitRefused(
                 refusal,
@@ -263,19 +263,14 @@ impl IngestorEntityDraft {
             .allowed_behaviors_in_any_mode()
     }
 
-    /// Whether `behavior` is enabled for a row whose measure field is `measured` under the chosen
-    /// entity and delivery mode.
-    pub(super) fn rate_limit_behavior_enabled(
-        &self,
-        behavior: RateLimitBehavior,
-        measured: bool,
-    ) -> bool {
+    /// Whether `behavior` is enabled under the chosen entity and delivery mode.
+    pub(super) fn rate_limit_behavior_enabled(&self, behavior: RateLimitBehavior) -> bool {
         let (Some(kind), Some(delivery)) = (self.kind, self.delivery) else {
             return false;
         };
         IngestorEntityCapabilities::of(kind)
             .rate_limit
-            .behavior_refusal(kind, delivery, behavior, measured)
+            .behavior_refusal(kind, delivery, behavior)
             .is_none()
     }
 
@@ -1574,8 +1569,8 @@ mod tests {
         rabbitmq.delivery = Some(IngestDeliveryKind::NoAck);
         assert!(rabbitmq.offers_rate_limits());
         assert!(rabbitmq.rate_limits_enabled());
-        assert!(rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Skip, false));
-        assert!(!rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Pause, false));
+        assert!(rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Skip));
+        assert!(!rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Pause));
         rabbitmq.rate_limits = vec![skip_clause];
         rabbitmq
             .build()
@@ -1593,8 +1588,7 @@ mod tests {
         );
         rabbitmq.delivery = Some(IngestDeliveryKind::AckSequential);
         assert!(rabbitmq.rate_limits_enabled());
-        assert!(rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Pause, false));
-        assert!(rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Pause, true));
+        assert!(rabbitmq.rate_limit_behavior_enabled(RateLimitBehavior::Pause));
         rabbitmq
             .build()
             .assured("a RABBITMQ QUEUE in ACK SEQUENTIAL accepts counting PAUSE");

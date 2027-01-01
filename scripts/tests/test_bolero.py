@@ -584,7 +584,6 @@ class InventoryTests(unittest.TestCase):
             "relay-channel-operations",
             "staging-room-decisions",
             "authentication-quota-clock",
-            "rate-limit-capacity",
             "rate-limit-quota-bounds",
             "rate-limit-utc-generations",
             "vm-decimal-rounding-floats",

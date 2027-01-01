@@ -98,8 +98,8 @@ pub(super) struct FakeHost {
     pub(super) quiesce_change: Option<Arc<Notify>>,
     wake_suspension: bool,
     active: bool,
-    /// How many reads find the unit's allowance spent before it returns.
-    pub(super) spent_reads: usize,
+    /// How many splitting intakes pause and return their whole batch before admitting it.
+    pub(super) paused_intakes: usize,
     /// How the next polls taken in and payloads replayed fail, in order.
     pub(super) failed_intakes: VecDeque<IngestorIntakeError>,
     /// The node whose handle the loop hands its connector, which records what the connector did
@@ -128,7 +128,7 @@ impl FakeHost {
             quiesce_change: None,
             wake_suspension: false,
             active: true,
-            spent_reads: 0,
+            paused_intakes: 0,
             failed_intakes: VecDeque::new(),
             connector: nervix_connector_fake::FakeIngestorHost::default(),
             held_memory: None,
@@ -161,14 +161,6 @@ impl FakeHost {
 impl IngestorLoopServices for FakeHost {
     fn connector_host(&self) -> nervix_connector::IngestorHost {
         self.connector.host()
-    }
-
-    fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
-        let Some(remaining) = self.spent_reads.checked_sub(1) else {
-            return IngestorReadBudget::Take(window);
-        };
-        self.spent_reads = remaining;
-        IngestorReadBudget::WaitUntil(Instant::now() + Duration::from_secs(3_600))
     }
 
     fn record_read(&self, outcome: nervix_connector::IngestorReadOutcome) {
@@ -236,6 +228,32 @@ impl IngestorLoopServices for FakeHost {
                 observations: self.observations.clone(),
             },
         ))
+    }
+
+    async fn intake_acknowledged_splitting(
+        &mut self,
+        messages: Vec<IngestorIntakeMessage<'_>>,
+        maintenance: Option<&mut dyn IngestorReadHold>,
+    ) -> IngestorIntakeResult<SplitAcknowledgedIntake> {
+        if let Some(remaining) = self.paused_intakes.checked_sub(1) {
+            self.paused_intakes = remaining;
+            return Ok(SplitAcknowledgedIntake {
+                split: IngestorRateLimitSplit {
+                    consumed: 0,
+                    pause_until: Some(Instant::now() + Duration::from_secs(3_600)),
+                },
+                acknowledgement: None,
+            });
+        }
+        let consumed = messages.len();
+        let acknowledgement = self.intake_acknowledged(messages, maintenance).await?;
+        Ok(SplitAcknowledgedIntake {
+            split: IngestorRateLimitSplit {
+                consumed,
+                pause_until: None,
+            },
+            acknowledgement: Some(acknowledgement),
+        })
     }
 
     async fn flush(&mut self) -> IngestorIntakeResult<()> {
