@@ -27,7 +27,7 @@ use super::{
     BranchKey, ProcessorNodeCommand, Runtime, RuntimeStatePlacement,
     partition_claims::{
         CatalogedKey, ForgetAwaitedBy, ForgetOutcome, ForgetPage, ForgetPages, PartitionClaimError,
-        ReadCatalog,
+        ReadCatalog, UnitPartitionTransition,
     },
     processor_partition_moves::ClaimProgress,
     state_replication::{HeldBy, TakenOver, WhileMissing},
@@ -45,6 +45,9 @@ pub(super) struct ClaimedKeyForgets {
     pub(super) entity: NodeRef,
     pub(super) epoch: PartitionEpochNumber,
     pub(super) claimant: Unit,
+    /// The transition of this claimant unit, used to verify when a locally-forgotten branch has
+    /// ended across every partition view.
+    pub(super) transition: UnitPartitionTransition,
     /// Places the claimant's branch lifecycle, which names the keys it claimed.
     pub(super) lifecycle: RuntimeStatePlacement,
     /// How the claimant learns what came of a forget.
@@ -68,6 +71,7 @@ impl ClaimedKeyForgets {
         self,
         key: BranchKey,
         since: u64,
+        incarnation: Option<u64>,
         holders: Vec<Unit>,
         awaited_by: ForgetAwaitedBy,
     ) {
@@ -101,7 +105,7 @@ impl ClaimedKeyForgets {
                 let key = key.clone();
                 nervix_primitives::task::spawn(async move {
                     followup
-                        .confirm_after_local_forget(key, since, holder)
+                        .confirm_after_local_forget(key, since, incarnation, holder)
                         .await;
                 });
             }
@@ -109,17 +113,26 @@ impl ClaimedKeyForgets {
     }
 
     /// Confirms the removal on a holder's replicas after its local save released older input.
-    /// The claimant's replicas must have the branch before the holder offers that removal.
-    async fn confirm_after_local_forget(&self, key: BranchKey, since: u64, holder: Unit) {
+    /// The claimant's replicas must have the branch before the holder offers that removal, unless
+    /// the branch has already ended everywhere (with no partition view still naming it).
+    async fn confirm_after_local_forget(
+        &self,
+        key: BranchKey,
+        since: u64,
+        incarnation: Option<u64>,
+        holder: Unit,
+    ) {
         let page = ForgetPage::of(&key, holder);
         let taken = self.taken(&key, since);
         let result = self
             .runtime
-            .forget_claimed_keys(
+            .forget_claimed_keys_after_local_forget(
                 &self.claim_from(holder),
                 &page,
                 &taken,
-                ForgetAwaitedBy::Transition,
+                &self.transition,
+                &key,
+                incarnation,
                 &self.ended,
             )
             .await;
@@ -216,6 +229,7 @@ impl ClaimedKeyForgets {
                             nervix_primitives::task::spawn(self.clone().forget(
                                 key,
                                 since,
+                                None,
                                 vec![holder],
                                 ForgetAwaitedBy::Transition,
                             ));

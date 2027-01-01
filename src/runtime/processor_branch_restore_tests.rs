@@ -562,13 +562,23 @@ impl OpenWindowFixture {
         domain: &DomainName,
         input: &ProcessorFeed,
     ) -> RunningProcessor {
+        self.start_in_transition_scanning(runtime, domain, input, Duration::from_secs(60))
+    }
+
+    fn start_in_transition_scanning(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        input: &ProcessorFeed,
+        expiration_scan_interval: Duration,
+    ) -> RunningProcessor {
         self.spawn(
             runtime,
             domain,
             input,
             Vec::new(),
             true,
-            Duration::from_secs(60),
+            expiration_scan_interval,
         )
     }
 

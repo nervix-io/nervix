@@ -49,6 +49,8 @@ impl ProcessorPartitionMoves {
         if save.runs() {
             return;
         }
+        let runtime = &context.runtime_handle;
+        self.release_replicated_withheld_forgets(runtime, &context.domain);
         let holdings = &self.holdings;
         let Some(due) = self
             .lifecycle
@@ -56,7 +58,6 @@ impl ProcessorPartitionMoves {
         else {
             return;
         };
-        let runtime = &context.runtime_handle;
         match branch_lru_placement(runtime, &context.domain, template) {
             Ok(placement) => {
                 let revision = parts.version();

@@ -5943,9 +5943,20 @@ keeps the key meanwhile, and the count change ends that much later. A node that 
 leaves the assignment with the next schedule, whether another one can take its place or not, so the
 wait never hangs on it.
 
-A claimed branch can end while its forget still waits. The claimant then asks nobody: once no
-partition names the branch any more, the holder drops it by itself. If a step of the unit gives the
-branch another state, as a WASM reset does, the wait goes on for that one.
+A claimed branch can end while its forget still waits. For an ordinary transition forget where the
+holder still keeps its local copy, the claimant asks nobody: once no partition names the branch any
+more, the holder drops it by itself. A `Stored` forget (used when older input waits at a former
+partition of a grown topic) is different: the holder has already dropped its local copy and keeps
+only the pending removal published until a follow-up `Replicated` forget settles it. That follow-up
+wait watches both the claimant's catalog and the parametrizer's partition views, ending once the
+branch is absent from the catalog and every partition view confirms its incarnation is gone
+everywhere, and sends the follow-up `Replicated` forget so the holder offers the removal to its
+replicas and drops the key from its published holdings. If the claimant stopped or moved after
+sending `Stored`, the holder's own partition-table pass promotes the ended pending removal and
+confirms it on its replicas. Once a regular snapshot of the holder has already been offered to and
+confirmed by its replicas, a withheld `Stored` forget no longer holds back early offers for other
+settled removals. If a step of the unit gives the branch another state while its partition still
+names it, as a WASM reset does, the wait goes on for that replacement state.
 
 The end of the unit's moves ends the wait, and the holder keeps the key. Whoever runs the unit next
 finds it in the holder's catalog. A unit that has the key waits for its replicas anew, because it
@@ -5990,9 +6001,11 @@ copy](#what-a-replica-already-holds). No state is copied twice. The holder keeps
 one to two publication intervals longer.
 
 `shuttle_a_replica_that_has_a_claimed_branch_already_ends_the_wait_for_it`,
-`shuttle_a_replica_in_the_place_of_a_lost_one_ends_the_wait_for_a_claimed_branch` and
-`shuttle_a_branch_given_another_state_ends_the_wait_for_its_replicas` race the wait with what can
-end it. `shuttle_a_look_at_the_replicas_never_takes_back_what_a_wait_asks_them` races it with the
+`shuttle_a_replica_in_the_place_of_a_lost_one_ends_the_wait_for_a_claimed_branch`,
+`shuttle_a_branch_given_another_state_ends_the_wait_for_its_replicas`,
+`shuttle_a_branch_ending_while_replicas_confirm_always_ends_the_wait` and
+`shuttle_a_state_replacement_with_branch_end_watch_waits_for_the_new_state` race the wait with what
+can end it. `shuttle_a_look_at_the_replicas_never_takes_back_what_a_wait_asks_them` races it with the
 answer to an offer of the same key while the schedule replaces a replica. The scenario `A key whose
 new partition is lost for good before a replica has the key goes on from its former partition` stops
 the server of a partition that has just taken keys over, for all three claimants. `A key keeps its

@@ -68,7 +68,7 @@ use super::{
         CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetAwaitedBy, ForgetPage,
         LocatedKey, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
-    partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker},
+    partition_holdings::{ForgetAdmission, ForgetOffer, HolderReply, HoldingsTracker},
     partition_key_handover::{EndedHandover, KeyHandovers},
     processor_branch_activity::BranchActivity,
     processor_branch_task::{
@@ -351,6 +351,9 @@ pub(super) enum ClaimProgress {
         key: BranchKey,
         /// The first revision of the unit's lifecycle that names the key.
         since: u64,
+        /// The claimed branch's incarnation, when known, so a follow-up replica forget can tell
+        /// when the branch ended everywhere rather than undergoing a state replacement.
+        incarnation: Option<u64>,
         copies: LocatedKey,
     },
     /// The holder of `page` confirmed that it forgot the page's keys, or why it did not.
@@ -532,6 +535,9 @@ pub(super) struct ProcessorPartitionMoves {
     /// claim is awaited any more, the forgets that follow a claim then travel as ones that input
     /// waits for.
     holder_waits: bool,
+    /// The newest holder-side replica-confirmation revision already being awaited for ended
+    /// forgotten keys, preventing duplicate confirmation tasks across maintenance passes.
+    ended_forget_wait_revision: Option<u64>,
     /// What the waits for keys whose branches go on in other units share.
     handovers: Arc<KeyHandovers>,
     /// The scope whose guest state a WASM state reset is replacing in this unit, until the unit
@@ -583,7 +589,7 @@ impl ProcessorPartitionMoves {
         );
         let entries = parts.snapshot_entries();
         let forgets = ForgetAdmission::of(runtime, unit.clone());
-        let holdings = HoldingsTracker::begin(
+        let holdings = HoldingsTracker::begin_branches(
             runtime,
             unit,
             &transition,
@@ -595,7 +601,7 @@ impl ProcessorPartitionMoves {
                     epoch = Some(origin.epoch);
                 }
                 let standing = inherited_copy_standing(epoch, entry.incarnation, entry.claimed_in);
-                (entry.key.clone(), standing)
+                (entry.key.clone(), Some(entry.incarnation), standing)
             }),
         );
         // The keys of an inherited parametrizer have no partition of their own to compare: each is
@@ -628,6 +634,7 @@ impl ProcessorPartitionMoves {
             offers: OfferedClaims::default(),
             takeovers: RestedTakeoverChecks::default(),
             holder_waits: false,
+            ended_forget_wait_revision: None,
             handovers,
             replaced: watch::channel(None).0,
             builds,
@@ -679,6 +686,121 @@ impl ProcessorPartitionMoves {
     /// Whether the unit is finding or claiming a key with `fingerprint`.
     pub(super) fn is_moving_fingerprint(&self, fingerprint: BranchKeyFingerprint) -> bool {
         self.claimant.is_moving_fingerprint(fingerprint)
+    }
+
+    /// Whether the unit still publishes any locally-forgotten key awaiting replica confirmation.
+    pub(super) fn has_pending_forgotten_removals(&self) -> bool {
+        self.holdings.has_pending_forgotten()
+    }
+
+    /// Lifts `AwaitClaimant` on locally-forgotten keys whose removal revision was already offered
+    /// to and confirmed by all of this holder's assigned replicas (for example, via a regular
+    /// snapshot), so they stop holding back early offers for other settled removals.
+    pub(super) fn release_replicated_withheld_forgets(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+    ) {
+        if !self.holdings.has_pending_forgotten() {
+            return;
+        }
+        let Some(placement) = self.lifecycle_placement(runtime, domain) else {
+            return;
+        };
+        self.holdings
+            .allow_removal_offer_if(|_key, _incarnation, revision, offer| {
+                offer == ForgetOffer::AwaitClaimant
+                    && runtime.offered_lifecycle_held_by_replicas(&placement, revision)
+            });
+    }
+
+    /// Lets pending forgotten keys whose branches have ended everywhere be offered to this unit's
+    /// replicas, and confirms them on the holder's replicas even if the claimant restarted or
+    /// moved after sending `Stored`.
+    pub(super) fn settle_ended_forgets(
+        &mut self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        parts: &mut ProcessorParts,
+    ) {
+        if !self.holdings.has_pending_forgotten() {
+            return;
+        }
+        let mut has_ended_key = false;
+        self.holdings
+            .allow_removal_offer_if(|key, incarnation, _revision, offer| {
+                let Some(incarnation) = incarnation else {
+                    return false;
+                };
+                let ended = runtime.branch_partition_views_hold_incarnation(
+                    domain,
+                    &self.transition.parametrizer,
+                    &self.transition,
+                    key,
+                    incarnation,
+                ) == Some(false);
+                if ended {
+                    has_ended_key = true;
+                }
+                ended && offer == ForgetOffer::AwaitClaimant
+            });
+        if !has_ended_key {
+            return;
+        }
+        self.release_replicated_withheld_forgets(runtime, domain);
+        if !self.holdings.may_offer_removals(false) {
+            return;
+        }
+        let Some(unreplicated) = self.holdings.unreplicated_revision() else {
+            return;
+        };
+        if self
+            .ended_forget_wait_revision
+            .is_some_and(|waiting| waiting >= unreplicated)
+        {
+            return;
+        }
+        let offer_revision = Self::next_lifecycle(parts);
+        let stored = self.lifecycle.await_forget(offer_revision, true);
+        self.ended_forget_wait_revision = Some(offer_revision);
+        let Some(placement) = self.lifecycle_placement(runtime, domain) else {
+            return;
+        };
+        let runtime = runtime.clone();
+        let commands = self.commands.clone();
+        let epoch = self.transition.epoch;
+        let subject = RemoteOperationSubject::entity(
+            domain,
+            self.entity.kind,
+            ModelName::from(&self.entity.identifier),
+        );
+        let wait = self
+            .builds
+            .child_token()
+            .run_until_cancelled_owned(async move {
+                if !stored.reached().await {
+                    return;
+                }
+                let Ok(held) = runtime
+                    .wait_for_holder_replicas(subject, placement, offer_revision)
+                    .await
+                else {
+                    return;
+                };
+                let (response, _answered) = nervix_primitives::sync::oneshot::channel();
+                commands
+                    .send(ProcessorNodeCommand::PartitionForgetReplicated {
+                        epoch,
+                        revision: offer_revision,
+                        held,
+                        response,
+                    })
+                    .await
+                    .means_shutdown(
+                        "processor holder confirming ended forgotten keys on its replicas",
+                    );
+            });
+        nervix_primitives::task::spawn(wait);
     }
 
     /// Checks whether any resting misplaced branch in `parts` has been taken over by its
@@ -858,6 +980,7 @@ impl ProcessorPartitionMoves {
     /// may now stop publishing those keys as pending in this partition transition.
     pub(super) fn confirm_forgotten(&mut self, revision: u64) {
         if self.holdings.observe_replicated(revision) {
+            self.ended_forget_wait_revision = None;
             self.publish();
         }
     }
@@ -974,7 +1097,8 @@ impl ProcessorPartitionMoves {
                 },
             );
             let copies = LocatedKey::only_in(holder);
-            self.spawn_recorded(concrete.clone(), parts.version(), copies);
+            let incarnation = parts.incarnation_of(&Some(concrete.clone()));
+            self.spawn_recorded(concrete.clone(), parts.version(), incarnation, copies);
             self.publish();
             return KeyAdmission::Awaited;
         }
@@ -1154,14 +1278,25 @@ impl ProcessorPartitionMoves {
     /// Reports the installed claim of `key`, which came from the newest of its `copies`, once a
     /// lifecycle that names it is stored. The unit's does from revision `since` on. The end of these
     /// moves ends the wait without a report.
-    fn spawn_recorded(&mut self, key: BranchKey, since: u64, copies: LocatedKey) {
+    fn spawn_recorded(
+        &mut self,
+        key: BranchKey,
+        since: u64,
+        incarnation: Option<u64>,
+        copies: LocatedKey,
+    ) {
         let stored = self.lifecycle.await_claim(since);
         let commands = self.commands.clone();
         nervix_primitives::task::spawn(async move {
             if stored.reached().await {
                 commands
                     .send(ProcessorNodeCommand::PartitionClaim(
-                        ClaimProgress::Recorded { key, since, copies },
+                        ClaimProgress::Recorded {
+                            key,
+                            since,
+                            incarnation,
+                            copies,
+                        },
                     ))
                     .await
                     .means_shutdown("processor unit awaiting a stored lifecycle");
@@ -1183,6 +1318,7 @@ impl ProcessorPartitionMoves {
             entity: self.entity.clone(),
             epoch: self.transition.epoch,
             claimant: self.transition.unit,
+            transition: self.transition.clone(),
             lifecycle,
             commands: self.commands.clone(),
             ended: self.builds.clone(),
@@ -1274,7 +1410,7 @@ impl ProcessorPartitionMoves {
         nervix_primitives::task::spawn(async move {
             if stored.reached().await {
                 forgets
-                    .forget(key, since, holders, ForgetAwaitedBy::Transition)
+                    .forget(key, since, None, holders, ForgetAwaitedBy::Transition)
                     .await;
             }
         });
@@ -1282,12 +1418,14 @@ impl ProcessorPartitionMoves {
 
     /// Has every unit with one of the `copies` of `key` forget it. A stored lifecycle of this unit
     /// names the key, which the unit's does from revision `since` on.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_forgets(
         &self,
         runtime: &Runtime,
         domain: &DomainName,
         key: BranchKey,
         since: u64,
+        incarnation: Option<u64>,
         copies: LocatedKey,
         awaited_by: ForgetAwaitedBy,
     ) {
@@ -1306,7 +1444,7 @@ impl ProcessorPartitionMoves {
                 nervix::lifecycle_call,
                 "a holder forgets one claimed key once its claimant and the claimant's replicas \
                  have it",
-                forgets.forget(key, since, holders, awaited_by)
+                forgets.forget(key, since, incarnation, holders, awaited_by)
             )
             .await;
         });
@@ -1489,8 +1627,13 @@ impl ProcessorPartitionMoves {
                 }
                 self.finish_install(context, template, parts, install, *built);
             }
-            ClaimProgress::Recorded { key, since, copies } => {
-                self.settle_claim(runtime, domain, key, since, copies);
+            ClaimProgress::Recorded {
+                key,
+                since,
+                incarnation,
+                copies,
+            } => {
+                self.settle_claim(runtime, domain, key, since, incarnation, copies);
             }
             ClaimProgress::HandedOver(EndedHandover { key, end }) => match end.refusal() {
                 None => {
@@ -1702,13 +1845,14 @@ impl ProcessorPartitionMoves {
         domain: &DomainName,
         key: BranchKey,
         since: u64,
+        incarnation: Option<u64>,
         copies: LocatedKey,
     ) {
         self.claimant.installed_claim_settled(&key);
         self.holdings.claimed_one();
         self.publish();
         let awaited_by = ForgetAwaitedBy::after_claim(self.holder_waits);
-        self.spawn_forgets(runtime, domain, key, since, copies, awaited_by);
+        self.spawn_forgets(runtime, domain, key, since, incarnation, copies, awaited_by);
         if self.claimant.waiting() == 0 {
             self.holder_waits = false;
         }
@@ -1855,7 +1999,8 @@ impl ProcessorPartitionMoves {
             if self.has_installed(parts, &key) && self.table_names(runtime, domain, parts, &key) {
                 let branch = Some(key.clone());
                 let copies = LocatedKey::only_in(holder);
-                self.settle_claim(runtime, domain, key, since, copies);
+                let incarnation = parts.incarnation_of(&branch);
+                self.settle_claim(runtime, domain, key, since, incarnation, copies);
                 relays.let_read_at_unit_end(parts, &branch);
             }
         }
@@ -2017,7 +2162,7 @@ impl ProcessorPartitionMoves {
                     self.publish();
                     self.named_since = parts.version();
                     if self.claimant.is_parked(&key) {
-                        self.spawn_recorded(key, self.named_since, copies);
+                        self.spawn_recorded(key, self.named_since, Some(incarnation), copies);
                     } else {
                         self.lifecycle.note_unawaited(self.named_since);
                     }

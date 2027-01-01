@@ -766,6 +766,7 @@ pub(super) async fn run_processor_unit_with_relays(
                     moves.retain_held(&parts);
                     moves.settle_owed_forgets(&runtime_handle, &domain, &mut parts, &confirmation);
                     if confirmation.every_list_decides() {
+                        moves.settle_ended_forgets(&runtime_handle, &domain, &mut parts);
                         moves.check_resting_misplaced(
                             &runtime_handle,
                             &domain,
@@ -1163,7 +1164,10 @@ pub(super) async fn run_processor_unit_with_relays(
                             .is_some_and(|transition| transition.needs_key_lookup()))
                     || moves
                         .as_ref()
-                        .is_some_and(ProcessorPartitionMoves::may_owe_forgets);
+                        .is_some_and(ProcessorPartitionMoves::may_owe_forgets)
+                    || moves
+                        .as_ref()
+                        .is_some_and(ProcessorPartitionMoves::has_pending_forgotten_removals);
                 continue;
             }
             // Whatever an owner confirmed makes the comparison of the restored branches due, and

@@ -535,3 +535,79 @@ fn several_branches_are_held_by_the_replicas_that_have_each_of_them() {
     assert_eq!(both.clone().along_with(HeldBy::Nobody), both);
     assert_eq!(HeldBy::Nobody.along_with(both.clone()), both);
 }
+
+/// A follow-up replica wait with a branch-end watch ends with [`HeldBy::Nobody`] once the branch
+/// is missing from the catalog AND no partition table names it any more, in either order, while a
+/// temporary absence during a state replacement (where the partition still names the branch) keeps
+/// waiting for the replacement state.
+#[nervix_primitives::test]
+async fn a_missing_branch_wait_ends_once_no_partition_names_it_but_waits_through_a_state_replacement()
+ {
+    let unit = ClaimingUnit::with_replicas(&[REPLICA]);
+    let replicas = unit.replicas();
+    let ended = CancellationToken::new();
+
+    // Case 1: State replacement (WASM reset) — branch temporarily leaves catalog while partition
+    // still names it (`flag = false`). Wait must stay pending until replacement state confirms.
+    let acme = tenant("acme");
+    let acme_taken = taken_over(&acme);
+    let first = unit.begin(&acme, CLAIMED);
+    let (_replace_tx, replace_rx) = watch::channel(false);
+    let mut replace_wait = pin!(replicas.until_they_hold_with_end(
+        &acme_taken,
+        WhileMissing::Wait,
+        unit.schedules(),
+        BranchEndSource::Flag(replace_rx),
+        &ended,
+    ));
+    assert!(futures_util::poll!(replace_wait.as_mut()).is_pending());
+    unit.end(first);
+    assert!(
+        futures_util::poll!(replace_wait.as_mut()).is_pending(),
+        "a state replacement while the partition keeps the branch must keep waiting"
+    );
+    let _replacement = unit.begin(&acme, 1);
+    unit.stored_by(REPLICA, &list(), NAMING + 1);
+    assert!(futures_util::poll!(replace_wait.as_mut()).is_pending());
+    unit.stored_by(REPLICA, &state_of(&acme), 1);
+    assert_eq!(replace_wait.await, Some(held_by(&[REPLICA])));
+
+    // Case 2: Catalog drops branch first, then partition table removes it.
+    let beta = tenant("beta");
+    let beta_taken = taken_over(&beta);
+    let beta_branch = unit.begin(&beta, CLAIMED);
+    let (beta_tx, beta_rx) = watch::channel(false);
+    let mut beta_wait = pin!(replicas.until_they_hold_with_end(
+        &beta_taken,
+        WhileMissing::Wait,
+        unit.schedules(),
+        BranchEndSource::Flag(beta_rx),
+        &ended,
+    ));
+    assert!(futures_util::poll!(beta_wait.as_mut()).is_pending());
+    unit.end(beta_branch);
+    assert!(futures_util::poll!(beta_wait.as_mut()).is_pending());
+    beta_tx.send_replace(true);
+    assert_eq!(beta_wait.await, Some(HeldBy::Nobody));
+
+    // Case 3: Partition table removes branch first, then catalog drops it.
+    let gamma = tenant("gamma");
+    let gamma_taken = taken_over(&gamma);
+    let gamma_branch = unit.begin(&gamma, CLAIMED);
+    let (gamma_tx, gamma_rx) = watch::channel(false);
+    let mut gamma_wait = pin!(replicas.until_they_hold_with_end(
+        &gamma_taken,
+        WhileMissing::Wait,
+        unit.schedules(),
+        BranchEndSource::Flag(gamma_rx),
+        &ended,
+    ));
+    assert!(futures_util::poll!(gamma_wait.as_mut()).is_pending());
+    gamma_tx.send_replace(true);
+    assert!(
+        futures_util::poll!(gamma_wait.as_mut()).is_pending(),
+        "the wait must not end while the catalog still holds a live branch"
+    );
+    unit.end(gamma_branch);
+    assert_eq!(gamma_wait.await, Some(HeldBy::Nobody));
+}
