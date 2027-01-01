@@ -1638,6 +1638,7 @@ impl SessionServiceImpl {
         let key = parsed.to_key_fragment();
         let local_node_id = self.inner.consensus.local_node_id();
         let local_record = if lookup_node.placement.is_assigned_to(local_node_id) {
+            self.wait_for_initial_runtime_installation().await;
             Some(
                 self.inner
                     .runtime
@@ -1763,12 +1764,62 @@ impl SessionServiceImpl {
         }
     }
 
+    /// Waits until a returning or freshly started server holds a verified run-bound scheduler
+    /// admission decision and has completed its initial post-return runtime installation
+    /// (`runtime_prepared.is_some()`), so local lookup queries do not race ahead of domain
+    /// instantiation after restart.
+    async fn wait_for_initial_runtime_installation(&self) {
+        if self
+            .inner
+            .runtime_admission
+            .verify_still_admitted(&self.inner.consensus)
+            && self
+                .inner
+                .application_progress
+                .local()
+                .runtime_prepared
+                .is_some()
+        {
+            return;
+        }
+        let mut admitted = self.inner.runtime_admission.subscribe_admitted();
+        let mut progress = self.inner.application_progress.subscribe_local();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            drop(admitted.borrow_and_update());
+            let local = progress.borrow_and_update().clone();
+            if self
+                .inner
+                .runtime_admission
+                .verify_still_admitted(&self.inner.consensus)
+                && local.runtime_prepared.is_some()
+            {
+                return;
+            }
+            nervix_primitives::select! {
+                biased;
+                _ = self.inner.drain_support_shutdown.cancelled() => return,
+                changed = admitted.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = progress.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     pub(in crate::application) async fn handle_lookup_request(
         &self,
         request: RemoteLookupRequest,
     ) -> Result<Option<runtime_schema::RuntimeRecordBatch>, RemoteOperationFailure> {
         self.prepare_assigned_control_request(&request.domain, ModelKind::Lookup, &request.name)
             .await?;
+        self.wait_for_initial_runtime_installation().await;
         self.inner
             .runtime
             .query_local_lookup(&request.domain, &request.name, &request.key)
