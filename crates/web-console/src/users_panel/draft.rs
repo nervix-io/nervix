@@ -89,7 +89,7 @@ impl UsersPageSize {
         let parsed = raw
             .trim()
             .parse::<u64>()
-            .map_err(|_| Report::new(UsersDraftError::InvalidPageSize))?;
+            .change_context(UsersDraftError::InvalidPageSize)?;
         let nonzero =
             NonZeroU64::new(parsed).ok_or_else(|| Report::new(UsersDraftError::InvalidPageSize))?;
         Ok(Self(nonzero))
@@ -485,9 +485,9 @@ impl UsersRecoveryDraft {
     pub(crate) fn submission(&self) -> error_stack::Result<UsersActionSubmission, UsersDraftError> {
         let reference =
             CommandExecutionReference::parse(self.execution_reference.trim().to_string())
-                .map_err(|_| Report::new(UsersDraftError::InvalidExecutionReference))?;
-        let target = UserName::parse(self.target.trim())
-            .map_err(|_| Report::new(UsersDraftError::InvalidUserName))?;
+                .change_context(UsersDraftError::InvalidExecutionReference)?;
+        let target =
+            UserName::parse(self.target.trim()).change_context(UsersDraftError::InvalidUserName)?;
         build_action_submission(target, self.kind, &self.password, Some(reference))
     }
 }

@@ -3016,11 +3016,9 @@ fn AuthPanel(
                     <div class="auth-recovery-box">
                         <span class="auth-recovery-label">"Execution reference:"</span>
                         <code class="auth-recovery-reference">
-                            {move || {
-                                auth_recovery_reference
-                                    .get()
-                                    .map(|reference| reference.as_str().to_string())
-                                    .unwrap_or_default()
+                            {move || match auth_recovery_reference.get() {
+                                Some(reference) => reference.as_str().to_string(),
+                                None => String::new(),
                             }}
                         </code>
                     </div>
@@ -5883,12 +5881,9 @@ fn Header(
                     <span>"Users"</span>
                     <Show when=move || users.current_user.get().is_some() fallback=|| ()>
                         <span class="users-menu-current">
-                            {move || {
-                                users
-                                    .current_user
-                                    .get()
-                                    .map(|name| name.as_str().to_string())
-                                    .unwrap_or_default()
+                            {move || match users.current_user.get() {
+                                Some(name) => name.as_str().to_string(),
+                                None => String::new(),
                             }}
                         </span>
                     </Show>

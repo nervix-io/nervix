@@ -547,19 +547,19 @@ fn UsersDetailPane(
                     refusal,
                 } => {
                     let status = selected_status.get().unwrap_or(UserAccessStatus::Enabled);
-                    let revision = description
-                        .as_ref()
-                        .map(|item| item.revision())
-                        .or_else(|| create_declaration.as_ref().map(|item| item.revision()));
-                    let label_entries = description
-                        .as_ref()
-                        .map(|item| {
-                            item.labels()
-                                .iter()
-                                .map(|(key, value)| (key.as_str().to_string(), value.to_owned()))
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
+                    let revision = match (&description, &create_declaration) {
+                        (Some(item), _) => Some(item.revision()),
+                        (None, Some(item)) => Some(item.revision()),
+                        (None, None) => None,
+                    };
+                    let label_entries = match &description {
+                        Some(item) => item
+                            .labels()
+                            .iter()
+                            .map(|(key, value)| (key.as_str().to_string(), value.to_owned()))
+                            .collect::<Vec<_>>(),
+                        None => Vec::new(),
+                    };
                     let template_text = create_declaration
                         .as_ref()
                         .map(|item| item.declaration().to_string());
@@ -939,9 +939,11 @@ fn status_badge_class(status: UserAccessStatus) -> &'static str {
 fn event_target_select_value(event: &ev::Event) -> String {
     use web_sys::wasm_bindgen::JsCast as _;
 
-    event
-        .target()
-        .and_then(|target| target.dyn_into::<web_sys::HtmlSelectElement>().ok())
-        .map(|select| select.value())
-        .unwrap_or_default()
+    let Some(target) = event.target() else {
+        return String::new();
+    };
+    match target.dyn_into::<web_sys::HtmlSelectElement>() {
+        Ok(select) => select.value(),
+        Err(_) => String::new(),
+    }
 }
