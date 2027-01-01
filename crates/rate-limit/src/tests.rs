@@ -8,8 +8,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::time::Instant;
 
 use super::{
-    Admission, AdmissionError, Charge, Clause, ClauseGeneration, KeyFingerprint, KeyedOptions,
-    Limiter, Quota,
+    Admission, Charge, Clause, ClauseGeneration, KeyFingerprint, KeyedOptions, Limiter, Quota,
 };
 
 fn quota(count: u64, nanos: u64, burst: u64) -> Quota {
