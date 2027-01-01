@@ -627,6 +627,10 @@ impl EmitterLifecycle for SnowflakeTableEmitter {
         }))
     }
 
+    fn has_unsettled_delivery(&self) -> bool {
+        self.unsettled.is_some()
+    }
+
     /// Every write is settled or unanswered when its publish ends, and the host holds the rows of
     /// an unanswered one.
     async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {

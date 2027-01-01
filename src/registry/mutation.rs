@@ -20,9 +20,9 @@ use nervix_models::{
     AlterClient, AlterCorrelator, AlterDeduplicator, AlterEmitter, AlterGenerator, AlterInferencer,
     AlterIngestor, AlterJunction, AlterParametrizer, AlterPlacement, AlterReingestor, AlterRelay,
     AlterReorderer, AlterSchema, AlterWasmProcessor, AlterWindowProcessor, AlterWireSchema,
-    AvroType, CborType, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect, ModelIndex,
-    ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName, StatePurge,
-    Statement,
+    AvroType, CborType, DomainSchedule, DropModel, DynamicModelUpdate, JsonType, Model,
+    ModelChangeAspect, ModelIndex, ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion,
+    ResourceName, StatePurge, Statement,
 };
 use nervix_recovery::Discarded;
 use thiserror::Error;
@@ -617,11 +617,23 @@ pub(in crate::registry) fn classify_quiesce(
                 }
                 // Every purge an aspect declares comes at entity pause or above, and so does the
                 // purge an edit of the key schema's fields adds to a processor that did not change.
-                let level = if purges.is_empty() {
+                let mut level = if purges.is_empty() {
                     aspects.quiesce_level()
                 } else {
                     aspects.quiesce_level().max(QuiesceLevel::EntityPause)
                 };
+                for update in aspects.dynamic_updates() {
+                    if let DynamicModelUpdate::ClientMountVersion { client } = update
+                        && !crate::registry::schedule_delta::models_support_live_client_mount_reload(
+                            base.into_iter()
+                                .map(|(_, model)| model)
+                                .chain(candidate.into_iter().map(|(_, model)| model)),
+                            client,
+                        )
+                    {
+                        level = level.max(QuiesceLevel::DomainPause);
+                    }
+                }
                 (level, purges)
             }
             None => (ModelChangeAspect::EntityDropped.quiesce_level(), Vec::new()),

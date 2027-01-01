@@ -190,6 +190,8 @@ pub(crate) enum ExecutionBuildError {
     },
     #[error("failed to reconfigure the flush policy of emitter '{emitter}'")]
     ReconfigureEmitterFlush { emitter: EmitterName },
+    #[error("failed to reload the client mount of emitter '{emitter}'")]
+    ReconfigureEmitterClient { emitter: EmitterName },
     #[cfg(feature = "testing")]
     #[error("injected entity-level schedule apply failure")]
     InjectedSwapFailure,
