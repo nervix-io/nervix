@@ -6,6 +6,83 @@ Feature: Elasticsearch data stream emission
     Given an Elasticsearch data stream and its scoped writer resource are ready
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
 
+  Scenario Outline: A data stream stores each reading once while its writer changes credentials
+    Given an Elasticsearch writer has mounted <sign_in> credentials
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE es_identity;
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE es_identity VERSION "{{es_original_credential}}";
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA reading (id STRING, device STRING, reading I64, at STRING);
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR measurements FROM SCHEMA reading
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 90s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE ELASTICSEARCH CLIENT writer MAX REQUESTS 4 MOUNT es_identity VERSION 1
+        CONFIG { endpoint = '{{es_origin}}', connect_timeout_ms = 5000,
+                 {{es_writer_settings}}, tls_ca_file = '{{ es_identity }}/ca.pem' }
+        EMITTER { timeout_ms = 60000 };
+      CREATE ELASTICSEARCH DATA STREAM EMITTER stored FROM readings ATTACHED
+        TO writer DATA STREAM '{{es_stream}}' PROVISIONED DOCUMENT ID input.id
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT FAIL
+        VALUES { '@timestamp' = PARSE::< DATETIME >(input.at), 'device' = input.device, 'reading' = input.reading }
+        BATCH MAX MESSAGES 8 MAX SIZE 512KiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      START;
+      """
+    Given client "app" is connected to the leader node
+    And client "operator" is connected to the leader node
+    When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "id STRING, device STRING, reading I64, at STRING"
+    And the next Elasticsearch bulk reply waits after forwarding
+    And producer "measurements" submits batch "before rotation" with rows
+      | id    | device | reading | at                             |
+      | first | alpha  | 10      | 2026-12-27T18:00:00.000000001Z |
+    Then within "30s" the held Elasticsearch bulk exchange is waiting
+    When a new Elasticsearch writer credential is prepared
+    And these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE es_identity VERSION "{{es_new_credential}}";
+      """
+    And client "operator" begins executing these Plexus commands in the background
+      """
+      REBIND RESOURCE es_identity TO VERSION 2 FOR CLIENT writer;
+      """
+    Then the background Plexus execution is still running after "500ms"
+    When the held Elasticsearch bulk exchange is released
+    Then within "30s" the background Plexus execution succeeds after the release
+    And the last command output contains
+      """
+      quiesce level: DYNAMIC
+      """
+    And batch "before rotation" completes
+    When the previous Elasticsearch token is revoked if used
+    And producer "measurements" submits batch "after rotation" with rows
+      | id     | device | reading | at                             |
+      | second | beta   | 20      | 2026-12-27T18:00:01.000000002Z |
+    Then batch "after rotation" completes
+    And Elasticsearch received exactly these create attempts by document ID using <scheme>
+      """
+      {"first":1,"second":1}
+      """
+    And the Elasticsearch data stream contains exactly these documents
+      """
+      [{"@timestamp":"2026-12-27T18:00:00.000000001Z","device":"alpha","reading":10},{"@timestamp":"2026-12-27T18:00:01.000000002Z","device":"beta","reading":20}]
+      """
+
+    Examples:
+      | cluster_size | sign_in  | scheme |
+      | 1            | password | Basic  |
+      | 3            | password | Basic  |
+      | 1            | bearer   | Bearer |
+      | 3            | bearer   | Bearer |
+
   # Spaces in Plexus type arguments keep Cucumber from treating them as example names.
   Scenario Outline: Elasticsearch data stream follows rollover while a batch is in progress
     Given the Elasticsearch stream write index has an unassigned replica

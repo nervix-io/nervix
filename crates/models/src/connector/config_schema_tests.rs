@@ -68,6 +68,62 @@ fn an_exclusion_group_accepts_absence_or_one_key_and_refuses_every_pair() {
 }
 
 #[test]
+fn an_elasticsearch_client_requires_one_mounted_credential_choice() {
+    let connector = ConnectorKind::Elasticsearch;
+    let schema = ClientDeclaration::of(connector)
+        .assured("Elasticsearch declares its client")
+        .config;
+    assert!(schema.requires_mount());
+    let base = ClientConfig {
+        global: vec![
+            entry("endpoint", "https://search.example.com"),
+            entry("connect_timeout_ms", "5000"),
+        ],
+        emitter: Some(vec![entry("timeout_ms", "15000")]),
+        ..ClientConfig::default()
+    };
+    let refusal = schema
+        .validate_blocks(connector, &base)
+        .expect_err("writing an Elasticsearch client requires a credential");
+    assert_eq!(
+        refusal.current_context(),
+        &ClientConfigSchemaError::MissingKeyGroup {
+            groups: &[
+                &["api_key_file"],
+                &["password_file", "username"],
+                &["bearer_token_file"],
+            ],
+        }
+    );
+    let mut incomplete = base.clone();
+    incomplete.global.push(entry("username", "readings_writer"));
+    let refusal = schema
+        .validate_blocks(connector, &incomplete)
+        .expect_err("a username requires a mounted password file");
+    assert_eq!(
+        refusal.current_context(),
+        &ClientConfigSchemaError::RequiresKey {
+            key: "username",
+            required: "password_file",
+        }
+    );
+    for entries in [
+        vec![entry("api_key_file", "{{ identity }}/api-key")],
+        vec![entry("bearer_token_file", "{{ identity }}/access-token")],
+        vec![
+            entry("username", "readings_writer"),
+            entry("password_file", "{{ identity }}/password"),
+        ],
+    ] {
+        let mut configured = base.clone();
+        configured.global.extend(entries);
+        schema
+            .validate_blocks(connector, &configured)
+            .assured("every credential choice forms a valid client configuration");
+    }
+}
+
+#[test]
 fn defaulted_keys_preserve_authored_configuration_and_explicit_values() {
     let schema = ClientDeclaration::of(ConnectorKind::ClickHouse)
         .assured("ClickHouse declares a configured client")
