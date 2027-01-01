@@ -219,10 +219,12 @@ impl BranchTable {
     }
 
     /// Withdraws the mark that the partitions `owed` names have yet to forget the branch of `key`,
-    /// unless the table owes another forget for it by now.
+    /// unless the table owes another forget for it by now. That one can name the same partitions, and
+    /// still waits for an answer of its own.
     pub(super) fn confirm_forgotten(&mut self, key: &BranchKey, owed: &Arc<OwedForget>) {
         if let Some(entry) = self.branches.get_mut(key)
-            && entry.pending_forget.as_ref() == Some(owed)
+            && let Some(pending) = &entry.pending_forget
+            && Arc::ptr_eq(pending, owed)
         {
             entry.pending_forget = None;
         }

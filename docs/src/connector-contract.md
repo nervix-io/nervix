@@ -1795,8 +1795,8 @@ mutation or transaction commit. It renders mount templates using the resource re
 the rendered schema and Nervix-owned file paths on the blocking runtime, charged to command memory.
 Where a key takes its file only from the client's mount, a client without a `MOUNT` is refused, and
 so is a path that leads out of the mounted version once links and parent components are resolved.
-The Elasticsearch key and certificate files and the Snowflake token and certificate files are such
-keys.
+The Elasticsearch API key, password, bearer token and certificate files and the Snowflake access
+token and certificate files are such keys.
 A full command memory class or busy blocking threads hold the inspection back during request
 preflight exactly as when a model step applies under an accepted transaction or restore; lack of
 room has not judged the configuration. The service task's existing shutdown cancellation ends the
@@ -1812,10 +1812,17 @@ MQTT's representative first instance uses the same instance-template renderer as
 Connector-owned offline parsers check librdkafka property names and values, sqlx and mysql_async
 options, Redis connection information, lapin AMQP URIs, NATS server addresses, ZeroMQ endpoints,
 Sentry project DSNs, the certificate a WebSocket client's `tls_ca_file` holds, Elasticsearch's
-encoded API key and certificate file, and Snowflake's access token and certificate file.
+selected authentication and certificate file, and Snowflake's access token and certificate file.
 They create no connection, consumer, producer, DNS lookup or remote side effect. Checks requiring
 the remote service still belong to client initialization. The registry names no connector crate
 and runtime receives entries and pinned mounts rather than a Model.
+
+The Elasticsearch preflight and open read one encoded API key file, a username and password file,
+or a bearer token file through the same declared keys. The mount owner checks the selected file's
+confinement. The connector reads one bounded credential and builds a sensitive HTTP authorization
+header for that named client's HTTPS origin. Its open uses the host's admitted transport, and its
+requests use only the established identity. Each named client is configured for one use. Emitters
+can share that client and its request limit.
 
 ZeroMQ uses its socket driver's endpoint parser for both TCP and IPC addresses. Its `bind` key
 uses the shared Boolean parser at the connector boundary, so a malformed value is a configuration

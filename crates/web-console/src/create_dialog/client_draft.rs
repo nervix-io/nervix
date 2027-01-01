@@ -201,8 +201,8 @@ pub(super) struct ClientConfigDraft {
 }
 
 impl ClientConfigDraft {
-    pub(super) fn is_secret(&self) -> bool {
-        if self.secret {
+    pub(super) fn is_secret(&self, schema: Option<ClientConfigSchema>) -> bool {
+        if self.secret || schema.is_some_and(|schema| schema.is_secret(self.key.trim())) {
             return true;
         }
         let key = self.key.to_ascii_lowercase();
@@ -375,6 +375,9 @@ impl ClientDraft {
         if self.config.is_empty() {
             return Err(Report::new(ClientDraftError::ConfigRequired));
         }
+        let schema = self
+            .config_schema()
+            .assured("every client transport declares its configuration");
         let mut config = ClientConfig::default();
         let mut presented_config = ClientConfig::default();
         for (index, entry) in self.config.iter().enumerate() {
@@ -392,17 +395,13 @@ impl ClientDraft {
                 .block_mut(entry.block)
                 .push(ClientConfigEntry {
                     key: key.to_string(),
-                    value: if entry.is_secret() {
+                    value: if entry.is_secret(Some(schema)) {
                         "********".to_string()
                     } else {
                         entry.value.clone()
                     },
                 });
         }
-        let connector = transport.connector();
-        let schema = defined_names(connector)
-            .client_schema(connector)
-            .assured("every client transport declares its configuration");
         for block in ClientConfigBlock::ALL {
             if let Some(entries) = presented_config.block(block) {
                 let inspected = schema.inspection_entries(entries);
