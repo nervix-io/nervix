@@ -179,11 +179,15 @@ impl ReaderBacklog {
     /// until it is safe to leave it there.
     pub(super) fn len_for_branch_tasks(&self) -> usize {
         let total = self.len();
-        let waiting = self
-            .waiting_with_unit
-            .as_ref()
-            .map_or(0, |registration| registration.unread.len());
-        total.saturating_sub(waiting)
+        let Some(registration) = &self.waiting_with_unit else {
+            return total;
+        };
+        let waiting = registration.unread.len();
+        nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "the two counts are read separately and there cannot be negative unread branch work",
+            total.saturating_sub(waiting)
+        )
     }
 
     fn enter(&self) -> BacklogEntry {
