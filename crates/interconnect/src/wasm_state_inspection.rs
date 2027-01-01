@@ -139,16 +139,15 @@ mod tests {
         if !arbitrary.entropy().flag() {
             return None;
         }
-        let scope = match arbitrary.entropy().byte() % 3 {
-            0 => WasmStateResetScope::AllBranches,
-            1 => WasmStateResetScope::Unparametrized,
-            _ => WasmStateResetScope::Branch(BranchKeyFingerprint::new(arbitrary.digest())),
+        let scope = if arbitrary.entropy().flag() {
+            WasmStateResetScope::Unparametrized
+        } else {
+            WasmStateResetScope::Branch(BranchKeyFingerprint::new(arbitrary.digest()))
         };
-        let reason = match arbitrary.entropy().byte() % 4 {
-            0 => WasmStateResetReason::Operator,
-            1 => WasmStateResetReason::Transaction,
-            2 => WasmStateResetReason::Guest,
-            _ => WasmStateResetReason::RejectedSnapshot,
+        let reason = if arbitrary.entropy().flag() {
+            WasmStateResetReason::Guest
+        } else {
+            WasmStateResetReason::RejectedSnapshot
         };
         let phase = if arbitrary.entropy().flag() {
             WasmStateResetPhase::Publishing

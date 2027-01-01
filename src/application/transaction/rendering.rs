@@ -275,13 +275,6 @@ fn transaction_operation_text(operation: &TransactionOperation) -> String {
             "{action} resource={} version={version} requested={requested}",
             resource.as_str()
         ),
-        TransactionOperation::ResetWasmState { domain, processor } => {
-            format!(
-                "{action} domain={} processor={}",
-                domain.as_str(),
-                processor.as_str()
-            )
-        }
     }
 }
 
@@ -304,9 +297,6 @@ fn reason_text(reason: &OperationImpactReason) -> String {
             node_text(node),
             resource.as_str()
         ),
-        OperationImpactReason::WasmStateReset { node } => {
-            format!("{kind} {}", node_text(node))
-        }
     }
 }
 
@@ -472,21 +462,13 @@ fn coverage_text(coverage: &ImpactNodeCoverage) -> String {
     }
 }
 
-/// Which concrete executions are covered. Selected branch keys are fingerprints of possibly
-/// sensitive values, so text reports how many there are rather than what they are.
+/// Which concrete executions are covered.
 fn branches_text(branches: &BranchCoverage) -> String {
     let kind = branches.as_ref();
     match branches {
         BranchCoverage::All | BranchCoverage::Unparametrized => kind.to_string(),
         BranchCoverage::AllOfParametrizer { parametrizer } => {
             format!("{kind} parametrizer={}", parametrizer.as_str())
-        }
-        BranchCoverage::Selected { parametrizer, keys } => {
-            format!(
-                "{kind} parametrizer={} keys={}",
-                parametrizer.as_str(),
-                keys.len()
-            )
         }
     }
 }

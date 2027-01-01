@@ -55,7 +55,7 @@ fn a_branch_runs_its_own_generation_until_every_branch_moves_on() {
     assert!(node.placement.begin_wasm_state_reset(
         request,
         WasmStateResetScope::Branch(acme_fingerprint),
-        WasmStateResetReason::Operator,
+        WasmStateResetReason::Guest,
         None,
     ));
     let began = node
@@ -194,7 +194,7 @@ fn handoff_and_recovery_place_a_reset_wasm_branch_in_the_newer_known_generation(
     assert!(schedule.placement.begin_wasm_state_reset(
         request,
         WasmStateResetScope::Branch(acme.fingerprint()),
-        WasmStateResetReason::Operator,
+        WasmStateResetReason::Guest,
         None,
     ));
     let began = schedule

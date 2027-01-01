@@ -10,8 +10,8 @@
 #
 #   change     ALTER PARAMETRIZER to the round's count
 #   greetings  one greeting of every customer, through a relay of its own
-#   crossing   one reading of every customer, all of them at once, and RESET WASM PROCESSOR for all
-#              branches at about the same moment
+#   crossing   one reading of every customer, all of them at once, and DELETE WASM PROCESSOR
+#              STATE counters at about the same moment
 #   after      one more reading of every customer, once the reset reported success
 #   end        the change ends
 #
@@ -208,7 +208,7 @@ reset_keys_reset() {
         shift
         exec nervix-cli "$@"
     ' reset "${seconds}" --server "http://${cli_host}:47391" --domain "${reset_keys_domain}" \
-        --password "${CHAOS_PASSWORD}" --command 'RESET WASM PROCESSOR reading_counter STATE FOR ALL BRANCHES;' \
+        --password "${CHAOS_PASSWORD}" --command 'DELETE WASM PROCESSOR reading_counter STATE counters;' \
         >"${round_dir}/reset.txt" 2>&1 || return 1
     ! grep -Fq 'Error:' "${round_dir}/reset.txt"
 }

@@ -170,7 +170,7 @@ fn a_guest_that_resets_its_state_changes_no_decision() {
         assert!(placed.begin_wasm_state_reset(
             request.clone(),
             WasmStateResetScope::Unparametrized,
-            WasmStateResetReason::Operator,
+            WasmStateResetReason::Guest,
             None,
         ));
     });

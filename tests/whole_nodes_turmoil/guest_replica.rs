@@ -266,6 +266,112 @@ pub(super) async fn wasm_guest_state_table_plan(
     Ok(())
 }
 
+/// Runs the counting WASM processor on a non-leader owner node, feeds two branches, severs the
+/// link between the coordinator and the owner while executing `DELETE WASM PROCESSOR ... STATE`,
+/// repairs the link, and confirms the deleted branch restarts at 1 on its next message while the
+/// sibling continues uninterrupted.
+pub(super) async fn wasm_guest_state_change_owner_cut_off_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+    resource_dir: &Path,
+) -> io::Result<()> {
+    let coordinator = host_name(leader)?;
+    let (_, client) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(name, _)| *name == coordinator)
+        .assured("the leader is one of the simulated nodes");
+    start_counting(client, coordinator, resource_dir).await?;
+
+    let rows = CountedRows::open(client, BTreeMap::new()).await?;
+    for (branch, seq, expected) in [("alpha", 1, 1), ("alpha", 2, 2), ("beta", 1, 1)] {
+        let outcome = timeout(READY, rows.send(branch, seq))
+            .await
+            .map_err(|_| io::Error::other(format!("{branch}-{seq} timed out")))??;
+        if outcome != ProducerOutcome::Completed {
+            return Err(io::Error::other(format!(
+                "{branch}-{seq} failed: {outcome:?}"
+            )));
+        }
+        rows.wait_for_count(branch, expected).await?;
+    }
+
+    let placed = CounterDescription::read(client).await?;
+    let owner = placed.owner_host()?;
+    if owner == coordinator {
+        return Err(io::Error::other(
+            "expected counter to be placed on a non-leader node",
+        ));
+    }
+
+    request(faults, Fault::Sever(coordinator, owner)).await?;
+    let delete_client = client.clone();
+    let deleting = super::spawn(async move {
+        command(
+            &delete_client,
+            "DELETE WASM PROCESSOR counter STATE counters WHERE branch.branch_name = 'alpha';",
+        )
+        .await
+    });
+    sleep(Duration::from_secs(2)).await;
+    if deleting.is_finished() {
+        return Err(io::Error::other(
+            "DELETE WASM PROCESSOR finished while its owner was cut off",
+        ));
+    }
+    request(faults, Fault::Mend(coordinator, owner)).await?;
+
+    let outcome = timeout(READY, deleting)
+        .await
+        .map_err(|_| io::Error::other("DELETE WASM PROCESSOR timed out after link repair"))?
+        .map_err(io::Error::other)??;
+    let Some(report) = outcome.state_change.as_deref() else {
+        return Err(io::Error::other(
+            "DELETE WASM PROCESSOR returned no typed state_change report",
+        ));
+    };
+    if !report.failed_branches.shown().is_empty() {
+        return Err(io::Error::other(format!(
+            "unexpected failed_branches: {:?}",
+            report.failed_branches
+        )));
+    }
+    let total_changed: u64 = report
+        .partitions
+        .iter()
+        .map(|p| p.counts.rows_changed)
+        .sum();
+    if total_changed != 1 {
+        return Err(io::Error::other(format!(
+            "expected 1 changed row for alpha, got {total_changed} in {report:?}"
+        )));
+    }
+
+    // Next message to alpha sees deleted state (count = 1), while beta continues (count = 2).
+    for (branch, seq, expected) in [("alpha", 3, 1), ("beta", 2, 2)] {
+        let outcome = timeout(READY, rows.send(branch, seq))
+            .await
+            .map_err(|_| io::Error::other(format!("{branch}-{seq} timed out")))??;
+        if outcome != ProducerOutcome::Completed {
+            return Err(io::Error::other(format!(
+                "{branch}-{seq} failed: {outcome:?}"
+            )));
+        }
+        rows.wait_for_count(branch, expected).await?;
+    }
+
+    trace.record(
+        "observer",
+        format!(
+            "{coordinator} completed DELETE WASM PROCESSOR across cut-off owner {owner}; alpha \
+             restarted at 1 and beta continued to 2"
+        ),
+    );
+    Ok(())
+}
+
 async fn read_guest_counters(
     client: &Client,
     statement: &str,

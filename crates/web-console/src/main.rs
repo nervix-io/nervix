@@ -14038,7 +14038,9 @@ mod tests {
         let name = ModelName::parse("seen_txns").assured("the test entity name is valid");
         StateChangeReport {
             target: NodeRef::new(ModelKind::Deduplicator, name),
-            table: StateTable::Section(ProcessorStateSection::Keys),
+            table: nervix_models::ChangedStateTable::Builtin(StateTable::Section(
+                ProcessorStateSection::Keys,
+            )),
             operation: StateChangeOperation::Delete,
             partitions: vec![
                 PartitionStateChange {

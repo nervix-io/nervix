@@ -124,16 +124,9 @@ impl SessionServiceImpl {
             .iter()
             .map(|queued| queued.statement.clone())
             .collect::<Vec<_>>();
-        let references = snapshot
-            .transaction
-            .statements
-            .iter()
-            .map(|queued| queued.request_reference.clone())
-            .collect::<Vec<_>>();
         let (captured, labels) = self
             .plan_transaction_statements_against(
                 &statements,
-                &references,
                 true,
                 MemoryCheck::Skipped,
                 snapshot.control,

@@ -76,10 +76,9 @@ pub enum Domain {
     /// This excludes vocabulary states Plexus has no spelling for: a negative or non-finite numeric
     /// literal (a negative number is written as a negation of its magnitude), an empty array or a
     /// `CASE` without a `WHEN`, a fixed-length array longer than Arrow carries, a `DROP` of a kind
-    /// Plexus cannot drop, a `DELETE` or `UPDATE` of a WASM processor's state table, a batching
-    /// HTTP emitter, a correlator filter, a relay named `message` or `branch`, a placement member
-    /// named like an `ALTER` operation keyword, and a Postgres update whose conflict target
-    /// includes every mapped column.
+    /// Plexus cannot drop, a batching HTTP emitter, a correlator filter, a relay named `message` or
+    /// `branch`, a placement member named like an `ALTER` operation keyword, and a Postgres update
+    /// whose conflict target includes every mapped column.
     Plexus,
     /// Every value the vocabulary types hold, including the states Plexus cannot spell. Stored and
     /// archived forms carry these, so their round trips draw from this domain.
@@ -684,8 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn change_state_in_plexus_domain_excludes_wasm_processors_while_show_and_vocabulary_keep_them()
-    {
+    fn change_state_in_plexus_domain_includes_every_state_table_target_including_wasm_processors() {
         use std::collections::BTreeSet;
 
         use nervix_models::{ModelKind, Statement};
@@ -715,11 +713,6 @@ mod tests {
                 else {
                     panic!("expected ChangeState");
                 };
-                assert_ne!(
-                    change.target.model_kind(),
-                    ModelKind::WasmProcessor,
-                    "Domain::Plexus ChangeState must not emit WasmProcessor: {change:?}"
-                );
                 plexus_change_kinds.insert(label(change.target.model_kind()));
 
                 let mut vocab_change = Arbitrary::new(&bytes, Domain::Vocabulary);
@@ -746,22 +739,11 @@ mod tests {
         .into_iter()
         .map(label)
         .collect();
-        let plexus_changeable: BTreeSet<String> = [
-            ModelKind::Relay,
-            ModelKind::Reorderer,
-            ModelKind::Correlator,
-            ModelKind::Deduplicator,
-            ModelKind::WindowProcessor,
-            ModelKind::Inferencer,
-        ]
-        .into_iter()
-        .map(label)
-        .collect();
         let mut all_targets = all_processors.clone();
         all_targets.insert(label(ModelKind::Relay));
 
         assert_eq!(show_kinds, all_processors);
-        assert_eq!(plexus_change_kinds, plexus_changeable);
+        assert_eq!(plexus_change_kinds, all_targets);
         assert_eq!(vocabulary_change_kinds, all_targets);
         assert_eq!(wire_target_kinds, all_targets);
     }

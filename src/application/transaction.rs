@@ -28,9 +28,9 @@ use nervix_consensus::{
     TransactionStatementRequest, TransactionStepEffect, TransactionStepResult,
 };
 use nervix_models::{
-    CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState, DomainStatus,
-    ExecutionStepImpactReport, ImpactPlanningBasis, MemoryWarnings, Model, ModelIndex, ResourceId,
-    ResourceName, ResourceUploads, ScheduledDomain, StateChangeOperation, Statement, Timestamp,
+    DomainLifecycleCommand, DomainName, DomainState, DomainStatus, ExecutionStepImpactReport,
+    ImpactPlanningBasis, MemoryWarnings, Model, ModelIndex, ResourceId, ResourceName,
+    ResourceUploads, ScheduledDomain, StateChangeOperation, Statement, Timestamp,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
     TransactionPreviewIdentity, TransactionStatus, UserAccountId,
 };
@@ -659,10 +659,7 @@ pub(in crate::application) fn is_queueable_transaction_statement(statement: &Sta
     statement.is_model_mutation()
         || matches!(statement, Statement::MutateEntityLabels(edit)
             if matches!(edit.entity, nervix_models::EntityLabelTarget::Resource(_)))
-        || matches!(
-            statement,
-            Statement::CreateResource(_) | Statement::ResetWasmState(_)
-        )
+        || matches!(statement, Statement::CreateResource(_))
 }
 
 /// Why a transaction does not queue a statement.
@@ -747,7 +744,6 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::UploadResource(_) => "UPLOAD RESOURCE",
         Statement::Backup(_) => "BACKUP",
         Statement::Restore(_) => "RESTORE",
-        Statement::ResetWasmState(_) => "RESET WASM PROCESSOR STATE",
         Statement::ChangeState(change) => state_change_statement_label(change.change.operation()),
         Statement::DropNode(_) => "DROP NODE",
         Statement::CordonNode(_) => "CORDON",
@@ -1150,7 +1146,6 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         statements: &[Statement],
-        operation_references: &[CommandExecutionReference],
         allow_incomplete_final_model_run: bool,
         memory: MemoryCheck,
     ) -> Result<CapturedTransactionPlan, Report<TransactionPlanningError>> {
@@ -1172,7 +1167,6 @@ impl SessionServiceImpl {
         let (mut captured, ()) = self
             .plan_transaction_statements_against(
                 statements,
-                operation_references,
                 allow_incomplete_final_model_run,
                 memory,
                 control,
@@ -1219,7 +1213,6 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn plan_transaction_statements_against<T>(
         &self,
         statements: &[Statement],
-        operation_references: &[CommandExecutionReference],
         allow_incomplete_final_model_run: bool,
         memory: MemoryCheck,
         control: nervix_consensus::TransactionControlSnapshot,
@@ -1265,7 +1258,6 @@ impl SessionServiceImpl {
             resource_uploads,
             schedule: control.planning_inputs.scheduled().cloned(),
             basis,
-            operation_references: operation_references.to_vec(),
             hostname_owners: control.hostname_owners.clone(),
         };
         // A unit that waits for a server holds nothing yet, and any change of the graph can give it
@@ -1350,8 +1342,7 @@ impl SessionServiceImpl {
             PlannedTransactionStepKind::CreateResource {
                 already_existed, ..
             } => *already_existed,
-            PlannedTransactionStepKind::EditResourceLabels { .. }
-            | PlannedTransactionStepKind::ResetWasmState { .. } => false,
+            PlannedTransactionStepKind::EditResourceLabels { .. } => false,
         };
         let impact = plan
             .operations()
@@ -1431,17 +1422,10 @@ impl SessionServiceImpl {
             .map(|queued| queued.statement.clone())
             .collect::<Vec<_>>();
         statements.push(candidate.statement.clone());
-        let mut operation_references = transaction
-            .statements
-            .iter()
-            .map(|queued| queued.request_reference.clone())
-            .collect::<Vec<_>>();
-        operation_references.push(candidate.request_reference.clone());
         let captured = self
             .plan_transaction_statements(
                 &transaction.domain,
                 &statements,
-                &operation_references,
                 true,
                 MemoryCheck::Skipped,
             )
@@ -1476,19 +1460,8 @@ impl SessionServiceImpl {
             .iter()
             .map(|queued| queued.statement.clone())
             .collect::<Vec<_>>();
-        let operation_references = transaction
-            .statements
-            .iter()
-            .map(|queued| queued.request_reference.clone())
-            .collect::<Vec<_>>();
         let captured = self
-            .plan_transaction_statements(
-                &transaction.domain,
-                &statements,
-                &operation_references,
-                false,
-                MemoryCheck::Made,
-            )
+            .plan_transaction_statements(&transaction.domain, &statements, false, MemoryCheck::Made)
             .await
             .change_context(TransactionCommitError::PreparePlan {
                 id: transaction.id.clone(),
@@ -1553,16 +1526,10 @@ impl SessionServiceImpl {
             .iter()
             .map(|queued| queued.statement.clone())
             .collect::<Vec<_>>();
-        let operation_references = transaction
-            .statements
-            .iter()
-            .map(|queued| queued.request_reference.clone())
-            .collect::<Vec<_>>();
         let captured = match self
             .plan_transaction_statements(
                 &transaction.domain,
                 &statements,
-                &operation_references,
                 true,
                 MemoryCheck::Skipped,
             )
@@ -2416,18 +2383,6 @@ impl SessionServiceImpl {
                     labels,
                 }),
             ),
-            PlannedTransactionStepKind::ResetWasmState { reset, request, .. } => (
-                command_ok(format!(
-                    "resetting WASM processor '{}' state in domain '{}'",
-                    reset.processor.as_str(),
-                    domain_id.as_str()
-                )),
-                Some(TransactionStepEffect::ResetWasmState {
-                    reads: Box::new(reads),
-                    reset,
-                    request,
-                }),
-            ),
             PlannedTransactionStepKind::Models { .. } => {
                 return Err(Report::new(TransactionCommitError::InvalidProgress {
                     id: transaction.id.clone(),
@@ -2461,42 +2416,7 @@ impl SessionServiceImpl {
         self.pause_transaction_commit_if_armed(&advanced).await;
         let mut application_failure = None;
         if succeeded {
-            let reset_effect = match &advanced.state {
-                TransactionState::Committing(progress) => match progress.applying.as_ref() {
-                    Some(applying) => match applying.effect.as_ref() {
-                        Some(TransactionStepEffect::ResetWasmState { reset, request, .. }) => {
-                            Some((reset.as_ref(), request))
-                        }
-                        _ => None,
-                    },
-                    None => None,
-                },
-                TransactionState::Open(_) | TransactionState::Finished(_) => None,
-            };
-            if let Some((reset, request)) = reset_effect
-                && let Err(error) = self
-                    .apply_transaction_wasm_state_reset(&advanced, reset, request)
-                    .await
-            {
-                if matches!(
-                    error.downcast_ref::<ConsensusError>(),
-                    Some(ConsensusError::LeadershipLost { .. })
-                ) {
-                    // The reset step is durable. Its next attempt rechecks leadership and uses
-                    // the same request to resume the committed generation, if any.
-                    return Ok(advanced);
-                }
-                application_failure = Some(format!(
-                    "transaction '{}' committed the WASM state reset, but it did not become \
-                     usable: {error:#}",
-                    transaction.id
-                ));
-            }
-            let activation_error = if reset_effect.is_some() {
-                None
-            } else {
-                Box::pin(self.apply_current_cluster_state()).await.err()
-            };
+            let activation_error = Box::pin(self.apply_current_cluster_state()).await.err();
             if let Some(error) = &activation_error {
                 self.broadcast_error(format!(
                     "failed to reconcile runtime after transaction '{}' step {}: {error:#}",

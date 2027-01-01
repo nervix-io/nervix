@@ -1218,31 +1218,6 @@ fn a_gate_participant_recorded_lost_accepts_the_lost_run_and_still_refuses_its_r
 }
 
 #[test]
-fn a_reset_reads_every_unit_of_the_nodes_it_resets() {
-    let state = cluster([
-        relay("events", "node-1", &[]),
-        instanced_ingestor("intake", &["node-1", "node-2"]),
-    ]);
-    let ingestor = NodeRef::new(
-        ModelKind::Ingestor,
-        ModelName::parse("intake").assured("the test ingestor is a valid literal"),
-    );
-    let first = NodeUnitRef::new(ingestor.clone(), Unit::FIRST_INSTANCE);
-    let second = NodeUnitRef::new(
-        ingestor,
-        Unit::try_instance(1).assured("a small instance index fits its unit"),
-    );
-
-    let reads = inputs(&state).reset_reads(std::slice::from_ref(&first));
-
-    assert_eq!(
-        reads.units.into_keys().collect::<Vec<_>>(),
-        [first, second],
-        "whether a reset may begin depends on every unit of its node"
-    );
-}
-
-#[test]
 fn a_start_reads_every_unit_and_the_nodes_that_keep_them() {
     let state = cluster([
         relay("events", "node-1", &["node-4"]),

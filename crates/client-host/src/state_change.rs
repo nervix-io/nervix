@@ -98,6 +98,18 @@ pub enum StateChangeFailure {
     /// A value of the `SET` list could not be computed for the branch's row, so the row stays as
     /// it was.
     AssignmentFailed = 5,
+    /// The WASM guest refused the change, leaving the branch's state as it was.
+    GuestRefused = 6,
+    /// The WASM guest trapped while changing its state; the live instance was dropped so the next
+    /// callback restores from the newest save, leaving the change unapplied.
+    GuestTrapped = 7,
+    /// The WASM guest exceeded its execution limits while changing its state; the live instance
+    /// was dropped and the change was not applied.
+    GuestLimitExceeded = 8,
+    /// The WASM guest returned a scan batch or change reply that did not match its declared table.
+    GuestInvalidReply = 9,
+    /// The WASM guest could not be instantiated, restored, or saved for the change.
+    GuestFailed = 10,
 }
 
 impl From<nervix_models::StateChangeFailure> for StateChangeFailure {
@@ -108,6 +120,11 @@ impl From<nervix_models::StateChangeFailure> for StateChangeFailure {
             nervix_models::StateChangeFailure::Interrupted => Self::Interrupted,
             nervix_models::StateChangeFailure::Refused => Self::Refused,
             nervix_models::StateChangeFailure::AssignmentFailed => Self::AssignmentFailed,
+            nervix_models::StateChangeFailure::GuestRefused => Self::GuestRefused,
+            nervix_models::StateChangeFailure::GuestTrapped => Self::GuestTrapped,
+            nervix_models::StateChangeFailure::GuestLimitExceeded => Self::GuestLimitExceeded,
+            nervix_models::StateChangeFailure::GuestInvalidReply => Self::GuestInvalidReply,
+            nervix_models::StateChangeFailure::GuestFailed => Self::GuestFailed,
         }
     }
 }
@@ -213,7 +230,7 @@ pub struct StateChangeReport {
 #[derive(Debug)]
 struct CapturedStateChange {
     entity: nervix_models::NodeRef,
-    table: nervix_models::StateTable,
+    table: nervix_models::ChangedStateTable,
     operation: StateChangeOperation,
     partitions: Vec<PartitionStateChange>,
     failed_branches: Vec<FailedBranchChange>,
@@ -236,7 +253,7 @@ impl StateChangeReport {
         Self {
             captured: Arc::new(CapturedStateChange {
                 entity: report.target.clone(),
-                table: report.table,
+                table: report.table.clone(),
                 operation: report.operation.into(),
                 partitions,
                 failed_branches,
@@ -254,8 +271,8 @@ impl StateChangeReport {
         self.captured.entity.identifier.as_str()
     }
 
-    /// The state table by the name its statements use, such as `keys`.
-    pub fn table(&self) -> &'static str {
+    /// The state table by the name its statements use, such as `keys` or a guest-declared table.
+    pub fn table(&self) -> &str {
         self.captured.table.name()
     }
 

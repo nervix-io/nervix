@@ -800,12 +800,18 @@ connection, retry and deadline limits.
   `nervix_dump_state` saves only durable computation state, never buffered input, ACK tokens,
   pending output, timeout handles, or latched error state, and reports a failed save with a
   negative code, after which Nervix keeps the state saved last. It exports the required
-  `nervix_state_tables` and `nervix_scan_state_table`, which the SDK's `Processor::state_tables`
-  and `Processor::scan_state_table` provide (defaulting to no tables and refusing unknown tables);
-  a module missing either export or returning an invalid declaration is refused before commit, and
-  a per-branch scan failure during `SHOW WASM PROCESSOR ... STATE <table>` is reported by branch
-  fingerprint and typed reason in `branch_failures` on the `StateTablePage` without affecting other
-  branches or the live guest. Its `nervix_load_state` rejects
+  `nervix_state_tables`, `nervix_scan_state_table`, `nervix_delete_state_rows`, and
+  `nervix_update_state_rows`, which the SDK's `Processor::state_tables`,
+  `Processor::scan_state_table`, `Processor::delete_state_rows`, and
+  `Processor::update_state_rows` provide (defaulting to no tables, refusing unknown tables, and
+  refusing every change without latching error state); a module missing any of those four exports
+  or returning an invalid declaration is refused before commit. A per-branch scan failure during
+  `SHOW WASM PROCESSOR ... STATE <table>` is reported by branch fingerprint and typed reason in
+  `branch_failures` on the `StateTablePage` without affecting other branches or the live guest.
+  `DELETE` and `UPDATE WASM PROCESSOR ... STATE <table>` run between callbacks on the live instance
+  without refusing input or discarding `REQUIRED WAIT` work; a guest refusal leaves the branch
+  unchanged (`GUEST_REFUSED`) and a guest trap drops the live instance so the next callback
+  restores from the newest save (`GUEST_TRAPPED`). Its `nervix_load_state` rejects
   unusable saved state only with the reserved `-7` or `-8` codes; read a WASM failure by its
   `<stage> failed` diagnostic, and treat only `snapshot envelope decoding` and `application state
   restoration` as a verdict on the saved state, which Nervix keeps unless the processor declares
@@ -879,20 +885,23 @@ Choose checks relevant to the configured graph:
   `header`/`state`, or `header`/guest-declared tables for a WASM processor) with optional `WHERE`
   filtering over `partition` (`U32`), `branch.<field>`, and `state.<column>`, masking `SENSITIVE`
   payload fields, branch-key fields, and guest-declared sensitive state columns in returned rows.
-  `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `RESET WASM PROCESSOR`.
 - `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];`,
   `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`,
-  and `DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];`
+  `DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  and `DELETE WASM PROCESSOR <name> STATE <table> [WHERE <condition>] [CANCEL AFTER <duration>];`
   remove the rows the same condition lists in a `SHOW`. For an inferencer, deleting a branch's
-  carried record resets it so its next accepted message starts from `INITIALIZE`. Check the reply
-  per partition, and run the `SHOW` again to see what a cancelled or failed statement left.
-- `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
-  and `UPDATE INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
+  carried record resets it so its next accepted message starts from `INITIALIZE`; for a WASM
+  processor, the guest applies the deletion between callbacks without refusing input. Check the
+  reply per partition, and run the `SHOW` again to see what a cancelled or failed statement left.
+- `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  `UPDATE INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  and `UPDATE WASM PROCESSOR <name> STATE <table> SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
   correct fields of the records the condition selects. An expression reads `state.<field>`,
   `branch.<field>` and constants. The rules for types, `OPTIONAL` and `SENSITIVE` fields are those of a
   route's `SET`, and functions must be deterministic (for an inferencer, results keep exact `F32`
   bits and declared shapes, and unadorned numeric literals take `F32`). A branch key field and the
-  watermarks cannot be set, and `header` stays read-only. Look at the values with a `SHOW` before
+  watermarks cannot be set, `header` stays read-only, and WASM tables require `allows_delete` or
+  `allows_update`. Look at the values with a `SHOW` before
   you repeat an `UPDATE` whose answer was lost: no client sends it again by itself, because a
   second `SET quota = state.quota + 1` raises a quota twice.
 - `SHOW WASM PROCESSOR <processor> STATE header [WHERE <condition>] [LIMIT <n> [AFTER '<token>']] [FORMAT TEXT|JSON];`

@@ -476,6 +476,17 @@ pub(crate) struct ComputedRows {
 }
 
 impl ComputedRows {
+    /// Returns the computed replacement columns if every row in the chunk succeeded, or `None` if
+    /// any row failed evaluation or produced a null for a required field.
+    pub(crate) fn into_replaced_columns(self) -> Option<Vec<ReplacedColumn>> {
+        for row in 0..self.batch.row_count() {
+            if self.failed(row) {
+                return None;
+            }
+        }
+        Some(self.columns)
+    }
+
     /// Builds one row after another with `build` from the values the list computed for it, and
     /// from its position in the chunk. A row the list could not compute every value of gives
     /// nothing.

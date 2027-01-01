@@ -736,8 +736,12 @@ struct ScenarioWorld {
     /// The exact source of the last request a named client submitted, which the spans of that
     /// request's diagnostics index.
     last_client_request: Option<String>,
-    /// Reused when a coordinated WASM reset is retried after an ambiguous or failed response.
-    wasm_state_reset_reference: Option<nervix_models::CommandExecutionReference>,
+    /// Reused when a coordinated WASM reset for the same processor and target is retried after an
+    /// ambiguous or failed response, while distinct branches receive distinct request references.
+    wasm_state_reset_references: BTreeMap<String, nervix_models::CommandExecutionReference>,
+    /// The most recently used coordinated WASM reset reference, for explicit conflict checks that
+    /// submit a different scope under the same request reference.
+    last_wasm_state_reset_reference: Option<nervix_models::CommandExecutionReference>,
     /// The plan block `DESCRIBE RELOCATION` returned, so the executing `RELOCATE` can be compared
     /// against it verbatim.
     saved_relocation_plan: Option<String>,
@@ -10412,17 +10416,33 @@ async fn when_fresh_wasm_reset_guest_initialization_succeeds_again(world: &mut S
 
 fn wasm_state_reset_reference(
     world: &mut ScenarioWorld,
+    processor: &str,
+    branch: Option<&[nervix_models::RemoteRuntimeField]>,
 ) -> nervix_models::CommandExecutionReference {
-    world
-        .wasm_state_reset_reference
-        .get_or_insert_with(|| {
+    let key = match branch {
+        None => format!("{processor}:unparametrized"),
+        Some(fields) => {
+            let mut ordered = fields
+                .iter()
+                .map(|field| format!("{}={:?}", field.name, field.value))
+                .collect::<Vec<_>>();
+            ordered.sort();
+            format!("{processor}:{}", ordered.join(","))
+        }
+    };
+    let reference = world
+        .wasm_state_reset_references
+        .entry(key)
+        .or_insert_with(|| {
             nervix_models::CommandExecutionReference::parse(format!(
                 "wasm-state-reset-{}",
                 uuid::Uuid::now_v7()
             ))
             .assured("the generated UUID uses only execution-reference characters")
         })
-        .clone()
+        .clone();
+    world.last_wasm_state_reset_reference = Some(reference.clone());
+    reference
 }
 
 /// The prefix every guest-requested reset is coordinated under, which is what tells a guest's
@@ -10534,7 +10554,7 @@ async fn reset_wasm_processor_branch(
     processor: String,
     branch: Vec<nervix_models::RemoteRuntimeField>,
 ) -> error_stack::Result<(), WasmStateResetRequestError> {
-    let reference = wasm_state_reset_reference(world);
+    let reference = wasm_state_reset_reference(world, &processor, Some(&branch));
     reset_wasm_processor_branch_with_reference(world, processor, reference, branch).await
 }
 
@@ -10604,8 +10624,8 @@ async fn when_wasm_processor_state_is_reset_through_node_for_branch(
     step: &Step,
 ) {
     let node = expand_placeholders(world, &node);
-    let reference = wasm_state_reset_reference(world);
     let branch = wasm_state_reset_branch(step);
+    let reference = wasm_state_reset_reference(world, &processor, Some(&branch));
     reset_wasm_processor_branch_through_node(world, node, processor, reference, branch)
         .await
         .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
@@ -10619,11 +10639,28 @@ async fn when_wasm_processor_state_reset_through_node_for_branch_fails(
     step: &Step,
 ) {
     let node = expand_placeholders(world, &node);
-    let reference = wasm_state_reset_reference(world);
     let branch = wasm_state_reset_branch(step);
+    let reference = wasm_state_reset_reference(world, &processor, Some(&branch));
     let error = reset_wasm_processor_branch_through_node(world, node, processor, reference, branch)
         .await
         .expect_err("the WASM processor state reset through the selected node must fail");
+    world.last_command_error = Some(format!("{error:#}"));
+}
+
+#[when(expr = "WASM processor {string} state reset for branch with the same request fails")]
+async fn when_wasm_processor_state_reset_for_branch_with_the_same_request_fails(
+    world: &mut ScenarioWorld,
+    processor: String,
+    step: &Step,
+) {
+    let reference = world
+        .last_wasm_state_reset_reference
+        .clone()
+        .expect("a prior WASM state reset must have recorded a request reference");
+    let branch = wasm_state_reset_branch(step);
+    let error = reset_wasm_processor_branch_with_reference(world, processor, reference, branch)
+        .await
+        .expect_err("reusing one request reference for a different scope must fail");
     world.last_command_error = Some(format!("{error:#}"));
 }
 
@@ -10645,35 +10682,12 @@ async fn when_wasm_processor_state_reset_for_branch_with_a_different_request_fai
     world.last_command_error = Some(format!("{error:#}"));
 }
 
-#[when(expr = "WASM processor {string} state is reset for all branches")]
-async fn when_wasm_processor_state_is_reset_for_all_branches(
-    world: &mut ScenarioWorld,
-    processor: String,
-) {
-    let reference = wasm_state_reset_reference(world);
-    let leader = current_leader_node(world).await;
-    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
-        .expect("the scenario domain must be valid");
-    let processor = nervix_models::ModelName::try_from(processor.as_str())
-        .expect("the scenario WASM processor name must be valid");
-    world
-        .fault_injection
-        .reset_all_wasm_processor_branches(
-            &crate::common::cluster::node_name(&leader),
-            domain,
-            processor,
-            reference,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
-}
-
 #[when(expr = "WASM processor {string} unparametrized state is reset")]
 async fn when_unparametrized_wasm_processor_state_is_reset(
     world: &mut ScenarioWorld,
     processor: String,
 ) {
-    let reference = wasm_state_reset_reference(world);
+    let reference = wasm_state_reset_reference(world, &processor, None);
     let leader = current_leader_node(world).await;
     let domain = nervix_models::DomainName::try_from(world.domain.as_str())
         .expect("the scenario domain must be valid");
@@ -10782,6 +10796,21 @@ async fn given_non_node_one_owned_parametrized_state_counting_wasm_reset_graph_i
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
+            placement: WasmStateResetGraphPlacement::AwayFromNodeOne,
+            ..WasmStateResetGraph::parametrized()
+        },
+    )
+    .await;
+}
+
+#[given("a non-node-1-owned unparametrized state-counting WASM reset graph is running")]
+async fn given_non_node_one_owned_unparametrized_state_counting_wasm_reset_graph_is_running(
+    world: &mut ScenarioWorld,
+) {
+    configure_wasm_state_reset_graph(
+        world,
+        WasmStateResetGraph {
+            parametrized: false,
             placement: WasmStateResetGraphPlacement::AwayFromNodeOne,
             ..WasmStateResetGraph::parametrized()
         },
@@ -13274,6 +13303,8 @@ fn every_host_export_wasm_fixture(declarations: &str) -> Vec<u8> {
       (func (export "nervix_reset_state") (result i32) (i32.const 0))
       (func (export "nervix_state_tables") (result i32) (i32.const 0))
       (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
+      (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+      (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
     )"#
     )
     .into_bytes()
@@ -13703,6 +13734,8 @@ fn malformed_output_wasm_fixture(length: u32) -> Vec<u8> {
       (func (export "nervix_reset_state") (result i32) (i32.const 0))
       (func (export "nervix_state_tables") (result i32) (i32.const 0))
       (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
+      (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+      (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
     )"#
     )
     .into_bytes()
@@ -13805,6 +13838,8 @@ fn historical_time_tokenless_wasm_fixture(output_relay: &str) -> Vec<u8> {
             i32.const 0)
           (func (export "nervix_state_tables") (result i32) (i32.const 0))
           (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
         )"#
     )
     .into_bytes()
@@ -14000,6 +14035,8 @@ fn static_wasm_output_fixture(envelope: &WasmEnvelope) -> Vec<u8> {
             i32.const 0)
           (func (export "nervix_state_tables") (result i32) (i32.const 0))
           (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
         )"#
     )
     .into_bytes()
@@ -14057,6 +14094,8 @@ fn uninitialized_output_wasm_fixture(output_relay: &str) -> Vec<u8> {
             i32.const 0)
           (func (export "nervix_state_tables") (result i32) (i32.const 0))
           (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
         )"#
     )
     .into_bytes()
@@ -14081,6 +14120,8 @@ pub(crate) fn trapping_wasm_fixture() -> &'static [u8] {
       (func (export "nervix_reset_state") (result i32) (i32.const 0))
       (func (export "nervix_state_tables") (result i32) (i32.const 0))
       (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
+      (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+      (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
     )"#
 }
 
@@ -14380,6 +14421,8 @@ fn state_counting_wasm_module(
             i32.const 53248
             global.set $read_ptr
             i32.const {scan_reply_len})
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
         )"#,
         token_address = 32768 + token_offset,
         ack_token_address = 40000 + ack_token_offset,
@@ -14514,6 +14557,8 @@ fn guest_requested_reset_wasm_fixture(output_relay: &str) -> Vec<u8> {
             i32.const 0)
           (func (export "nervix_state_tables") (result i32) (i32.const 0))
           (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
         )"#,
         rejected = nervix_wasm::SavedStateRejection::ApplicationState.code()
     )
@@ -14617,6 +14662,8 @@ fn timeout_buffering_wasm_fixture(output_relay: &str) -> Vec<u8> {
             i32.const 0)
           (func (export "nervix_state_tables") (result i32) (i32.const 0))
           (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
         )"#,
         rejected = nervix_wasm::SavedStateRejection::ApplicationState.code()
     )
@@ -14686,6 +14733,8 @@ fn state_rejecting_wasm_fixture(output_relay: &str) -> Vec<u8> {
           (func (export "nervix_reset_state") (result i32) (i32.const 0))
           (func (export "nervix_state_tables") (result i32) (i32.const 0))
           (func (export "nervix_scan_state_table") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) (i32.const -6))
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) (i32.const -6))
         )"#,
         rejected = nervix_wasm::SavedStateRejection::ApplicationState.code()
     )
@@ -14725,6 +14774,12 @@ enum WasmLifecycleFailureFixture {
     /// The module lacks the required `nervix_scan_state_table` export, so pre-commit validation
     /// refuses it.
     MissingStateScanExport,
+    /// The module lacks the required `nervix_delete_state_rows` export, so pre-commit validation
+    /// refuses it.
+    MissingStateDeleteExport,
+    /// The module lacks the required `nervix_update_state_rows` export, so pre-commit validation
+    /// refuses it.
+    MissingStateUpdateExport,
     /// The module declares a reserved `header` table, so pre-commit validation refuses it.
     InvalidStateTablesDeclaration,
     /// The module declares zero state tables, so only built-in `header` is offered.
@@ -14756,6 +14811,8 @@ impl WasmLifecycleFailureFixture {
             "state scan" => Self::StateScanRefused,
             "missing state tables export" => Self::MissingStateTablesExport,
             "missing state scan export" => Self::MissingStateScanExport,
+            "missing state delete export" => Self::MissingStateDeleteExport,
+            "missing state update export" => Self::MissingStateUpdateExport,
             "invalid state tables declaration" => Self::InvalidStateTablesDeclaration,
             "no state tables" => Self::NoStateTables,
             other => panic!("unsupported failing WASM processor fixture '{other}'"),
@@ -14783,6 +14840,8 @@ impl WasmLifecycleFailureFixture {
             | Self::StateScanRefused
             | Self::MissingStateTablesExport
             | Self::MissingStateScanExport
+            | Self::MissingStateDeleteExport
+            | Self::MissingStateUpdateExport
             | Self::InvalidStateTablesDeclaration
             | Self::NoStateTables => "i32.const 0".to_string(),
         }
@@ -14822,6 +14881,8 @@ impl WasmLifecycleFailureFixture {
             | Self::StateScanRefused
             | Self::MissingStateTablesExport
             | Self::MissingStateScanExport
+            | Self::MissingStateDeleteExport
+            | Self::MissingStateUpdateExport
             | Self::InvalidStateTablesDeclaration
             | Self::NoStateTables => String::new(),
         }
@@ -14842,6 +14903,8 @@ impl WasmLifecycleFailureFixture {
             | Self::StateScanRefused
             | Self::MissingStateTablesExport
             | Self::MissingStateScanExport
+            | Self::MissingStateDeleteExport
+            | Self::MissingStateUpdateExport
             | Self::InvalidStateTablesDeclaration
             | Self::NoStateTables => "i32.const 0".to_string(),
         }
@@ -14877,6 +14940,8 @@ impl WasmLifecycleFailureFixture {
             | Self::Timeout
             | Self::MissingStateTablesExport
             | Self::MissingStateScanExport
+            | Self::MissingStateDeleteExport
+            | Self::MissingStateUpdateExport
             | Self::InvalidStateTablesDeclaration
             | Self::NoStateTables => "i32.const 0".to_string(),
         }
@@ -14898,19 +14963,24 @@ impl WasmLifecycleFailureFixture {
             | Self::StateScanRefused
             | Self::MissingStateTablesExport
             | Self::MissingStateScanExport
+            | Self::MissingStateDeleteExport
+            | Self::MissingStateUpdateExport
             | Self::InvalidStateTablesDeclaration
             | Self::NoStateTables => "i32.const 0".to_string(),
         }
     }
 
-    /// The `nervix_state_tables` and `nervix_scan_state_table` exports.
+    /// The `nervix_state_tables`, `nervix_scan_state_table`, `nervix_delete_state_rows`, and
+    /// `nervix_update_state_rows` exports.
     fn state_table_exports(self) -> String {
         match self {
             Self::StateScanRefused => format!(
                 r#"(func (export "nervix_state_tables") (result i32)
             i32.const {} global.set $read_ptr i32.const {})
           (func (export "nervix_scan_state_table") (param i32 i32) (result i32)
-            i32.const 40700 i32.const {} call $report i32.const -6)"#,
+            i32.const 40700 i32.const {} call $report i32.const -6)
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) i32.const -6)"#,
                 Self::STATE_TABLES_OFFSET,
                 state_counting_tables_declaration().len(),
                 Self::SCAN_REFUSAL.len()
@@ -14918,16 +14988,35 @@ impl WasmLifecycleFailureFixture {
             Self::InvalidStateTablesDeclaration => format!(
                 r#"(func (export "nervix_state_tables") (result i32)
             i32.const {} global.set $read_ptr i32.const {})
-          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)"#,
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) i32.const -6)"#,
                 Self::STATE_TABLES_OFFSET,
                 invalid_state_tables_declaration().len()
             ),
             Self::MissingStateTablesExport => {
-                r#"(func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)"#
+                r#"(func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) i32.const -6)"#
                     .to_string()
             }
             Self::MissingStateScanExport => {
-                r#"(func (export "nervix_state_tables") (result i32) i32.const 0)"#.to_string()
+                r#"(func (export "nervix_state_tables") (result i32) i32.const 0)
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) i32.const -6)"#
+                    .to_string()
+            }
+            Self::MissingStateDeleteExport => {
+                r#"(func (export "nervix_state_tables") (result i32) i32.const 0)
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) i32.const -6)"#
+                    .to_string()
+            }
+            Self::MissingStateUpdateExport => {
+                r#"(func (export "nervix_state_tables") (result i32) i32.const 0)
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) i32.const -6)"#
+                    .to_string()
             }
             Self::Fuel
             | Self::Memory
@@ -14938,7 +15027,9 @@ impl WasmLifecycleFailureFixture {
             | Self::StateRestore
             | Self::NoStateTables => {
                 r#"(func (export "nervix_state_tables") (result i32) i32.const 0)
-          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)"#
+          (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) i32.const -6)
+          (func (export "nervix_update_state_rows") (param i32 i32) (result i32) i32.const -6)"#
                     .to_string()
             }
         }
@@ -14983,6 +15074,8 @@ impl WasmLifecycleFailureFixture {
             | Self::StateScanRefused
             | Self::MissingStateTablesExport
             | Self::MissingStateScanExport
+            | Self::MissingStateDeleteExport
+            | Self::MissingStateUpdateExport
             | Self::InvalidStateTablesDeclaration
             | Self::NoStateTables => "",
         }

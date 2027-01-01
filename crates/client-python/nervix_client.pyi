@@ -1270,6 +1270,11 @@ class StateChangeFailure:
     INTERRUPTED: ClassVar[StateChangeFailure]
     REFUSED: ClassVar[StateChangeFailure]
     ASSIGNMENT_FAILED: ClassVar[StateChangeFailure]
+    GUEST_REFUSED: ClassVar[StateChangeFailure]
+    GUEST_TRAPPED: ClassVar[StateChangeFailure]
+    GUEST_LIMIT_EXCEEDED: ClassVar[StateChangeFailure]
+    GUEST_INVALID_REPLY: ClassVar[StateChangeFailure]
+    GUEST_FAILED: ClassVar[StateChangeFailure]
     def __int__(self) -> int: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...

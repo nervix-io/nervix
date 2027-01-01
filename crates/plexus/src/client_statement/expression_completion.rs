@@ -73,6 +73,19 @@ impl StateTableStatement {
     /// update accepts.
     fn assigned_fields(&self) -> Option<SemanticReference> {
         let named = self.table.as_ref()?;
+        if let StateTableTarget::Processor(StateInspectedProcessor::WasmProcessor(_)) = &self.target
+        {
+            if named
+                .as_str()
+                .eq_ignore_ascii_case(ProcessorStateSection::Header.name())
+            {
+                return None;
+            }
+            return Some(SemanticReference::StateTableColumn {
+                target: self.target.clone(),
+                table: named.clone(),
+            });
+        }
         let table = self.tables().find(|table| table.name() == named.as_str())?;
         match (&self.target, table) {
             (StateTableTarget::MaterializedRelay(relay), StateTable::Record) => {
@@ -205,10 +218,12 @@ impl<'a> ExpressionCompletion<'a> {
             .collect();
         if let StateTableTarget::Processor(StateInspectedProcessor::WasmProcessor(name)) =
             &statement.target
-            && statement.change.is_none()
         {
             expectations.push(CompletionExpectation::Semantic(
-                SemanticReference::WasmStateTable(name.clone()),
+                SemanticReference::WasmStateTable {
+                    processor: name.clone(),
+                    operation: statement.change,
+                },
             ));
         }
         expectations

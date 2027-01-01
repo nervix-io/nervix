@@ -19,24 +19,23 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
     AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
-    BranchKeyFingerprint, CanonicalImpactSet, ChangeDependencies, CommandExecutionReference,
-    ConfigurationImpact, ConfigurationTransition, DomainName, DomainWrites,
-    ExecutionStepImpactReport, ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution,
-    ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary,
-    ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology,
-    ImpactTopologyEdge, ModelChangeAspect, ModelKind, ModelName, ModelsWrite, NodeRef,
-    NodeSchedule, NodeUnitRef, OperationImpactReason, OperationImpactReport, OwnershipMoveImpact,
-    PauseRequirement, PlacementGroup, PlannedExecutionStepImpact, QuiesceSubgraph,
-    QuiescenceOutcome, RebuildImpact, RebuildReason, RelayName, RequestedResourceVersion,
-    ResetWasmState, ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact,
-    ScheduledDomain, SchemaFingerprint, StatePurge, StateResetImpact, Statement,
-    TransactionCommitPlan, TransactionCommitPlanStep, TransactionCommitStepKind,
-    TransactionEntityGatePlan, TransactionImpactReport, TransactionModelTransition,
-    TransactionOperation, TransactionOperationNumber, TransactionOperationRange,
-    TransactionPosition, TransactionPreviewIdentity, UnitWrite, WasmProcessorName,
+    CanonicalImpactSet, ChangeDependencies, ConfigurationImpact, ConfigurationTransition,
+    DomainName, DomainWrites, ExecutionStepImpactReport, ExecutionStepOutcome, ForceFlushImpact,
+    ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects,
+    ImpactGateBoundary, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
+    ImpactTopology, ImpactTopologyEdge, ModelChangeAspect, ModelKind, ModelName, ModelsWrite,
+    NodeRef, NodeSchedule, NodeUnitRef, OperationImpactReason, OperationImpactReport,
+    OwnershipMoveImpact, PauseRequirement, PlacementGroup, PlannedExecutionStepImpact,
+    QuiesceSubgraph, QuiescenceOutcome, RebuildImpact, RebuildReason, RelayName,
+    RequestedResourceVersion, ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact,
+    ScheduledDomain, SchemaFingerprint, StatePurge, StateResetImpact, TransactionCommitPlan,
+    TransactionCommitPlanStep, TransactionCommitStepKind, TransactionEntityGatePlan,
+    TransactionImpactReport, TransactionModelTransition, TransactionOperation,
+    TransactionOperationNumber, TransactionOperationRange, TransactionPosition,
+    TransactionPreviewIdentity, UnitWrite,
 };
 
-use crate::{Arbitrary, ModelVariant, StatementVariant};
+use crate::{Arbitrary, ModelVariant};
 
 /// The most items a generated collection holds: the operations of a transaction, the reasons of
 /// one operation, the items of one effect family, the nodes and edges of one side of a topology,
@@ -239,9 +238,7 @@ impl StepBoundary for TransactionOperation {
             | Self::AlterConfiguration { .. }
             | Self::DropConfiguration { .. }
             | Self::RebindResource { .. } => true,
-            Self::CreateResource { .. }
-            | Self::EditResourceLabels { .. }
-            | Self::ResetWasmState { .. } => false,
+            Self::CreateResource { .. } | Self::EditResourceLabels { .. } => false,
         }
     }
 }
@@ -354,25 +351,15 @@ impl Arbitrary<'_> {
         NodeRef::new(kind, self.name::<ModelName>())
     }
 
-    /// Which concrete executions of a node an impact covers: the unparametrized one, every one, every
-    /// key of a parametrizer, or one through three fingerprinted keys of it.
+    /// Which concrete executions of a node an impact covers: the unparametrized one, every one, or
+    /// every key of a parametrizer.
     pub fn branch_coverage(&mut self) -> BranchCoverage {
-        match self.entropy.byte() % 4 {
+        match self.entropy.byte() % 3 {
             0 => BranchCoverage::Unparametrized,
             1 => BranchCoverage::All,
-            2 => BranchCoverage::AllOfParametrizer {
+            _ => BranchCoverage::AllOfParametrizer {
                 parametrizer: self.name(),
             },
-            _ => {
-                let parametrizer = self.name();
-                let count = self.some_items();
-                let mut keys = Vec::with_capacity(count);
-                for _ in 0..count {
-                    keys.push(BranchKeyFingerprint::new(self.digest()));
-                }
-                BranchCoverage::selected(parametrizer, keys)
-                    .assured("at least one key was drawn above")
-            }
         }
     }
 
@@ -850,28 +837,24 @@ impl Arbitrary<'_> {
     /// and a resource rebinding binds the version it names, or any version for `LATEST`.
     pub fn transaction_operation(&mut self, domain: &DomainName) -> TransactionOperation {
         let domain = domain.clone();
-        match self.entropy.byte() % 7 {
+        match self.entropy.byte() % 6 {
             0 => TransactionOperation::CreateResource {
                 domain,
                 resource: self.name(),
             },
-            1 => TransactionOperation::ResetWasmState {
-                domain,
-                processor: self.name(),
-            },
-            2 => TransactionOperation::CreateConfiguration {
+            1 => TransactionOperation::CreateConfiguration {
                 domain,
                 node: self.any_node_ref(),
             },
-            3 => TransactionOperation::AlterConfiguration {
+            2 => TransactionOperation::AlterConfiguration {
                 domain,
                 node: self.any_node_ref(),
             },
-            4 => TransactionOperation::DropConfiguration {
+            3 => TransactionOperation::DropConfiguration {
                 domain,
                 node: self.any_node_ref(),
             },
-            5 => TransactionOperation::EditResourceLabels {
+            4 => TransactionOperation::EditResourceLabels {
                 domain,
                 resource: self.name(),
             },
@@ -938,11 +921,6 @@ impl Arbitrary<'_> {
                 } else {
                     Vec::new()
                 }
-            }
-            TransactionOperation::ResetWasmState { processor, .. } => {
-                vec![OperationImpactReason::WasmStateReset {
-                    node: NodeRef::new(ModelKind::WasmProcessor, processor),
-                }]
             }
         }
     }
@@ -1108,28 +1086,6 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// The reset a `RESET WASM PROCESSOR ... STATE` statement requests for `processor` in its
-    /// transaction's domain: its unparametrized state, every branch, or the branch its fields select.
-    fn requested_reset(&mut self, processor: &WasmProcessorName) -> ResetWasmState {
-        let statement = self.statement_of(StatementVariant::ResetWasmState);
-        let scope = match statement {
-            Statement::ResetWasmState(reset) => Some(reset.scope),
-            _ => None,
-        };
-        let scope = scope.assured("statement_of builds the statement form it is asked for");
-        ResetWasmState {
-            processor: processor.clone(),
-            scope,
-        }
-    }
-
-    /// The execution reference a reset request carries: a UUIDv7, as a client mints one.
-    fn reset_request(&mut self) -> CommandExecutionReference {
-        let text = self.transaction_id();
-        CommandExecutionReference::parse(text)
-            .assured("a UUID's text holds only hexadecimal digits and hyphens")
-    }
-
     /// One node a step schedules: a stored Model of an execution family, its schema fingerprint,
     /// and up to three distinct cluster nodes its units are assigned to, one of which may be their
     /// primary.
@@ -1274,28 +1230,10 @@ impl Arbitrary<'_> {
         dependencies
     }
 
-    /// The decision for a reset of `processor`: the reset requested, the reference of its request,
-    /// and the units whose guest state it resets.
-    fn reset_commit_step(&mut self, processor: &WasmProcessorName) -> TransactionCommitStepKind {
-        let reset = self.requested_reset(processor);
-        let request = self.reset_request();
-        let node = NodeRef::new(ModelKind::WasmProcessor, processor);
-        let unit_count = self.entropy.count(ITEMS);
-        let mut units = BTreeSet::new();
-        for _ in 0..unit_count {
-            units.insert(NodeUnitRef::new(node.clone(), self.unit()));
-        }
-        TransactionCommitStepKind::ResetWasmState {
-            reset: Box::new(reset),
-            request,
-            units: units.into_iter().collect(),
-        }
-    }
-
     /// The decision commit admission records for the step over `operations` that begins with
     /// `operation`: a Model run for a Model operation, and otherwise the decision of the
-    /// operation's own kind. Every value it holds names the operation's domain, and a resource or
-    /// reset decision names the operation's resource or processor.
+    /// operation's own kind. Every value it holds names the operation's domain, and a resource
+    /// decision names the operation's resource.
     pub fn transaction_commit_step_kind(
         &mut self,
         operation: &TransactionOperation,
@@ -1321,9 +1259,6 @@ impl Arbitrary<'_> {
                     resource: resource.clone(),
                     labels: self.entity_labels(),
                 }
-            }
-            TransactionOperation::ResetWasmState { processor, .. } => {
-                self.reset_commit_step(processor)
             }
         }
     }
@@ -1376,12 +1311,11 @@ mod tests {
         DomainName, DomainWrites, ExecutionStepImpactReport, ExecutionStepOutcome,
         ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects,
         ImpactNodeCoverage, ImpactReportCompleteness, ImpactTopology, ModelChangeAspect, ModelKind,
-        ModelsWrite, MoveWrite, NodeRef, OperationImpactReason, OperationImpactReport,
-        PauseRequirement, QuiesceSubgraph, QuiescenceOutcome, RebuildReason,
-        RequestedResourceVersion, ResourceCatalogAction, StatePurge, TransactionCommitPlan,
-        TransactionCommitStepKind, TransactionEntityGatePlan, TransactionImpactReport,
-        TransactionModelTransition, TransactionOperation, TransactionOperationNumber,
-        TransactionOperationRange, UnitWrite,
+        ModelsWrite, MoveWrite, OperationImpactReason, OperationImpactReport, PauseRequirement,
+        QuiesceSubgraph, QuiescenceOutcome, RebuildReason, RequestedResourceVersion,
+        ResourceCatalogAction, StatePurge, TransactionCommitPlan, TransactionCommitStepKind,
+        TransactionEntityGatePlan, TransactionImpactReport, TransactionModelTransition,
+        TransactionOperation, TransactionOperationNumber, TransactionOperationRange, UnitWrite,
     };
     use rkyv::{
         Archive, Deserialize,
@@ -1405,7 +1339,7 @@ mod tests {
     const BYTES: usize = 16384;
 
     /// Every variant, family and shape the generators promise to reach, as [`Walk`] names them.
-    const EXPECTED: [&str; 104] = [
+    const EXPECTED: [&str; 99] = [
         "TransactionImpactReport::empty",
         "TransactionOperationRange::single",
         "TransactionOperationRange::several",
@@ -1415,11 +1349,9 @@ mod tests {
         "TransactionOperation::CreateResource",
         "TransactionOperation::EditResourceLabels",
         "TransactionOperation::RebindResource",
-        "TransactionOperation::ResetWasmState",
         "OperationImpactReason::Configuration",
         "OperationImpactReason::ResourceCatalog",
         "OperationImpactReason::ResourceRebinding",
-        "OperationImpactReason::WasmStateReset",
         "ImpactReportCompleteness::Complete",
         "ImpactReportCompleteness::Incomplete",
         "ImpactDiagnosticKind::Planning",
@@ -1438,7 +1370,6 @@ mod tests {
         "BranchCoverage::All",
         "BranchCoverage::Unparametrized",
         "BranchCoverage::AllOfParametrizer",
-        "BranchCoverage::Selected",
         "ImpactNodeCoverage::configuration",
         "ImpactNodeCoverage::execution",
         "ImpactTopology::nodes",
@@ -1489,7 +1420,6 @@ mod tests {
         "TransactionCommitStepKind::Models",
         "TransactionCommitStepKind::CreateResource",
         "TransactionCommitStepKind::EditResourceLabels",
-        "TransactionCommitStepKind::ResetWasmState",
         "TransactionModelTransition::Create",
         "TransactionModelTransition::Replace",
         "TransactionModelTransition::Drop",
@@ -1509,7 +1439,6 @@ mod tests {
         "MoveWrite::End",
         "ChangeDependencies::units",
         "ChangeDependencies::runs",
-        "TransactionCommitStepKind::ResetWasmState::units",
     ];
 
     /// Bytes that differ from seed to seed and from stream to stream. SplitMix64 spreads them
@@ -1616,13 +1545,6 @@ mod tests {
                 }
                 BranchCoverage::AllOfParametrizer { .. } => {
                     self.see("BranchCoverage::AllOfParametrizer");
-                }
-                BranchCoverage::Selected { parametrizer, keys } => {
-                    self.see("BranchCoverage::Selected");
-                    let rebuilt =
-                        BranchCoverage::selected(parametrizer.clone(), keys.as_slice().to_vec())
-                            .assured("a generated selection names a key");
-                    assert_eq!(&rebuilt, branches);
                 }
             }
         }
@@ -1977,9 +1899,6 @@ mod tests {
                     self.see("TransactionOperation::RebindResource");
                     self.requested_version(*requested, *version);
                 }
-                TransactionOperation::ResetWasmState { .. } => {
-                    self.see("TransactionOperation::ResetWasmState");
-                }
             }
             for reason in &operation.reasons {
                 self.reason(reason, &operation.operation);
@@ -2026,14 +1945,6 @@ mod tests {
                 ) => {
                     self.see("OperationImpactReason::ResourceCatalog");
                     assert_eq!(resource, named);
-                }
-                (
-                    OperationImpactReason::WasmStateReset { node },
-                    TransactionOperation::ResetWasmState { processor, .. },
-                ) => {
-                    self.see("OperationImpactReason::WasmStateReset");
-                    assert_eq!(node.kind, ModelKind::WasmProcessor);
-                    assert_eq!(node.identifier.as_str(), processor.as_str());
                 }
                 (reason, operation) => panic!("{operation:?} contributed {reason:?}"),
             }
@@ -2251,21 +2162,6 @@ mod tests {
                     ) => {
                         self.see("TransactionCommitStepKind::EditResourceLabels");
                         assert_eq!(resource, named);
-                    }
-                    (
-                        TransactionCommitStepKind::ResetWasmState { reset, units, .. },
-                        TransactionOperation::ResetWasmState { processor, .. },
-                    ) => {
-                        self.see("TransactionCommitStepKind::ResetWasmState");
-                        assert_eq!(&reset.processor, processor);
-                        assert!(units.is_sorted_by(|left, right| left < right));
-                        for unit in units {
-                            self.see("TransactionCommitStepKind::ResetWasmState::units");
-                            assert_eq!(
-                                unit.node,
-                                NodeRef::new(ModelKind::WasmProcessor, processor)
-                            );
-                        }
                     }
                     (kind, operation) => panic!("{operation:?} was paired with {kind:?}"),
                 }

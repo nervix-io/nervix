@@ -62,30 +62,6 @@ impl SessionServiceImpl {
                         applying.result.operation_range().first()
                     )),
                 },
-                Some(TransactionStepEffect::ResetWasmState { reset, request, .. }) => {
-                    match Box::pin(self.apply_transaction_wasm_state_reset(
-                        transaction,
-                        reset,
-                        request,
-                    ))
-                    .await
-                    {
-                        Ok(()) => None,
-                        Err(error)
-                            if matches!(
-                                error.downcast_ref::<ConsensusError>(),
-                                Some(ConsensusError::LeadershipLost { .. })
-                            ) =>
-                        {
-                            return Ok(TransactionApplicationAttempt::Retry);
-                        }
-                        Err(error) => Some(format!(
-                            "transaction '{}' committed the WASM state reset, but it did not \
-                             become usable: {error:#}",
-                            transaction.id
-                        )),
-                    }
-                }
                 Some(_) => match self
                     .wait_for_runtime_revision(applying.effect_revision)
                     .await

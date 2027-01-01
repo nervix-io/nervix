@@ -22,7 +22,7 @@ fn node(kind: ModelKind, name: &str) -> DomainNodeRef {
 
 fn deleted(table: StateTable, outcome: ChangedRowsOutcome, rows: u64) -> ChangedRows {
     ChangedRows {
-        table,
+        table: nervix_models::ChangedStateTable::Builtin(table),
         operation: StateChangeOperation::Delete,
         outcome,
         rows,
@@ -31,7 +31,7 @@ fn deleted(table: StateTable, outcome: ChangedRowsOutcome, rows: u64) -> Changed
 
 fn updated(outcome: ChangedRowsOutcome, rows: u64) -> ChangedRows {
     ChangedRows {
-        table: StateTable::Record,
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Record),
         operation: StateChangeOperation::Update,
         outcome,
         rows,

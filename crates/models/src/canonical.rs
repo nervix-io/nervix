@@ -1003,13 +1003,6 @@ impl Statement {
                     rebind.resource.as_str()
                 ))
             }
-            Self::ResetWasmState(reset) => {
-                let scope = reset.scope.to_canonical_plexus()?;
-                Ok(format!(
-                    "RESET WASM PROCESSOR {} STATE FOR {scope};",
-                    reset.processor.as_str()
-                ))
-            }
             Self::UploadResource(upload) => Ok(format!(
                 "UPLOAD RESOURCE {} VERSION {};",
                 upload.identifier.as_str(),
@@ -4283,23 +4276,6 @@ impl NativeTypeToPlexus for CborType {
 impl NativeTypeToPlexus for AvroType {
     fn to_plexus_keyword(&self) -> String {
         self.to_string().to_ascii_uppercase()
-    }
-}
-
-impl crate::StateBranchSelection {
-    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        Ok(match self {
-            crate::StateBranchSelection::Unparametrized => "UNPARAMETRIZED".to_string(),
-            crate::StateBranchSelection::AllBranches => "ALL BRANCHES".to_string(),
-            crate::StateBranchSelection::Branch(fields) => {
-                let mut rendered = Vec::with_capacity(fields.len());
-                for field in fields {
-                    let value = expression_to_plexus(&Expression::Literal(field.value.clone()))?;
-                    rendered.push(format!("{} = {value}", field.name.as_str()));
-                }
-                format!("BRANCH KEY {{ {} }}", rendered.join(", "))
-            }
-        })
     }
 }
 

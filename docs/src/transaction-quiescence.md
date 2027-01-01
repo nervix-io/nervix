@@ -30,7 +30,7 @@ The planner and executor partition that ordered sequence the same way:
 | Content | Execution boundary |
 | --- | --- |
 | Consecutive model `CREATE`, supported `ALTER`, `DROP`, `SET LABELS`, and `REBIND RESOURCE` operations | One atomic model run. Its statements are applied in written order to the candidate Models, and its one graph is built from what the whole run leaves. |
-| `CREATE RESOURCE`, a resource's label edit, or `RESET WASM PROCESSOR ... STATE` | One step each; each ends a preceding model run. |
+| `CREATE RESOURCE` or a resource's label edit | One step each; each ends a preceding model run. |
 
 `START` and `STOP` are never transaction content. They switch the domain's processing on and off
 and change none of its configuration, so queuing one is refused when it is queued, naming the

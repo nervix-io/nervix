@@ -1219,7 +1219,7 @@ fn append_filtered_batch(
 }
 
 #[derive(Debug, thiserror::Error)]
-enum GuestScanBatchError {
+pub(in crate::runtime) enum GuestScanBatchError {
     #[error("table '{table}' scan batch is not valid Arrow IPC")]
     InvalidArrowIpc { table: String },
     #[error("table '{table}' scan batch carries trailing bytes after Arrow IPC stream")]
@@ -1276,6 +1276,68 @@ enum GuestScanBatchError {
     WhereEvaluation,
     #[error("filtering guest batch failed")]
     FilterApply,
+}
+
+pub(in crate::runtime) fn decode_and_validate_wasm_scan_batch(
+    table: &str,
+    declared_columns: &[SchemaField],
+    layout: &StdArc<Schema>,
+    ipc: &[u8],
+    requested_rows: usize,
+    requested_position: Option<&[u8]>,
+    next_position: Option<&[u8]>,
+) -> error_stack::Result<RecordBatch, GuestScanBatchError> {
+    decode_and_validate_scan_batch(
+        table,
+        declared_columns,
+        layout,
+        ipc,
+        requested_rows,
+        requested_position,
+        next_position,
+    )
+}
+
+/// Validates that `batch` matches `declared_columns` (column count, exact Arrow data types,
+/// nullability, and non-null values for non-optional columns).
+pub(in crate::runtime) fn validate_wasm_table_batch(
+    table: &str,
+    declared_columns: &[SchemaField],
+    batch: &RecordBatch,
+) -> error_stack::Result<(), GuestScanBatchError> {
+    let schema = batch.schema();
+    if schema.fields().len() != declared_columns.len() {
+        return Err(Report::new(GuestScanBatchError::ColumnCountMismatch {
+            table: table.to_owned(),
+            actual: schema.fields().len(),
+            expected: declared_columns.len(),
+        }));
+    }
+    for ((col_field, col_array), declared) in schema
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .zip(declared_columns)
+    {
+        let expected_type = declared.ty.arrow_data_type();
+        if col_field.data_type() != &expected_type || col_field.is_nullable() != declared.optional {
+            return Err(Report::new(GuestScanBatchError::ColumnSchemaMismatch {
+                table: table.to_owned(),
+                column: declared.name.as_str().to_owned(),
+                actual_type: col_field.data_type().clone(),
+                actual_nullable: col_field.is_nullable(),
+                expected_type,
+                expected_nullable: declared.optional,
+            }));
+        }
+        if !declared.optional && col_array.null_count() > 0 {
+            return Err(Report::new(GuestScanBatchError::UnexpectedNulls {
+                table: table.to_owned(),
+                column: declared.name.as_str().to_owned(),
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn decode_and_validate_scan_batch(

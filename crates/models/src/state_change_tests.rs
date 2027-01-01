@@ -107,7 +107,7 @@ fn a_report_totals_its_partitions_and_is_applied_only_when_each_of_them_is() {
             ModelKind::Deduplicator,
             ModelName::parse("seen").assured("the fixture name is valid"),
         ),
-        table: StateTable::Section(crate::ProcessorStateSection::Keys),
+        table: ChangedStateTable::Builtin(StateTable::Section(crate::ProcessorStateSection::Keys)),
         operation: StateChangeOperation::Delete,
         partitions: vec![
             partition(0, 2, PartitionChangeOutcome::Applied),

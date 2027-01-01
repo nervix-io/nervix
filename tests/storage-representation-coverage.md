@@ -156,10 +156,11 @@ no request or progress timeout, listener bounds that carry the gRPC listener's H
 buffer and reset limits, the HTTP/1 header count and the WebSocket write buffer, and a remote
 acknowledgement timing of the alive interval, sweep interval and total relay timeout alone.
 
-`RESET WASM PROCESSOR ... STATE` statement generators draw a processor and an unparametrized,
-all-branches or branch scope; the statement takes its domain from the transaction that
-keeps it. Consensus generators keep the same reset in a transaction's step effect and commit plan
-step, beside what the step reads of the domain.
+`DELETE` and `UPDATE WASM PROCESSOR ... STATE <table>` statements are covered by the unified
+state-change statement and client-wire generators, and the guest protocol's `StateDeleteRequest`,
+`StateUpdateRequest`, and `StateChangeReply` messages are covered by their Bolero round-trip and
+malformed-input targets. `RESET WASM PROCESSOR ... STATE` and its commit plan step, step effect,
+and `BranchCoverage::Selected` impact shape are removed.
 
 Ingestor count declarations retain their full positive 64-bit range. Compact execution-unit ranks
 retain every instance ordinal a supported target can materialize, including ordinals above `u32::MAX`.

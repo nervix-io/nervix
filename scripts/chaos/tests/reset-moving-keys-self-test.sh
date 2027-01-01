@@ -127,7 +127,7 @@ cli_says="resetting WASM processor 'reading_counter' state"
 cli_status=0
 reset_keys_reset "${case_dir}" 0.000 || fail 'a reset that succeeded was refused'
 [[ "$(head -n 1 "${case_dir}/reset.txt")" == 'the readings may leave' ]] || fail 'the reset does not say when its CLI is up'
-grep -Fxq -- '--server http://nervix-1:47391 --domain chaos_reset --password secret --command RESET WASM PROCESSOR reading_counter STATE FOR ALL BRANCHES;' \
+grep -Fxq -- '--server http://nervix-1:47391 --domain chaos_reset --password secret --command DELETE WASM PROCESSOR reading_counter STATE counters;' \
     "${tmp_dir}/cli-ran.arguments" || fail "the CLI was asked for something else: $(<"${tmp_dir}/cli-ran.arguments")"
 cli_status=1
 ! reset_keys_reset "${case_dir}" 0.000 || fail 'a CLI that failed counts as a reset'

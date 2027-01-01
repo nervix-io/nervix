@@ -394,8 +394,8 @@ func encodeProgressStateTablesDeclaration() []byte {
 
 	nervixwasm.StateTableDeclarationStart(builder)
 	nervixwasm.StateTableDeclarationAddSchema(builder, schema)
-	nervixwasm.StateTableDeclarationAddAllowsDelete(builder, false)
-	nervixwasm.StateTableDeclarationAddAllowsUpdate(builder, false)
+	nervixwasm.StateTableDeclarationAddAllowsDelete(builder, true)
+	nervixwasm.StateTableDeclarationAddAllowsUpdate(builder, true)
 	table := nervixwasm.StateTableDeclarationEnd(builder)
 	tablesVector := buildOffsetVector(builder, []flatbuffers.UOffsetT{table})
 
@@ -454,6 +454,78 @@ func encodeStateScanReply(arrowIPC []byte, nextPosition []byte) []byte {
 	}
 	reply := nervixwasm.StateScanReplyEnd(builder)
 	return finishMessage(builder, nervixwasm.MessagePayloadStateScanReply, reply)
+}
+
+type stateDeleteRequest struct {
+	Table         string
+	ArrowIPCBatch []byte
+}
+
+func decodeStateDeleteRequest(data []byte) (stateDeleteRequest, bool) {
+	message, ok := validFlatBufferMessage(data)
+	if !ok || message.PayloadType() != nervixwasm.MessagePayloadStateDeleteRequest {
+		return stateDeleteRequest{}, false
+	}
+	var payload flatbuffers.Table
+	if !message.Payload(&payload) {
+		return stateDeleteRequest{}, false
+	}
+	request := nervixwasm.StateDeleteRequest{}
+	request.Init(payload.Bytes, payload.Pos)
+	if request.TableName() == nil || request.ArrowIpcBatchBytes() == nil {
+		return stateDeleteRequest{}, false
+	}
+	return stateDeleteRequest{
+		Table:         string(request.TableName()),
+		ArrowIPCBatch: append([]byte(nil), request.ArrowIpcBatchBytes()...),
+	}, true
+}
+
+type stateUpdateRequest struct {
+	Table                string
+	CurrentArrowIPCBatch []byte
+	NewArrowIPCBatch     []byte
+}
+
+func decodeStateUpdateRequest(data []byte) (stateUpdateRequest, bool) {
+	message, ok := validFlatBufferMessage(data)
+	if !ok || message.PayloadType() != nervixwasm.MessagePayloadStateUpdateRequest {
+		return stateUpdateRequest{}, false
+	}
+	var payload flatbuffers.Table
+	if !message.Payload(&payload) {
+		return stateUpdateRequest{}, false
+	}
+	request := nervixwasm.StateUpdateRequest{}
+	request.Init(payload.Bytes, payload.Pos)
+	if request.TableName() == nil || request.CurrentArrowIpcBatchBytes() == nil || request.NewArrowIpcBatchBytes() == nil {
+		return stateUpdateRequest{}, false
+	}
+	return stateUpdateRequest{
+		Table:                string(request.TableName()),
+		CurrentArrowIPCBatch: append([]byte(nil), request.CurrentArrowIpcBatchBytes()...),
+		NewArrowIPCBatch:     append([]byte(nil), request.NewArrowIpcBatchBytes()...),
+	}, true
+}
+
+func encodeStateChangeReplyChanged(rowsChanged uint64) []byte {
+	builder := flatbuffers.NewBuilder(64)
+	nervixwasm.StateChangeReplyStart(builder)
+	nervixwasm.StateChangeReplyAddRowsChanged(builder, rowsChanged)
+	nervixwasm.StateChangeReplyAddRefused(builder, false)
+	reply := nervixwasm.StateChangeReplyEnd(builder)
+	return finishMessage(builder, nervixwasm.MessagePayloadStateChangeReply, reply)
+}
+
+func encodeStateChangeReplyRefused(reason string) []byte {
+	builder := flatbuffers.NewBuilder(len(reason) + 64)
+	reasonOffset := builder.CreateString(reason)
+	nervixwasm.StateChangeReplyStart(builder)
+	nervixwasm.StateChangeReplyAddRowsChanged(builder, 0)
+	nervixwasm.StateChangeReplyAddRefused(builder, true)
+	nervixwasm.StateChangeReplyAddRefusalReason(builder, reasonOffset)
+	reply := nervixwasm.StateChangeReplyEnd(builder)
+	return finishMessage(builder, nervixwasm.MessagePayloadStateChangeReply, reply)
 }
 
 func encodeSnapshot(snapshot guestSnapshot) []byte {

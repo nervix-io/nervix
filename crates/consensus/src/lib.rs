@@ -9286,8 +9286,7 @@ fn apply_consensus_command_at(
                 }
                 Some(
                     TransactionStepEffect::CreateResourceCatalog { .. }
-                    | TransactionStepEffect::EditResourceLabels { .. }
-                    | TransactionStepEffect::ResetWasmState { .. },
+                    | TransactionStepEffect::EditResourceLabels { .. },
                 )
                 | None => None,
             };
@@ -9663,14 +9662,6 @@ fn validate_transaction_step_effect(
                         labels,
                     )
             }
-            TransactionStepEffect::ResetWasmState { reset, request, .. } => {
-                statements.len() == 1
-                    && statements[0].request_reference == *request
-                    && matches!(
-                        &statements[0].statement,
-                        Statement::ResetWasmState(statement) if statement == reset.as_ref()
-                    )
-            }
         };
     if !effect_matches {
         return Err(Report::new(TransactionMutationError::EffectMismatch {
@@ -9767,10 +9758,8 @@ fn apply_transaction_step_effect(
             );
             entry.labels.clone_from(labels);
         }
-        // The step's own command staged the changed schedule beside its other checks, and the reset
-        // is published once the step is applying.
-        TransactionStepEffect::ChangeDomainSchedule { .. }
-        | TransactionStepEffect::ResetWasmState { .. } => {}
+        // The step's own command staged the changed schedule beside its other checks.
+        TransactionStepEffect::ChangeDomainSchedule { .. } => {}
     }
 }
 

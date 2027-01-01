@@ -81,6 +81,7 @@ impl<'a> TableColumns<'a> {
                 (columns, record.len())
             }
             TargetRows::InferencerState { fields, .. } => (fields.clone(), fields.len()),
+            TargetRows::WasmTable { columns, .. } => (columns.clone(), columns.len()),
         };
         Self { target, state, own }
     }
@@ -196,6 +197,35 @@ impl<'a> TableColumns<'a> {
                 };
                 ChangedTable::InferencerState {
                     inferencer: inferencer.clone(),
+                    change,
+                }
+            }
+            (
+                TargetRows::WasmTable {
+                    processor,
+                    table,
+                    columns,
+                },
+                row_change,
+            ) => {
+                let change = match row_change {
+                    StateRowChange::Delete => RecordChange::Drop,
+                    StateRowChange::Update(assignments) => {
+                        let assignments = CompiledStateRowUpdate::compile(
+                            assignments,
+                            self.row_columns(),
+                            functions,
+                            settings,
+                        )
+                        .map_err(Report::new)
+                        .change_context(UnitChangeError::Assignments)?;
+                        RecordChange::Update(Arc::new(RecordUpdate { assignments, now }))
+                    }
+                };
+                ChangedTable::WasmTable {
+                    processor: processor.clone(),
+                    table: table.clone(),
+                    columns: columns.clone(),
                     change,
                 }
             }

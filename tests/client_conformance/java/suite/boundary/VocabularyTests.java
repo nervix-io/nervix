@@ -104,12 +104,28 @@ public final class VocabularyTests {
         assertEquals(1, Nervix.StateChangeCancellation.REQUESTED.code());
         assertEquals(2, Nervix.StateChangeCancellation.LIMIT_PASSED.code());
         assertEquals(3, Nervix.StateChangeCancellation.TARGET_CHANGED.code());
-        assertArrayEquals(new Nervix.StateChangeFailure[] { Nervix.StateChangeFailure.CONDITION_FAILED, Nervix.StateChangeFailure.ROWS_TOO_LARGE, Nervix.StateChangeFailure.INTERRUPTED, Nervix.StateChangeFailure.REFUSED, Nervix.StateChangeFailure.ASSIGNMENT_FAILED }, Nervix.StateChangeFailure.values());
+        assertArrayEquals(new Nervix.StateChangeFailure[] {
+            Nervix.StateChangeFailure.CONDITION_FAILED,
+            Nervix.StateChangeFailure.ROWS_TOO_LARGE,
+            Nervix.StateChangeFailure.INTERRUPTED,
+            Nervix.StateChangeFailure.REFUSED,
+            Nervix.StateChangeFailure.ASSIGNMENT_FAILED,
+            Nervix.StateChangeFailure.GUEST_REFUSED,
+            Nervix.StateChangeFailure.GUEST_TRAPPED,
+            Nervix.StateChangeFailure.GUEST_LIMIT_EXCEEDED,
+            Nervix.StateChangeFailure.GUEST_INVALID_REPLY,
+            Nervix.StateChangeFailure.GUEST_FAILED
+        }, Nervix.StateChangeFailure.values());
         assertEquals(1, Nervix.StateChangeFailure.CONDITION_FAILED.code());
         assertEquals(2, Nervix.StateChangeFailure.ROWS_TOO_LARGE.code());
         assertEquals(3, Nervix.StateChangeFailure.INTERRUPTED.code());
         assertEquals(4, Nervix.StateChangeFailure.REFUSED.code());
         assertEquals(5, Nervix.StateChangeFailure.ASSIGNMENT_FAILED.code());
+        assertEquals(6, Nervix.StateChangeFailure.GUEST_REFUSED.code());
+        assertEquals(7, Nervix.StateChangeFailure.GUEST_TRAPPED.code());
+        assertEquals(8, Nervix.StateChangeFailure.GUEST_LIMIT_EXCEEDED.code());
+        assertEquals(9, Nervix.StateChangeFailure.GUEST_INVALID_REPLY.code());
+        assertEquals(10, Nervix.StateChangeFailure.GUEST_FAILED.code());
         assertArrayEquals(new Nervix.SyncLevel[] { Nervix.SyncLevel.DURABLE_TO_OWNER, Nervix.SyncLevel.DURABLE_TO_REPLICAS, Nervix.SyncLevel.DURABLE_TO_ALL_REPLICAS, Nervix.SyncLevel.IN_MEMORY_TO_REPLICAS, Nervix.SyncLevel.IN_MEMORY_TO_ALL_REPLICAS }, Nervix.SyncLevel.values());
         assertEquals(1, Nervix.SyncLevel.DURABLE_TO_OWNER.code());
         assertEquals(2, Nervix.SyncLevel.DURABLE_TO_REPLICAS.code());

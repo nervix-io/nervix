@@ -267,7 +267,6 @@ fn a_change_renders_the_text_that_parses_back_to_it() {
 #[case::format("DELETE DEDUPLICATOR seen STATE keys FORMAT JSON;")]
 #[case::branch_selection("DELETE DEDUPLICATOR seen STATE FOR ALL BRANCHES;")]
 #[case::kind_without_state_tables("DELETE JUNCTION copy STATE keys;")]
-#[case::wasm_processor("DELETE WASM PROCESSOR guest STATE keys;")]
 #[case::two_tables("DELETE CORRELATOR settle STATE left, right;")]
 #[case::delete_with_a_set_list("DELETE RELAY profiles MATERIALIZED STATE record SET quota = 1;")]
 #[case::update_without_a_table("UPDATE RELAY profiles MATERIALIZED STATE SET quota = 1;")]
@@ -300,7 +299,6 @@ fn a_change_renders_the_text_that_parses_back_to_it() {
 #[case::page_of_an_update("UPDATE RELAY profiles MATERIALIZED STATE record SET quota = 1 LIMIT 1;")]
 #[case::update_without_materialized("UPDATE RELAY profiles STATE record SET quota = 1;")]
 #[case::update_of_a_kind_without_state_tables("UPDATE JUNCTION copy STATE keys SET quota = 1;")]
-#[case::update_of_a_wasm_processor("UPDATE WASM PROCESSOR guest STATE keys SET quota = 1;")]
 fn a_malformed_change_is_refused(#[case] source: &str) {
     assert!(parse_statement(source).is_err(), "{source}");
 }
@@ -356,6 +354,7 @@ fn completion_leads_through_a_delete_and_leaks_no_clause_of_a_read() {
             "RELAY",
             "REORDERER",
             "USER",
+            "WASM PROCESSOR",
             "WINDOW PROCESSOR",
         ],
         "\"DELETE \""
@@ -368,9 +367,80 @@ fn completion_leads_through_a_delete_and_leaks_no_clause_of_a_read() {
             "INFERENCER",
             "RELAY",
             "REORDERER",
+            "WASM PROCESSOR",
             "WINDOW PROCESSOR",
         ],
         "\"UPDATE \""
+    );
+}
+
+#[test]
+fn a_wasm_processor_change_parses_and_completes_like_other_state_tables() {
+    let delete = parsed(
+        "DELETE WASM PROCESSOR scorer STATE profiles WHERE branch.user_id = 102 CANCEL AFTER 5s;",
+    );
+    assert_eq!(
+        delete.target,
+        StateTableTarget::Processor(StateInspectedProcessor::WasmProcessor(
+            nervix_models::WasmProcessorName::parse("scorer").assured("the fixture name is valid")
+        ))
+    );
+    assert_eq!(delete.table.as_str(), "profiles");
+    assert_eq!(delete.change, StateRowChange::Delete);
+    assert_eq!(delete.cancel_after, Some(Duration::from_secs(5)));
+
+    let update = parsed(
+        "UPDATE WASM PROCESSOR scorer STATE profiles SET risk_tier = 'low', score = state.score + \
+         1 WHERE branch.user_id = 102;",
+    );
+    assert_eq!(
+        update.target,
+        StateTableTarget::Processor(StateInspectedProcessor::WasmProcessor(
+            nervix_models::WasmProcessorName::parse("scorer").assured("the fixture name is valid")
+        ))
+    );
+    assert_eq!(update.table.as_str(), "profiles");
+    assert_eq!(
+        assigned(&update),
+        [
+            ("risk_tier".to_string(), "'low'".to_string()),
+            ("score".to_string(), "state.score + 1".to_string()),
+        ]
+    );
+    assert!(update.where_clause.is_some());
+    assert_eq!(update.cancel_after, None);
+
+    assert_eq!(
+        suggest_statement("DELETE WASM PROCESSOR ", "DELETE WASM PROCESSOR ".len()),
+        ["ref:wasm_processor"]
+    );
+    assert_eq!(
+        suggest_statement(
+            "DELETE WASM PROCESSOR scorer STATE ",
+            "DELETE WASM PROCESSOR scorer STATE ".len()
+        ),
+        ["ref:state_table"]
+    );
+    assert_eq!(
+        suggest_statement(
+            "UPDATE WASM PROCESSOR scorer STATE ",
+            "UPDATE WASM PROCESSOR scorer STATE ".len()
+        ),
+        ["ref:state_table"]
+    );
+    assert_eq!(
+        suggest_statement(
+            "UPDATE WASM PROCESSOR scorer STATE profiles ",
+            "UPDATE WASM PROCESSOR scorer STATE profiles ".len()
+        ),
+        ["SET"]
+    );
+    assert_eq!(
+        suggest_statement(
+            "UPDATE WASM PROCESSOR scorer STATE profiles SET ",
+            "UPDATE WASM PROCESSOR scorer STATE profiles SET ".len()
+        ),
+        ["set_assignments"]
     );
 }
 

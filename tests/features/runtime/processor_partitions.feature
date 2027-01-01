@@ -334,14 +334,14 @@ Feature: Partitioned processors and generators
       """
       {"tenant":"acme","sequence":1}
       """
-    When these Plexus commands are executed through the client on the leader node
+    When WASM processor "counting_guest" state is reset for branch
       """
-      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'eta' };
+      {"tenant":"eta"}
       """
     Then within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
       """
       state reset: READY, branch, generation 2
-      state reset reason: TRANSACTION
+      state reset reason: GUEST
       state reset readiness: READY
       """
     And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas
@@ -366,14 +366,14 @@ Feature: Partitioned processors and generators
       key={"tenant":"eta"} | "tenant":"eta" | "note":"even"
       """
 
-    When these Plexus commands are executed through the client on the leader node
+    When WASM processor "counting_guest" state is reset for branch
       """
-      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'acme' };
+      {"tenant":"acme"}
       """
     Then within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
       """
       state reset: READY, branch, generation 2
-      state reset reason: TRANSACTION
+      state reset reason: GUEST
       state reset readiness: READY
       """
     And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas

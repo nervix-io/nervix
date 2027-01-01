@@ -219,19 +219,8 @@ impl SessionServiceImpl {
             .iter()
             .map(|queued| queued.statement.clone())
             .collect::<Vec<_>>();
-        let operation_references = transaction
-            .statements
-            .iter()
-            .map(|queued| queued.request_reference.clone())
-            .collect::<Vec<_>>();
         let captured = self
-            .plan_transaction_statements(
-                &transaction.domain,
-                &statements,
-                &operation_references,
-                true,
-                MemoryCheck::Made,
-            )
+            .plan_transaction_statements(&transaction.domain, &statements, true, MemoryCheck::Made)
             .await
             .change_context(InspectedReportError::Planning {
                 transaction_id: transaction.id.clone(),

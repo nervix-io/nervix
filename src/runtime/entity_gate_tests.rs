@@ -2335,9 +2335,9 @@ async fn a_unit_finds_the_closed_gate_of_the_reset_that_reaches_it() {
     assert_eq!(gate.capacity(), 5, "the relays keep 2 and 3 batches");
     assert!(
         runtime
-            .wasm_state_reset_gate(&counter_unit, WasmStateResetScope::AllBranches)
+            .wasm_state_reset_gate(&counter_unit, WasmStateResetScope::Unparametrized)
             .is_none(),
-        "a reset of one branch is no reset of every branch"
+        "a reset of one branch is no reset of the unparametrized execution"
     );
     assert!(
         runtime
@@ -2371,7 +2371,7 @@ async fn a_resets_gate_opens_for_its_units_once_its_time_ran_out() {
     let relays = counted_relays(&runtime, &domain);
     let counter = NodeRef::new(ModelKind::WasmProcessor, named::<ModelName>("counter"));
     let unit = DomainNodeUnitRef::new(counter.clone().in_domain(&domain), Unit::SINGLE);
-    let scope = WasmStateResetScope::AllBranches;
+    let scope = WasmStateResetScope::Unparametrized;
     let engaged_at = Instant::now();
     hold_processor(
         &runtime,

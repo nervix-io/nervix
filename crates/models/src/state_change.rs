@@ -175,6 +175,19 @@ pub enum StateChangeFailure {
     /// A value of an update's `SET` list could not be computed for the branch's row, which stays
     /// as it was.
     AssignmentFailed,
+    /// The WASM guest refused the change, leaving the branch's state as it was.
+    GuestRefused,
+    /// The WASM guest trapped while changing its state; the live instance was dropped so the next
+    /// callback restores from the newest save, leaving the change unapplied.
+    GuestTrapped,
+    /// The WASM guest exceeded its fuel, memory, or table limits while changing its state; the
+    /// live instance was dropped and the change was not applied.
+    GuestLimitExceeded,
+    /// The WASM guest returned a scan batch or change reply that did not match its declared table
+    /// contract.
+    GuestInvalidReply,
+    /// The WASM guest could not be instantiated, restored, or saved for the change.
+    GuestFailed,
 }
 
 impl StateChangeFailure {
@@ -190,6 +203,13 @@ impl StateChangeFailure {
             Self::Interrupted => "the branch's task ended before the change was done",
             Self::Refused => "the partition's node refused the change",
             Self::AssignmentFailed => "a value of the SET list could not be computed",
+            Self::GuestRefused => "the WASM guest refused the change",
+            Self::GuestTrapped => "the WASM guest trapped while changing its state",
+            Self::GuestLimitExceeded => "the WASM guest exceeded its execution limits",
+            Self::GuestInvalidReply => {
+                "the WASM guest returned a reply that did not match its declared table"
+            }
+            Self::GuestFailed => "the WASM guest could not be prepared or saved for the change",
         }
     }
 }
@@ -423,6 +443,40 @@ impl FailedBranchChanges {
     }
 }
 
+/// Which state table a state change targets: either a built-in table of the graph node kind, or a
+/// guest-declared table of a WASM processor.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum ChangedStateTable {
+    Builtin(StateTable),
+    Guest(FieldName),
+}
+
+impl ChangedStateTable {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Builtin(table) => table.name(),
+            Self::Guest(name) => name.as_str(),
+        }
+    }
+}
+
+impl From<StateTable> for ChangedStateTable {
+    fn from(table: StateTable) -> Self {
+        Self::Builtin(table)
+    }
+}
+
 /// What a statement that changes a state table answers with, whether or not it finished.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -430,7 +484,7 @@ impl FailedBranchChanges {
 pub struct StateChangeReport {
     /// The graph node whose state the statement changed.
     pub target: NodeRef,
-    pub table: StateTable,
+    pub table: ChangedStateTable,
     pub operation: StateChangeOperation,
     /// One entry for each execution unit that holds state of the graph node, in unit order.
     pub partitions: Vec<PartitionStateChange>,

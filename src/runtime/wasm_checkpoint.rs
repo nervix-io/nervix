@@ -64,7 +64,7 @@ impl AcknowledgementKeepalive for WasmCallbackHolds {
 
 /// What a WASM guest callback reports its failures through.
 #[derive(Clone, Copy)]
-struct WasmCallbackReporting<'a> {
+pub(super) struct WasmCallbackReporting<'a> {
     runtime: &'a Runtime,
     executor: &'a Executor,
     domain: &'a DomainName,
@@ -78,7 +78,7 @@ struct WasmCallbackReporting<'a> {
 }
 
 impl<'a> WasmCallbackReporting<'a> {
-    fn of(
+    pub(super) fn of(
         branch: &'a BranchRuntime,
         node_kind: ModelKind,
         processor: &'a ModelName,
@@ -99,7 +99,7 @@ impl<'a> WasmCallbackReporting<'a> {
     /// Offers the failure of a callback that decided none of the inputs the branch holds to the
     /// processor's own error arms, once for each of those inputs, with the input as the arms'
     /// `input`. No save follows a failed callback, so what an arm grants an input holds at once.
-    async fn fail_held_inputs<C: error_stack::Context>(
+    pub(super) async fn fail_held_inputs<C: error_stack::Context>(
         self,
         ack_map: &mut WasmAckMap,
         class: MessageErrorClass,
@@ -310,7 +310,7 @@ impl WasmCallbackCompletion<'_> {
 /// and does so until the unit ends. A save would confirm the callback's rows into a state nobody
 /// goes on from. What the guest made of them is on its way already, so a row that nobody sends
 /// again still leaves its result.
-async fn save_wasm_callback(
+pub(super) async fn save_wasm_callback(
     branch: &BranchRuntime,
     state: &ReplicatedWasmProcessorState,
     live: &mut WasmLiveInstance,

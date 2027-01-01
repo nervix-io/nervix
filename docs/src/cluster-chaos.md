@@ -1461,7 +1461,8 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `twice-grown-topic` | 1 or 3 | None; a Kafka topic goes from four to eight and then to sixteen partitions, and an inherited parametrizer follows both growths while each customer's orders span three partitions | 1 s, and six bursts of an order for each of 64 customers, one before the growths and five after them | 180, 1,200 s |
 | `grown-timers` | 1 or 3 | None; a Kafka topic goes from four to eight partitions, 40-second time windows close in the former partitions before any new order arrives, and half the customers then send a repeated and a new order in their new partitions | 1 s, and two bursts of orders for 64 customers, one before the topic grew and one after the windows close | 180, 1,200 s |
 | `restarted-partition` | 1 or 3 | Rolling graceful restart of every node after 64 customers move to new partitions while 4 quiet anchors keep the transition open | 1 s, plus placed rounds before growth, after growth, after restart (older orders in former partitions, repeated and new orders in new partitions), and anchor move | 180, 1,200 s |
-| `reset-moving-keys` | 1 or 3 | None; `RESET WASM PROCESSOR` for all branches while a declared parametrizer goes from four to six partitions and back and its customers move, in three to six rounds, and two or three more such changes without a reset | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source, at each reset, after it, and after each change without one | 1,000, 1,200 s |
+| `reset-moving-keys` | 1 or 3 | None; `DELETE WASM PROCESSOR ... STATE counters` while a declared parametrizer goes from four to six partitions and back and its customers move, in three to six rounds, and two or three more such changes without a delete | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source, at each delete, after it, and after each change without one | 1,000, 1,200 s |
+| `wasm-state-delete` | 1 or 3 | None; `DELETE WASM PROCESSOR ... STATE counters WHERE branch.branch_name = 'target'` clears one branch while part of its input is parked on `REQUIRED WAIT` and under steady concurrent `MODE NO ACK` and retrying `MODE ACK` load | 1 s, and steady bursts across two branches (`target` and `sibling`) from `MODE NO ACK` and `MODE ACK` Kafka sources | 1,000, 1,200 s |
 | `backup-moving-keys` | 3 | None; 180 ms on the link from node 1 to node 3 while a declared parametrizer goes from four to six partitions and a quiesced backup is made, which is then restored as a running copy | 20 s, and two bursts of an order for each of 1,536 customers around one that repeats the first order of 256 of them | 180, 1,800 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
 | `stopped-requests` | 1 or 3 | None; twelve `STOP`s of the domain of an HTTP endpoint, each while every node decodes a request whose sender waits for its outcome, with a `START` after each but the last | 1 s, and one HTTP request after another from each of three senders | 1,000, 1,200 s |
@@ -6464,8 +6465,8 @@ the whole graph, another holds the only copy, and the cordoned leader answers th
 **The run.** Every round holds four records for each branch and settles before the next one is sent:
 
 1. Eight rounds give every branch at least eight saves, and ten seconds let the replica take them.
-2. `RESET WASM PROCESSOR ... STATE FOR BRANCH KEY` resets one branch of each source. The other
-   branch of each source keeps its state.
+2. A guest-requested reset (triggered through the unledgered `replica_loss_reset_trigger` `MODE NO ACK`
+   ingestor) resets one branch of each source. The other branch of each source keeps its state.
 3. One more round follows. The new states now have at most five saves, fewer than the states they
    replaced, and ten seconds let the replica take them.
 4. The node that runs the graph is [killed](#process-faults), and stays down for at least 45
@@ -7886,8 +7887,8 @@ step sends must arrive within two minutes.
    parametrizer's new one takes the customer over, one after another, and then the counter's. The
    greetings settle the first half, so in the next step the counter's partitions are the ones that are
    behind.
-3. Every customer sends a reading, all of them at once, and `RESET WASM PROCESSOR reading_counter STATE
-   FOR ALL BRANCHES` runs at about the same moment. The producers and the CLI are up before either
+3. Every customer sends a reading, all of them at once, and `DELETE WASM PROCESSOR reading_counter
+   STATE counters` runs at about the same moment. The producers and the CLI are up before either
    begins: the bursts are [held](#burst-loads) until the CLI is about to start.
 4. Every customer sends one more reading, and the change must end within 60 seconds.
 

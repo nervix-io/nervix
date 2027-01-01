@@ -116,10 +116,7 @@ impl<'a> Sequence<'a> {
             // back.
             0 | 1 => self.take_from_relay(key),
             2 | 3 => {
-                let scope = match argument % 3 {
-                    0 => EVERY_KEY,
-                    covered => only(&self.keys[covered - 1].key),
-                };
+                let scope = only(&self.keys[argument % 2].key);
                 self.reset_goes_on(scope).await;
             }
             4 => self.reset_stops(argument % 2 == 1).await,
@@ -397,8 +394,8 @@ impl<'a> Sequence<'a> {
 
     /// Lets the reset and every claim end, and takes everything that is due by then.
     async fn settle(mut self) {
-        while self.reset.is_some() {
-            self.reset_goes_on(EVERY_KEY).await;
+        while let Some(reset) = self.reset {
+            self.reset_goes_on(reset.scope).await;
             self.turn();
         }
         for key in 0..self.keys.len() {

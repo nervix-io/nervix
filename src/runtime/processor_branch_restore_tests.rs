@@ -1952,7 +1952,7 @@ async fn refuses_commands_until_it_has_restored() {
         .reset_command(|response| ProcessorNodeCommand::PrepareWasmStateReset {
             preparation: WasmStateResetPreparation {
                 request: request.clone(),
-                scope: WasmStateResetScope::AllBranches,
+                scope: WasmStateResetScope::Unparametrized,
                 branch_key: None,
                 published: false,
             },
@@ -1963,8 +1963,8 @@ async fn refuses_commands_until_it_has_restored() {
         .reset_command(|response| ProcessorNodeCommand::ApplyWasmStateReset {
             reset: nervix_models::WasmStateReset::publishing(
                 request.clone(),
-                WasmStateResetScope::AllBranches,
-                WasmStateResetReason::Operator,
+                WasmStateResetScope::Unparametrized,
+                WasmStateResetReason::Guest,
                 nervix_models::WasmStateGeneration::try_from(2)
                     .expect("the reset begins the processor's second generation"),
             ),

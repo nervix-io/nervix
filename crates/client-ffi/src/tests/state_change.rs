@@ -44,7 +44,9 @@ fn deletion() -> nervix_models::StateChangeReport {
     });
     nervix_models::StateChangeReport {
         target: NodeRef::new(ModelKind::Deduplicator, name::<ModelName>("dedup_txns")),
-        table: StateTable::Section(ProcessorStateSection::Keys),
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Section(
+            ProcessorStateSection::Keys,
+        )),
         operation: nervix_models::StateChangeOperation::Delete,
         partitions: vec![
             partition(0, 7, nervix_models::PartitionChangeOutcome::Applied),
@@ -104,6 +106,11 @@ fn every_state_change_enum_has_its_header_value() {
         (nervix_models::StateChangeFailure::Interrupted, 3),
         (nervix_models::StateChangeFailure::Refused, 4),
         (nervix_models::StateChangeFailure::AssignmentFailed, 5),
+        (nervix_models::StateChangeFailure::GuestRefused, 6),
+        (nervix_models::StateChangeFailure::GuestTrapped, 7),
+        (nervix_models::StateChangeFailure::GuestLimitExceeded, 8),
+        (nervix_models::StateChangeFailure::GuestInvalidReply, 9),
+        (nervix_models::StateChangeFailure::GuestFailed, 10),
     ] {
         assert_eq!(header_value(StateChangeFailure::from(failure)), value);
     }
@@ -263,7 +270,7 @@ fn a_graph_node_that_runs_as_one_unit_numbers_no_partition_and_names_no_branch()
     });
     let outcome = reporting(Some(nervix_models::StateChangeReport {
         target: NodeRef::new(ModelKind::Relay, name::<ModelName>("profiles")),
-        table: StateTable::Record,
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Record),
         operation: nervix_models::StateChangeOperation::Update,
         partitions: vec![PartitionStateChange {
             unit: Unit::SINGLE,

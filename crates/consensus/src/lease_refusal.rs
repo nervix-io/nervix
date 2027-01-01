@@ -336,8 +336,8 @@ mod tests {
         };
         let mut reset = WasmStateReset::publishing(
             request.clone(),
-            WasmStateResetScope::AllBranches,
-            WasmStateResetReason::Transaction,
+            WasmStateResetScope::Unparametrized,
+            WasmStateResetReason::Guest,
             nervix_models::WasmStateGeneration::FIRST,
         );
         assert_eq!(

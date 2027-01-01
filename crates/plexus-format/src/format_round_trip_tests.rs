@@ -159,6 +159,7 @@ fn every_generated_state_change_target_formats_and_round_trips() {
         nervix_models::ModelKind::Deduplicator,
         nervix_models::ModelKind::WindowProcessor,
         nervix_models::ModelKind::Inferencer,
+        nervix_models::ModelKind::WasmProcessor,
     ]
     .into_iter()
     .map(label)

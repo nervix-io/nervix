@@ -891,7 +891,6 @@ impl SessionServiceImpl {
             let captured = match Box::pin(self.plan_transaction_statements(
                 &domain,
                 &statements,
-                &[],
                 false,
                 MemoryCheck::Skipped,
             ))
@@ -2404,7 +2403,6 @@ impl SessionServiceImpl {
             | Statement::AlterPlacement(_)
             | Statement::AlterParametrizer(_)
             | Statement::RebindResource(_)
-            | Statement::ResetWasmState(_)
             | Statement::Drop(_) => {
                 unreachable!("model mutations are handled before statement dispatch")
             }

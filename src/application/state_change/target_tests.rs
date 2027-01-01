@@ -595,7 +595,9 @@ fn inferencer_state_update_checks_types_shapes_literals_sensitivity_and_volatili
     };
     let target = StateChangeTarget {
         node: NodeRef::new(ModelKind::Inferencer, named::<ModelName>("running")),
-        table: StateTable::Section(ProcessorStateSection::State),
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Section(
+            ProcessorStateSection::State,
+        )),
         rows: TargetRows::InferencerState {
             inferencer: named::<InferencerName>("running"),
             fields: vec![

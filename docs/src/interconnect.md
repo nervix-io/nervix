@@ -794,9 +794,8 @@ the node that has to claim a key from that unit when the question went to anothe
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
 The fingerprint covers endpoint kinds whose WebSockets variant alone carries an optional signaling
-reference, both in Models and in queued transaction statements. It also covers a queued
-`RESET WASM PROCESSOR ... STATE`, which names its processor and scope and takes its domain from its
-transaction.
+reference, both in Models and in queued transaction statements (with `RESET WASM PROCESSOR ... STATE`
+removed).
 It also covers fixed-width 64-bit counts in Models, transaction commands and records,
 and the unit pages of the WASM state page operation. These fields use the vocabulary's `CountAsU64`
 adapter and checked native decoding; an unrepresentable count fails decoding. Window processor state has current

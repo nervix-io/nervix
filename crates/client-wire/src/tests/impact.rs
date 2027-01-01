@@ -20,8 +20,6 @@ struct RawReport {
     incomplete_diagnostics: Option<usize>,
     /// The attribution of each changed-configuration entry, in order.
     configuration_attributions: Vec<Vec<u64>>,
-    /// The selected branch keys of a topology node, when the node selects keys.
-    selected_keys: Option<Vec<[u8; 32]>>,
     /// The bytes of the report's planning basis fingerprint.
     planning_basis: Vec<u8>,
     /// The discriminant a node's coverage is stored under, when a test overrides the one its
@@ -45,7 +43,6 @@ impl Default for RawReport {
             aspect: Some(wire::ModelChangeAspect::EntityCreated),
             incomplete_diagnostics: None,
             configuration_attributions: vec![vec![1]],
-            selected_keys: None,
             planning_basis: vec![7; 32],
             coverage_type: None,
             requested_version_type: None,
@@ -68,37 +65,12 @@ impl RawReport {
 
     fn coverage(&self, builder: &mut Builder) -> WIPOffset<wire::NodeCoverage<'static>> {
         let node = self.node(builder);
-        let (branches_type, branches) = match &self.selected_keys {
-            Some(keys) => {
-                let parametrizer = builder.create_string("tenants");
-                let fingerprints = keys
-                    .iter()
-                    .map(|key| fingerprint(builder, key))
-                    .collect::<Vec<_>>();
-                let keys = builder.create_vector(&fingerprints);
-                let selected = wire::SelectedBranchCoverage::create(
-                    builder,
-                    &wire::SelectedBranchCoverageArgs {
-                        parametrizer: Some(parametrizer),
-                        keys: Some(keys),
-                    },
-                );
-                (
-                    wire::NodeBranchCoverage::SelectedBranchCoverage,
-                    selected.as_union_value(),
-                )
-            }
-            None => {
-                let configuration = wire::ConfigurationCoverage::create(
-                    builder,
-                    &wire::ConfigurationCoverageArgs {},
-                );
-                (
-                    wire::NodeBranchCoverage::ConfigurationCoverage,
-                    configuration.as_union_value(),
-                )
-            }
-        };
+        let configuration =
+            wire::ConfigurationCoverage::create(builder, &wire::ConfigurationCoverageArgs {});
+        let (branches_type, branches) = (
+            wire::NodeBranchCoverage::ConfigurationCoverage,
+            configuration.as_union_value(),
+        );
         let branches_type = self.coverage_type.unwrap_or(branches_type);
         // A NONE discriminant equals the field's default, which the builder writes only when
         // forced to.
@@ -140,19 +112,7 @@ impl RawReport {
             }
         }
         let changed_configuration = builder.create_vector(&changed);
-        let before_nodes = if contribution && self.selected_keys.is_some() {
-            let coverage = self.coverage(builder);
-            let operations = builder.create_vector(&[1_u64]);
-            vec![wire::AttributedNode::create(
-                builder,
-                &wire::AttributedNodeArgs {
-                    coverage: Some(coverage),
-                    operations: Some(operations),
-                },
-            )]
-        } else {
-            Vec::new()
-        };
+        let before_nodes = Vec::new();
         let before = topology(builder, &before_nodes);
         let after = topology(builder, &[]);
         let topology = wire::AffectedTopology::create(
@@ -469,7 +429,6 @@ fn the_raw_report_baseline_decodes() {
     assert!(ServerMessage::decode(&frame).is_ok());
     let frame = raw_server(
         RawReport {
-            selected_keys: Some(vec![[1; 32], [2; 32]]),
             subgraph_attributions: Some(vec![vec![1]]),
             incomplete_diagnostics: Some(1),
             ..RawReport::default()
@@ -534,29 +493,6 @@ fn subgraph_nodes_never_share_a_coverage() {
             field: "QuiesceSubgraph.nodes",
         }
     );
-}
-
-#[test]
-fn selected_branch_keys_are_a_non_empty_ascending_set() {
-    let field = "SelectedBranchCoverage.keys";
-    let report = RawReport {
-        selected_keys: Some(Vec::new()),
-        ..RawReport::default()
-    };
-    assert_eq!(
-        report.decode_error(),
-        WireDecodeError::EmptyCollection { field }
-    );
-    for keys in [vec![[2; 32], [1; 32]], vec![[1; 32], [1; 32]]] {
-        let report = RawReport {
-            selected_keys: Some(keys),
-            ..RawReport::default()
-        };
-        assert_eq!(
-            report.decode_error(),
-            WireDecodeError::NonCanonicalSet { field }
-        );
-    }
 }
 
 #[test]

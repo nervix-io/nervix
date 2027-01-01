@@ -21,9 +21,7 @@ use std::collections::BTreeSet;
 use error_stack::{Report, ResultExt as _};
 use futures_util::future::try_join_all;
 use meticulous::OptionExt as _;
-use nervix_consensus::{
-    ConsensusError, DomainMutationLease, DomainPlanningInputs, ReplicatedTransaction,
-};
+use nervix_consensus::{ConsensusError, DomainMutationLease, DomainPlanningInputs};
 use nervix_interconnect::{
     CoordinateWasmStateResetRequest, CoordinateWasmStateResetResponse, EntityGatePurpose,
     RemoteOperationSubject, WasmStateResetRuntimeAction as RemoteWasmStateResetRuntimeAction,
@@ -32,9 +30,8 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ChangeDependencies, ClusterNodeName, CommandExecutionReference, DomainName, DomainStatus,
-    ModelKind, ModelName, NodeRef, NodeUnitRef, RelayName, ResetWasmState, ResolvedParametrization,
-    ResolvedStateBranchSelection, ScheduledDomain, WasmStateResetPhase, WasmStateResetReason,
-    WasmStateResetScope,
+    ModelKind, ModelName, NodeRef, NodeUnitRef, RelayName, ResolvedParametrization,
+    ScheduledDomain, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 #[cfg(feature = "testing")]
 use nervix_recovery::NoReceiver as _;
@@ -125,61 +122,6 @@ enum PhaseActivation {
 }
 
 impl SessionServiceImpl {
-    /// Apply the reset effect of one durable transaction step to the processor of the domain the
-    /// transaction is bound to. Its request reference belongs to the queued statement and survives
-    /// reconnects and leader changes unchanged.
-    pub(in crate::application) async fn apply_transaction_wasm_state_reset(
-        &self,
-        transaction: &ReplicatedTransaction,
-        reset: &ResetWasmState,
-        request: &CommandExecutionReference,
-    ) -> error_stack::Result<(), WasmStateResetError> {
-        let domain = &transaction.domain;
-        let processor = ModelName::from(&reset.processor);
-        let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
-        let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
-        let scheduled_node = inputs
-            .schedule()
-            .and_then(|schedule| schedule.nodes.get(&entity));
-        let scheduled_node = scheduled_node.ok_or_else(|| {
-            Report::new(WasmStateResetError::ProcessorUnavailable {
-                domain: domain.clone(),
-                processor: processor.clone(),
-            })
-        })?;
-        let parametrization = scheduled_node
-            .resolved_parametrization
-            .as_ref()
-            .ok_or_else(|| {
-                Report::new(WasmStateResetError::ProcessorUnavailable {
-                    domain: domain.clone(),
-                    processor: processor.clone(),
-                })
-            })?;
-        let selection = reset.scope.resolve(parametrization).map_err(|error| {
-            error.change_context(WasmStateResetError::InvalidTarget {
-                domain: domain.clone(),
-                processor: processor.clone(),
-            })
-        })?;
-        let target = match selection {
-            ResolvedStateBranchSelection::Unparametrized => WasmStateResetTarget::Unparametrized,
-            ResolvedStateBranchSelection::AllBranches => WasmStateResetTarget::AllBranches,
-            ResolvedStateBranchSelection::Branch { fields, .. } => {
-                WasmStateResetTarget::Branch(nervix_models::RemoteBranchKey::Direct(fields.into()))
-            }
-        };
-        self.reset_wasm_processor_state(
-            domain,
-            &processor,
-            request.clone(),
-            target,
-            WasmStateResetReason::Transaction,
-            transaction.domain_mutation(),
-        )
-        .await
-    }
-
     /// Register everything this node runs for coordinated WASM state resets: the interconnect
     /// handlers that carry one between nodes, and the coordinator that turns a guest's request
     /// into one.
@@ -288,9 +230,6 @@ impl SessionServiceImpl {
             crate::fault_injection::WasmStateResetRequestTarget::Branch(branch) => {
                 WasmStateResetTarget::Branch(nervix_models::RemoteBranchKey::Direct(branch.into()))
             }
-            crate::fault_injection::WasmStateResetRequestTarget::AllBranches => {
-                WasmStateResetTarget::AllBranches
-            }
         };
         let failed = || crate::fault_injection::WasmStateResetRequestError::ResetFailed {
             processor: processor.clone(),
@@ -300,7 +239,7 @@ impl SessionServiceImpl {
             &processor,
             reference,
             target,
-            WasmStateResetReason::Operator,
+            WasmStateResetReason::Guest,
         )
         .await
         .change_context_lazy(failed)
@@ -668,13 +607,6 @@ impl SessionServiceImpl {
                 WasmStateResetTarget::Unparametrized,
             ) => Ok((
                 WasmStateResetScope::Unparametrized,
-                nervix_models::RemoteBranchKey::Unparametrized,
-            )),
-            (
-                Some(ResolvedParametrization::Parametrized { schema, .. }),
-                WasmStateResetTarget::AllBranches,
-            ) if !schema.fields.is_empty() => Ok((
-                WasmStateResetScope::AllBranches,
                 nervix_models::RemoteBranchKey::Unparametrized,
             )),
             (

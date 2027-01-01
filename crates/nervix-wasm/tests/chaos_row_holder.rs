@@ -142,6 +142,10 @@ fn row_holder_wat() -> String {
     i32.const 0)
   (func (export "nervix_scan_state_table") (param $ptr i32) (param $len i32) (result i32)
     i32.const -5)
+  (func (export "nervix_delete_state_rows") (param $ptr i32) (param $len i32) (result i32)
+    i32.const -5)
+  (func (export "nervix_update_state_rows") (param $ptr i32) (param $len i32) (result i32)
+    i32.const -5)
 )
 "#
     )

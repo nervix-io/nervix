@@ -137,17 +137,6 @@ impl DomainPlanningInputs {
         self
     }
 
-    /// Derive the authoritative inputs expected after a reset of the guest state of `units`, which
-    /// writes each of them twice: once to publish the reset and once to admit its new state.
-    pub fn after_guest_state_reset(mut self, units: &[NodeUnitRef]) -> Self {
-        for unit in units {
-            if let Some(generation) = self.generations.units.get_mut(unit) {
-                *generation = generation.next().next();
-            }
-        }
-        self
-    }
-
     /// Derive the authoritative inputs expected after a change that made `writes`.
     pub fn after_writes(mut self, writes: &DomainWrites) -> Self {
         self.scheduled = writes.applied_to(self.scheduled()).map(Box::new);
@@ -875,21 +864,6 @@ impl DomainPlanningInputs {
     /// What [putting back](Self::rollback) the schedule a failed step found depends on.
     pub fn rollback_reads(&self, preceding: &DomainWrites) -> DomainReads {
         self.rollback(preceding).reads
-    }
-
-    /// What a step that resets the guest state of `units` depends on: every unit of their nodes,
-    /// since a reset waits for no other reset of its node.
-    pub(crate) fn reset_reads(&self, units: &[NodeUnitRef]) -> DomainReads {
-        let nodes = units.iter().map(|unit| &unit.node).collect::<BTreeSet<_>>();
-        let read = self
-            .generations
-            .units
-            .keys()
-            .filter(|unit| nodes.contains(&unit.node));
-        DomainReads {
-            units: self.read_generations(read),
-            ..self.domain_reads()
-        }
     }
 
     /// What a step that edits the domain's resource catalog depends on.

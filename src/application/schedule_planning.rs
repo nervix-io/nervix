@@ -1266,7 +1266,7 @@ mod tests {
         assert!(reset_node.placement.begin_wasm_state_reset(
             request,
             WasmStateResetScope::Branch(branch),
-            WasmStateResetReason::Transaction,
+            WasmStateResetReason::Guest,
             None,
         ));
         let current = ScheduledDomain::new(domain.clone(), vec![reset_node], Vec::new());

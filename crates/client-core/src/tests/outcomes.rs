@@ -208,7 +208,9 @@ fn a_cancelled_state_change_keeps_what_it_changed_beside_its_failure() {
             ModelKind::Deduplicator,
             ModelName::parse("seen_txns").assured("the test entity name is valid"),
         ),
-        table: StateTable::Section(ProcessorStateSection::Keys),
+        table: nervix_models::ChangedStateTable::Builtin(StateTable::Section(
+            ProcessorStateSection::Keys,
+        )),
         operation: StateChangeOperation::Delete,
         partitions: vec![
             PartitionStateChange {

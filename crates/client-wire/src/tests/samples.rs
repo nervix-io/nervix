@@ -7,22 +7,22 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckWindow, ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
     AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
-    BranchKeyFingerprint, CanonicalImpactSet, ClientAttachmentId, ClientConsumerLimits,
-    ClientEndpointContract, ClientProducerAdmission, ClientProducerDescription,
-    ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy, ConfigurationImpact,
-    ConfigurationTransition, DecimalType, DecimalValue, DomainClockObservation,
-    DomainClockObservedState, DomainClockPeriod, DomainClockSkew, DomainClockState, DomainTimeRate,
-    DurationValue, ExecutionStepImpactReport, ExecutionStepOutcome, ForceFlushImpact,
-    ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects,
-    ImpactGateBoundary, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
-    ImpactTopology, ImpactTopologyEdge, ModelChangeAspect, ModelKind, ModelName, NodeRef,
-    OperationImpactReason, OperationImpactReport, OwnershipMoveImpact, PacedDomainClock,
-    ParseAsType, PauseRequirement, PlannedExecutionStepImpact, QuiesceSubgraph, QuiescenceOutcome,
-    RebuildImpact, RebuildReason, RequestedResourceVersion, ResourceBindingImpact,
-    ResourceCatalogAction, ResourceCatalogImpact, SchemaField, StatePurge, StateResetImpact,
-    Timestamp, TransactionImpactReport, TransactionInspectionTarget, TransactionLifecycle,
-    TransactionOperation, TransactionOperationAdmission, TransactionOperationRange,
-    TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+    CanonicalImpactSet, ClientAttachmentId, ClientConsumerLimits, ClientEndpointContract,
+    ClientProducerAdmission, ClientProducerDescription, ClientProducerGrant, ClientProducerLimits,
+    ClientProducerPolicy, ConfigurationImpact, ConfigurationTransition, DecimalType, DecimalValue,
+    DomainClockObservation, DomainClockObservedState, DomainClockPeriod, DomainClockSkew,
+    DomainClockState, DomainTimeRate, DurationValue, ExecutionStepImpactReport,
+    ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution, ImpactDiagnostic,
+    ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage,
+    ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology, ImpactTopologyEdge,
+    ModelChangeAspect, ModelKind, ModelName, NodeRef, OperationImpactReason, OperationImpactReport,
+    OwnershipMoveImpact, PacedDomainClock, ParseAsType, PauseRequirement,
+    PlannedExecutionStepImpact, QuiesceSubgraph, QuiescenceOutcome, RebuildImpact, RebuildReason,
+    RequestedResourceVersion, ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact,
+    SchemaField, StatePurge, StateResetImpact, Timestamp, TransactionImpactReport,
+    TransactionInspectionTarget, TransactionLifecycle, TransactionOperation,
+    TransactionOperationAdmission, TransactionOperationRange, TransactionPosition,
+    TransactionPreviewIdentity, TransactionStatus,
 };
 use url::Url;
 
@@ -487,17 +487,6 @@ fn diagnostic(kind: ImpactDiagnosticKind, number: Option<usize>) -> ImpactDiagno
     }
 }
 
-fn selected_keys() -> BranchCoverage {
-    BranchCoverage::selected(
-        name("tenants"),
-        [
-            BranchKeyFingerprint::new([0xFF; 32]),
-            BranchKeyFingerprint::new([0x00; 32]),
-        ],
-    )
-    .assured("two keys are a non-empty selection")
-}
-
 fn full_effects() -> ImpactEffects {
     let relay = node(ModelKind::Relay, "events");
     let junction = node(ModelKind::Junction, "normalize");
@@ -511,8 +500,12 @@ fn full_effects() -> ImpactEffects {
     );
     let schema = ImpactNodeCoverage::configuration(node(ModelKind::Schema, "orders"));
     let emitter = ImpactNodeCoverage::all_executions(node(ModelKind::Emitter, "emitter"));
-    let selected =
-        ImpactNodeCoverage::execution(node(ModelKind::Deduplicator, "dedupe"), selected_keys());
+    let dedupe = ImpactNodeCoverage::execution(
+        node(ModelKind::Deduplicator, "dedupe"),
+        BranchCoverage::AllOfParametrizer {
+            parametrizer: name("tenants"),
+        },
+    );
     let before = ImpactTopology {
         nodes: CanonicalImpactSet::new([
             AttributedImpactNode {
@@ -548,7 +541,7 @@ fn full_effects() -> ImpactEffects {
                 attribution: attribution(2, 2),
             },
             AttributedImpactNode {
-                coverage: selected.clone(),
+                coverage: dedupe.clone(),
                 attribution: attribution(2, 2),
             },
         ]),
@@ -626,7 +619,7 @@ fn full_effects() -> ImpactEffects {
         ]
         .into_iter()
         .map(|state| StateResetImpact {
-            node: selected.clone(),
+            node: dedupe.clone(),
             state,
             attribution: attribution(2, 2),
         })
@@ -684,7 +677,9 @@ fn subgraph_pause() -> PauseRequirement {
                 AttributedGateBoundary {
                     boundary: ImpactGateBoundary {
                         relay: name("events"),
-                        branches: selected_keys(),
+                        branches: BranchCoverage::AllOfParametrizer {
+                            parametrizer: name("tenants"),
+                        },
                     },
                     attribution: attribution(1, 1),
                 },
@@ -780,46 +775,35 @@ pub(crate) fn impact_report() -> TransactionImpactReport {
         ),
         operation_report(
             4,
-            TransactionOperation::ResetWasmState {
-                domain: tenant(),
-                processor: name("guest"),
-            },
-            range(4, 7),
-            vec![OperationImpactReason::WasmStateReset {
-                node: node(ModelKind::WasmProcessor, "guest"),
-            }],
-        ),
-        operation_report(
-            5,
             TransactionOperation::EditResourceLabels {
                 domain: tenant(),
                 resource: name("model"),
             },
-            range(4, 7),
+            range(4, 6),
+            vec![OperationImpactReason::ResourceCatalog {
+                resource: name("model"),
+            }],
+        ),
+        operation_report(
+            5,
+            TransactionOperation::CreateResource {
+                domain: tenant(),
+                resource: name("model"),
+            },
+            range(4, 6),
             vec![OperationImpactReason::ResourceCatalog {
                 resource: name("model"),
             }],
         ),
         operation_report(
             6,
-            TransactionOperation::CreateResource {
-                domain: tenant(),
-                resource: name("model"),
-            },
-            range(4, 7),
-            vec![OperationImpactReason::ResourceCatalog {
-                resource: name("model"),
-            }],
-        ),
-        operation_report(
-            7,
             TransactionOperation::RebindResource {
                 domain: tenant(),
                 resource: name("model"),
                 requested: RequestedResourceVersion::Latest,
                 version: 3,
             },
-            range(4, 7),
+            range(4, 6),
             vec![OperationImpactReason::ResourceRebinding {
                 node: node(ModelKind::Inferencer, "score"),
                 resource: name("model"),
@@ -881,11 +865,11 @@ pub(crate) fn impact_report() -> TransactionImpactReport {
         )
         .with_memory(Some(crate::memory_plan::tests::assessment_example())),
         ExecutionStepImpactReport::new(
-            range(4, 7),
+            range(4, 6),
             PlannedExecutionStepImpact {
                 completeness: ImpactReportCompleteness::incomplete(vec![
                     diagnostic(ImpactDiagnosticKind::Topology, None),
-                    diagnostic(ImpactDiagnosticKind::Ownership, Some(6)),
+                    diagnostic(ImpactDiagnosticKind::Ownership, Some(5)),
                     diagnostic(ImpactDiagnosticKind::Activation, Some(4)),
                 ])
                 .assured("three diagnostics make an incomplete report"),
@@ -897,7 +881,7 @@ pub(crate) fn impact_report() -> TransactionImpactReport {
     ];
     TransactionImpactReport::new(
         tenant(),
-        TransactionPosition::new(7),
+        TransactionPosition::new(6),
         ImpactPlanningBasis::new([0x5A; 32]),
         ImpactReportCompleteness::incomplete(vec![failure])
             .assured("one diagnostic makes an incomplete report"),

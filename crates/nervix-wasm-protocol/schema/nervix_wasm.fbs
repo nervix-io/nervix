@@ -134,6 +134,30 @@ table StateScanReply {
   next_position:[ubyte];
 }
 
+// One request for a guest to delete matched rows from a declared state table.
+table StateDeleteRequest {
+  table_name:string (required);
+  arrow_ipc_batch:[ubyte] (required);
+}
+
+// One request for a guest to update matched rows in a declared state table:
+// `current_arrow_ipc_batch` carries the matched rows as scanned, and `new_arrow_ipc_batch` carries
+// their updated values (validated against the declared schema before the guest sees them).
+table StateUpdateRequest {
+  table_name:string (required);
+  current_arrow_ipc_batch:[ubyte] (required);
+  new_arrow_ipc_batch:[ubyte] (required);
+}
+
+// The guest's reply to `nervix_delete_state_rows` or `nervix_update_state_rows`: either the number
+// of rows it changed (`refused = false`), or a typed refusal leaving branch state unchanged
+// (`refused = true`, `rows_changed = 0`).
+table StateChangeReply {
+  rows_changed:ulong;
+  refused:bool;
+  refusal_reason:string;
+}
+
 union MessagePayload {
   BranchInit,
   InputEnvelope,
@@ -141,7 +165,10 @@ union MessagePayload {
   GuestSnapshot,
   StateTablesDeclaration,
   StateScanRequest,
-  StateScanReply
+  StateScanReply,
+  StateDeleteRequest,
+  StateUpdateRequest,
+  StateChangeReply
 }
 
 table Message {

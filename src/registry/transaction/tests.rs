@@ -6,20 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_models::{
     AckMode, AlterJunction, AlterProcessorOperation, AlterRelay, AlterRelayOperation, AlterSchema,
-    AlterSchemaOperation, BranchCoverage, ClusterNodeName, CommandExecutionReference,
-    CreateResource, CreateStatement, CreateVhost, DomainConfig, DomainPace, DomainStartPoint,
-    DropModel, FieldName, ImpactEdgeKind, ImpactPlanningBasis, Model, ModelKind,
-    NodeParametrization, ParseAsType, RelayName, ResetWasmState, ResourceId, ResourceName,
-    ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
-    RouteParametrization, SchemaField, StateBranchField, StateBranchSelection, Statement,
-    VhostTlsResource,
+    AlterSchemaOperation, BranchCoverage, ClusterNodeName, CreateResource, CreateStatement,
+    CreateVhost, DomainConfig, DomainPace, DomainStartPoint, DropModel, FieldName, ImpactEdgeKind,
+    ImpactPlanningBasis, Model, ModelKind, NodeParametrization, ParseAsType, RelayName, ResourceId,
+    ResourceName, ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
+    RouteParametrization, SchemaField, Statement, VhostTlsResource,
 };
 use nonzero_ext::nonzero;
 
 use super::*;
 use crate::registry::test_fixtures::{
-    branch_schema_with_types, client_model, codec, ingestor, junction, named, parametrizer, relay,
-    relay_parametrized_by, schema, wasm_processor_parametrized_by, wire_schema,
+    client_model, codec, ingestor, junction, named, relay, schema, wire_schema,
 };
 
 fn domain_state(status: DomainStatus) -> ControlDomainState {
@@ -49,7 +46,6 @@ pub(super) fn snapshot(
         resource_uploads: ResourceUploads::default(),
         schedule: None,
         basis: ImpactPlanningBasis::new([7; 32]),
-        operation_references: Vec::new(),
         hostname_owners: nervix_models::HostnameOwners::default(),
     }
 }
@@ -82,7 +78,6 @@ pub(super) fn scheduled_snapshot(
         resource_uploads: ResourceUploads::default(),
         schedule: Some(schedule),
         basis: ImpactPlanningBasis::new([7; 32]),
-        operation_references: Vec::new(),
         hostname_owners: nervix_models::HostnameOwners::default(),
     }
 }
@@ -211,246 +206,6 @@ fn a_partition_count_change_is_refused_while_the_previous_count_still_moves_keys
     .expect("setting the count already in force changes nothing and is accepted");
 }
 
-fn wasm_reset_fixture() -> (
-    TransactionPlanningSnapshot,
-    Statement,
-    CommandExecutionReference,
-) {
-    let mut captured = scheduled_snapshot(
-        DomainStatus::Running,
-        [
-            schema("event_schema"),
-            branch_schema_with_types("tenant_schema", &[("tenant", ParseAsType::String)]),
-            parametrizer("by_tenant", "tenant_schema"),
-            relay_parametrized_by("raw_events", "event_schema", "by_tenant"),
-            relay_parametrized_by("filtered_events", "event_schema", "by_tenant"),
-            wasm_processor_parametrized_by(
-                "filter_events",
-                "raw_events",
-                "filtered_events",
-                "by_tenant",
-            ),
-        ],
-    );
-    let request = CommandExecutionReference::parse("reset-filter-alpha")
-        .assured("the fixed reference satisfies the command identity grammar");
-    captured.operation_references.push(request.clone());
-    let statement = Statement::ResetWasmState(ResetWasmState {
-        processor: named("filter_events"),
-        scope: StateBranchSelection::Branch(vec![StateBranchField {
-            name: named("tenant"),
-            value: nervix_models::Literal::String("alpha".to_string()),
-        }]),
-    });
-    (captured, statement, request)
-}
-
-#[test]
-fn reset_is_an_ordered_effect_and_replanning_the_same_identity_keeps_its_generation() {
-    let (mut captured, statement, request) = wasm_reset_fixture();
-    let plan = Registry::plan_transaction(
-        captured.clone(),
-        std::slice::from_ref(&statement),
-        0,
-        false,
-        preserve_schedule,
-    )
-    .assured("the captured schedule has the selected WASM processor");
-    assert_eq!(
-        plan.operations()[0].operation,
-        TransactionOperation::ResetWasmState {
-            domain: captured.domain.id.clone(),
-            processor: named("filter_events"),
-        },
-        "a reset acts on the domain its transaction is bound to"
-    );
-    let step = plan
-        .first_step()
-        .verified("one reset forms one ordered execution step");
-    assert_eq!(
-        step.impact.planned().effects.state_resets.as_slice().len(),
-        1
-    );
-    assert!(matches!(
-        &step.impact.planned().effects.state_resets.as_slice()[0]
-            .node
-            .branches,
-        Some(BranchCoverage::Selected { .. })
-    ));
-    let PlannedTransactionStepKind::ResetWasmState { units, .. } = &step.kind else {
-        panic!("the reset must stay an effect even when no Model changes");
-    };
-    let Statement::ResetWasmState(reset) = &statement else {
-        panic!("the fixture is a WASM state reset");
-    };
-    let published = plan_fixture_reset(&captured, reset, &request);
-    assert_ne!(
-        Some(&published),
-        captured.schedule.as_ref(),
-        "a reset begins another generation of the state it clears"
-    );
-    captured.schedule = Some(published.clone());
-    assert_eq!(
-        plan_fixture_reset(&captured, reset, &request),
-        published,
-        "the same request never begins another generation"
-    );
-    let repeated = Registry::plan_transaction(
-        captured,
-        std::slice::from_ref(&statement),
-        0,
-        false,
-        preserve_schedule,
-    )
-    .assured("the same request can be planned again after publication");
-    let repeated_step = repeated
-        .first_step()
-        .verified("one repeated reset forms one execution step");
-    let PlannedTransactionStepKind::ResetWasmState {
-        units: repeated_units,
-        ..
-    } = &repeated_step.kind
-    else {
-        panic!("a repeated reset retains its typed step");
-    };
-    assert_eq!(repeated_units, units);
-}
-
-/// The domain of `captured` as a step that resets its processor under `request` leaves it.
-fn plan_fixture_reset(
-    captured: &TransactionPlanningSnapshot,
-    reset: &ResetWasmState,
-    request: &CommandExecutionReference,
-) -> ScheduledDomain {
-    let operation = TransactionOperationNumber::from_index(0).assured("the first index fits");
-    Registry::plan_wasm_state_reset(
-        reset,
-        &captured.domain.id,
-        captured.domain.status.clone(),
-        &captured.models,
-        captured.schedule.as_ref(),
-        request,
-        &ImpactAttribution::single(operation),
-    )
-    .assured("the captured schedule has the selected WASM processor")
-    .schedule
-}
-
-#[test]
-fn reset_planning_requires_a_running_scheduled_processor() {
-    let (captured, statement, _) = wasm_reset_fixture();
-    let mut stopped = captured.clone();
-    stopped.domain.status = DomainStatus::Stopped;
-    let error = Registry::plan_transaction(
-        stopped,
-        std::slice::from_ref(&statement),
-        0,
-        false,
-        preserve_schedule,
-    )
-    .expect_err("a stopped domain cannot apply a state reset");
-    assert!(matches!(
-        error.current_context(),
-        TransactionPlanningError::ResetProcessorNotRunning { .. }
-    ));
-
-    let mut unscheduled = captured.clone();
-    unscheduled.schedule = None;
-    let error = Registry::plan_transaction(
-        unscheduled,
-        std::slice::from_ref(&statement),
-        0,
-        false,
-        preserve_schedule,
-    )
-    .expect_err("a processor without an active schedule cannot be reset");
-    assert!(matches!(
-        error.current_context(),
-        TransactionPlanningError::ResetProcessorNotRunning { .. }
-    ));
-
-    let mut missing_execution = captured.clone();
-    missing_execution
-        .schedule
-        .as_mut()
-        .assured("the fixture has a captured schedule")
-        .take_node(&node_ref(ModelKind::WasmProcessor, "filter_events"))
-        .assured("the fixture schedules the named WASM processor");
-    let error = Registry::plan_transaction(
-        missing_execution,
-        std::slice::from_ref(&statement),
-        0,
-        false,
-        preserve_schedule,
-    )
-    .expect_err("a stale schedule without the processor cannot reset it");
-    assert!(matches!(
-        error.current_context(),
-        TransactionPlanningError::ResetProcessorNotRunning { .. }
-    ));
-
-    let Statement::ResetWasmState(mut absent) = statement else {
-        panic!("the fixture is a WASM state reset");
-    };
-    absent.processor = named("absent_processor");
-    let error = Registry::plan_transaction(
-        captured,
-        &[Statement::ResetWasmState(absent)],
-        0,
-        false,
-        preserve_schedule,
-    )
-    .expect_err("the named processor must exist in the captured models");
-    assert!(matches!(
-        error.current_context(),
-        TransactionPlanningError::ResetProcessorNotFound { .. }
-    ));
-}
-
-#[test]
-fn reset_planning_rejects_a_second_identity_while_the_first_is_publishing() {
-    let (mut captured, statement, first_request) = wasm_reset_fixture();
-    let Statement::ResetWasmState(reset) = &statement else {
-        panic!("the fixture is a WASM state reset");
-    };
-    let entity = node_ref(ModelKind::WasmProcessor, "filter_events");
-    let schedule = captured
-        .schedule
-        .as_mut()
-        .assured("the fixture has a scheduled WASM processor");
-    let parametrization = schedule
-        .schedule
-        .nodes
-        .get(&entity)
-        .assured("the fixture schedules the named WASM processor")
-        .resolved_parametrization
-        .clone()
-        .assured("the fixture resolves the WASM processor branch");
-    let selected = reset
-        .scope
-        .resolve(&parametrization)
-        .assured("the fixture selects the declared branch field");
-    let processor = schedule
-        .placement
-        .of_mut(&entity)
-        .assured("the fixture places the named WASM processor");
-    assert!(processor.begin_wasm_state_reset(
-        first_request,
-        selected.reset_scope(),
-        nervix_models::WasmStateResetReason::Transaction,
-        Some(&parametrization),
-    ));
-    captured.operation_references[0] = CommandExecutionReference::parse("reset-filter-again")
-        .assured("the second fixed reference satisfies the command identity grammar");
-
-    let error = Registry::plan_transaction(captured, &[statement], 0, false, preserve_schedule)
-        .expect_err("a second command cannot supersede an in-progress state reset");
-    assert!(matches!(
-        error.current_context(),
-        TransactionPlanningError::ResetInProgress { .. }
-    ));
-}
-
 fn add_note() -> Statement {
     Statement::AlterSchema(AlterSchema {
         schema: named("events"),
@@ -493,11 +248,10 @@ fn create_resource(name: &str) -> Statement {
     ))
 }
 
-/// A resource leaves the schedule as it is. A reset and every run of Model statements work on it.
+/// A resource leaves the schedule as it is. Every run of Model statements works on it.
 #[test]
 fn a_transaction_schedules_in_as_many_steps_as_the_planner_makes() {
-    let (mut captured, reset, request) = wasm_reset_fixture();
-    captured.operation_references = vec![request; 4];
+    let captured = scheduled_snapshot(DomainStatus::Running, [schema("event_schema")]);
     let only_resources = vec![create_resource("notes"), create_resource("terms")];
     let one_run = vec![
         create_resource("notes"),
@@ -510,19 +264,12 @@ fn a_transaction_schedules_in_as_many_steps_as_the_planner_makes() {
         create_resource("notes"),
         create_relay("archive"),
     ];
-    let run_and_reset = vec![create_relay("audit"), reset];
-    for (statements, several) in [
-        (only_resources, false),
-        (one_run, false),
-        (two_runs, true),
-        (run_and_reset, true),
-    ] {
+    for (statements, several) in [(only_resources, false), (one_run, false), (two_runs, true)] {
         let plan =
             Registry::plan_transaction(captured.clone(), &statements, 0, false, preserve_schedule)
                 .assured("each statement is valid after the ones before it");
         let on_the_schedule = plan.steps().iter().filter(|step| match &step.kind {
-            PlannedTransactionStepKind::Models { .. }
-            | PlannedTransactionStepKind::ResetWasmState { .. } => true,
+            PlannedTransactionStepKind::Models { .. } => true,
             PlannedTransactionStepKind::CreateResource { .. }
             | PlannedTransactionStepKind::EditResourceLabels { .. } => false,
         });

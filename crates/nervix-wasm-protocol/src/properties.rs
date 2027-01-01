@@ -21,6 +21,9 @@ fn assert_protocol_failure(bytes: &[u8]) {
     assert!(StateTablesDeclaration::decode(bytes).is_err());
     assert!(StateScanRequest::decode(bytes).is_err());
     assert!(StateScanReply::decode(bytes).is_err());
+    assert!(StateDeleteRequest::decode(bytes).is_err());
+    assert!(StateUpdateRequest::decode(bytes).is_err());
+    assert!(StateChangeReply::decode(bytes).is_err());
 }
 
 #[test]
@@ -38,6 +41,9 @@ fn bolero_corrupt_messages_validate_sizes_offsets_and_counts() {
                 values.state_tables_declaration().encode(),
                 values.state_scan_request().encode(),
                 values.state_scan_reply().encode(),
+                values.state_delete_request().encode(),
+                values.state_update_request().encode(),
+                values.state_change_reply().encode(),
             ] {
                 let length = original.len();
                 let cut = values.entropy().count(length - 1);
@@ -68,12 +74,20 @@ fn bolero_corrupt_messages_validate_sizes_offsets_and_counts() {
                     declaration.tables().bytes()
                 } else if let Some(request) = message.payload_as_state_scan_request() {
                     request.table_name().as_bytes()
+                } else if let Some(reply) = message.payload_as_state_scan_reply() {
+                    reply.arrow_ipc_batch().bytes()
+                } else if let Some(request) = message.payload_as_state_delete_request() {
+                    request.arrow_ipc_batch().bytes()
+                } else if let Some(request) = message.payload_as_state_update_request() {
+                    request.new_arrow_ipc_batch().bytes()
                 } else {
-                    message
-                        .payload_as_state_scan_reply()
-                        .assured("the seventh family is a state scan reply")
-                        .arrow_ipc_batch()
-                        .bytes()
+                    let reply = message
+                        .payload_as_state_change_reply()
+                        .assured("the tenth family is a state change reply");
+                    match reply.refusal_reason() {
+                        Some(reason) => reason.as_bytes(),
+                        None => continue,
+                    }
                 };
                 let count_offset = vector
                     .as_ptr()
@@ -225,8 +239,8 @@ fn bolero_message_tags_and_column_descriptors_fail_typed() {
                 }
             }
         }
-        for tag in [0,8,255,tag] {
-            let tag = match tag { 1..=7 => tag+7,other => other };
+        for tag in [0,11,255,tag] {
+            let tag = match tag { 1..=10 => tag+10,other => other };
             let mut builder = FlatBufferBuilder::new();
             let init = build_branch_init(&mut builder,&BranchInit {
                 domain_name:"domain".into(),domain_type:"runtime".into(),branch_key:None,
@@ -334,6 +348,49 @@ fn bolero_malformed_messages_fail_typed_within_bounds() {
                             | ProtocolError::InvalidFlatbuffer(_)
                             | ProtocolError::UnexpectedPayload { .. }
                             | ProtocolError::StateScanPositionTooLarge { .. }
+                    )),
+                }
+                match StateDeleteRequest::decode(input) {
+                    Ok(value) => assert_eq!(
+                        StateDeleteRequest::decode(&value.encode())
+                            .assured("an accepted state delete request reencodes"),
+                        value
+                    ),
+                    Err(error) => assert!(matches!(
+                        error.current_context(),
+                        ProtocolError::LengthMismatch { .. }
+                            | ProtocolError::InvalidIdentifier
+                            | ProtocolError::InvalidFlatbuffer(_)
+                            | ProtocolError::UnexpectedPayload { .. }
+                    )),
+                }
+                match StateUpdateRequest::decode(input) {
+                    Ok(value) => assert_eq!(
+                        StateUpdateRequest::decode(&value.encode())
+                            .assured("an accepted state update request reencodes"),
+                        value
+                    ),
+                    Err(error) => assert!(matches!(
+                        error.current_context(),
+                        ProtocolError::LengthMismatch { .. }
+                            | ProtocolError::InvalidIdentifier
+                            | ProtocolError::InvalidFlatbuffer(_)
+                            | ProtocolError::UnexpectedPayload { .. }
+                    )),
+                }
+                match StateChangeReply::decode(input) {
+                    Ok(value) => assert_eq!(
+                        StateChangeReply::decode(&value.encode())
+                            .assured("an accepted state change reply reencodes"),
+                        value
+                    ),
+                    Err(error) => assert!(matches!(
+                        error.current_context(),
+                        ProtocolError::LengthMismatch { .. }
+                            | ProtocolError::InvalidIdentifier
+                            | ProtocolError::InvalidFlatbuffer(_)
+                            | ProtocolError::UnexpectedPayload { .. }
+                            | ProtocolError::InvalidStateChangeReply
                     )),
                 }
                 match EnvelopeRef::decode(input) {

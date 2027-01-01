@@ -31,7 +31,7 @@ mod materialized;
 mod page;
 mod progress;
 mod restored;
-mod wasm;
+pub(in crate::runtime) mod wasm;
 
 #[cfg(test)]
 mod cost_tests;

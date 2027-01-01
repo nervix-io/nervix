@@ -22,9 +22,9 @@ use std::{
 use nervix_arbitrary::{Arbitrary, StatementVariant};
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, DomainName, DomainStartPoint, DomainState,
-    DomainStatus, DomainWrites, ExistingUserPolicy, ModelsWrite, ResetWasmState, ResourceId,
-    ResourceName, ResourceReplicaKey, ResourceUploadKey, RestoreMode, RestoreStateAuthority,
-    RestoreStep, Statement, Timestamp, TransactionImpactReport, TransactionLifecycle,
+    DomainStatus, DomainWrites, ExistingUserPolicy, ModelsWrite, ResourceId, ResourceName,
+    ResourceReplicaKey, ResourceUploadKey, RestoreMode, RestoreStateAuthority, RestoreStep,
+    Statement, Timestamp, TransactionImpactReport, TransactionLifecycle,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionOperationRange,
     TransactionPosition, TransactionPreviewIdentity, UserAccountId, UserName,
 };
@@ -523,25 +523,13 @@ fn applied_results(
     results
 }
 
-/// A reset of any WASM processor, as a `RESET WASM PROCESSOR ... STATE` requests it in the domain
-/// of the transaction that keeps it.
-fn wasm_state_reset(arbitrary: &mut Arbitrary<'_>) -> ResetWasmState {
-    let statement = arbitrary.statement_of(StatementVariant::ResetWasmState);
-    let reset = match statement {
-        Statement::ResetWasmState(reset) => Some(reset),
-        _ => None,
-    };
-    reset.assured("statement_of builds the statement form it is asked for")
-}
-
 /// The authoritative change a successful step of a transaction of `domain` made, with what it
-/// read: its schedule changed, a resource catalog created, a resource's labels edited, or a WASM
-/// processor's guest state reset.
+/// read: its schedule changed, a resource catalog created, or a resource's labels edited.
 fn transaction_step_effect(
     arbitrary: &mut Arbitrary<'_>,
     domain: &DomainName,
 ) -> TransactionStepEffect {
-    match arbitrary.entropy().byte() % 4 {
+    match arbitrary.entropy().byte() % 3 {
         0 => TransactionStepEffect::ChangeDomainSchedule {
             change: Box::new(domain_change(arbitrary, domain.clone())),
         },
@@ -550,15 +538,10 @@ fn transaction_step_effect(
             identifier: arbitrary.rule_name(),
             labels: arbitrary.entity_labels(),
         },
-        2 => TransactionStepEffect::EditResourceLabels {
+        _ => TransactionStepEffect::EditResourceLabels {
             reads: Box::new(domain_reads(arbitrary, domain.clone())),
             identifier: arbitrary.rule_name(),
             labels: arbitrary.entity_labels(),
-        },
-        _ => TransactionStepEffect::ResetWasmState {
-            reads: Box::new(domain_reads(arbitrary, domain.clone())),
-            reset: Box::new(wasm_state_reset(arbitrary)),
-            request: arbitrary.retry_reference(),
         },
     }
 }

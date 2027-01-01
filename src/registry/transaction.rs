@@ -18,21 +18,20 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, AffectedTopology,
     AttributedGateBoundary, AttributedImpactNode, CanonicalImpactSet, ChangeDependencies,
-    CommandExecutionReference, ConfigurationImpact, ConfigurationTransition, DomainName,
-    DomainSchedule, DomainState as ControlDomainState, DomainStatus, DynamicModelUpdate,
-    EntityLabelLimits, EntityLabelTarget, EntityLabels, ExecutionStepImpactReport,
-    ForceFlushImpact, HostnameOwners, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind,
-    ImpactEffects, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
-    ImpactReportError, ImpactTopology, ImpactTopologyEdge, MemoryAssessment, ModelChangeAspect,
-    ModelIndex, MutateEntityLabels, NodeRef, NodeUnitRef, OperationImpactReason,
-    OperationImpactReport, OwnershipMoveImpact, ParametrizerName, ParametrizerPartitions,
-    PauseRequirement, PlannedExecutionStepImpact, QuiesceLevel, QuiesceSubgraph, RebuildImpact,
-    RebuildReason, RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
-    ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact, ResourceName,
-    ResourceUploads, ResourceVersionResolutionError, ScheduledDomain, StateBranchSelectionError,
-    StateResetImpact, Statement, TransactionCommitPlanStep, TransactionCommitStepKind,
-    TransactionImpactReport, TransactionOperation, TransactionOperationNumber,
-    TransactionOperationRange, TransactionPosition,
+    ConfigurationImpact, ConfigurationTransition, DomainName, DomainSchedule,
+    DomainState as ControlDomainState, DomainStatus, DynamicModelUpdate, EntityLabelLimits,
+    EntityLabelTarget, EntityLabels, ExecutionStepImpactReport, ForceFlushImpact, HostnameOwners,
+    ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEffects, ImpactNodeCoverage,
+    ImpactPlanningBasis, ImpactReportCompleteness, ImpactReportError, ImpactTopology,
+    ImpactTopologyEdge, MemoryAssessment, ModelChangeAspect, ModelIndex, MutateEntityLabels,
+    NodeRef, NodeUnitRef, OperationImpactReason, OperationImpactReport, OwnershipMoveImpact,
+    ParametrizerName, ParametrizerPartitions, PauseRequirement, PlannedExecutionStepImpact,
+    QuiesceLevel, QuiesceSubgraph, RebuildImpact, RebuildReason, RequestedResourceVersion,
+    ResolvedParametrizerPartitions, ResourceBindingImpact, ResourceCatalogAction,
+    ResourceCatalogImpact, ResourceName, ResourceUploads, ResourceVersionResolutionError,
+    ScheduledDomain, StateResetImpact, Statement, TransactionCommitPlanStep,
+    TransactionCommitStepKind, TransactionImpactReport, TransactionOperation,
+    TransactionOperationNumber, TransactionOperationRange, TransactionPosition,
 };
 use thiserror::Error;
 
@@ -45,7 +44,6 @@ use crate::registry::{
 
 mod commit_plan;
 mod rebind;
-mod reset;
 
 use rebind::plan_resource_rebind;
 
@@ -62,7 +60,6 @@ pub(crate) struct TransactionPlanningSnapshot {
     pub(crate) resource_uploads: ResourceUploads,
     pub(crate) schedule: Option<ScheduledDomain>,
     pub(crate) basis: ImpactPlanningBasis,
-    pub(crate) operation_references: Vec<CommandExecutionReference>,
     /// The hostnames the vhosts of every other domain serve, read with the domain's Models, which a
     /// vhost of the transaction may not claim.
     pub(crate) hostname_owners: HostnameOwners,
@@ -97,12 +94,6 @@ pub(crate) enum PlannedTransactionStepKind {
     EditResourceLabels {
         resource: ResourceName,
         labels: EntityLabels,
-    },
-    ResetWasmState {
-        reset: Box<ResetWasmState>,
-        request: CommandExecutionReference,
-        /// The units whose guest state the step resets.
-        units: Vec<NodeUnitRef>,
     },
 }
 
@@ -265,29 +256,6 @@ pub(crate) enum TransactionPlanningError {
         node: NodeRef,
         resource: ResourceName,
     },
-    #[error("WASM processor '{processor}' does not exist in domain '{domain}'")]
-    ResetProcessorNotFound {
-        domain: DomainName,
-        processor: nervix_models::WasmProcessorName,
-    },
-    #[error("WASM processor '{processor}' has no active execution in domain '{domain}'")]
-    ResetProcessorNotRunning {
-        domain: DomainName,
-        processor: nervix_models::WasmProcessorName,
-    },
-    #[error("WASM processor '{processor}' reset has invalid branch scope: {error}")]
-    ResetInvalidScope {
-        processor: nervix_models::WasmProcessorName,
-        error: Report<StateBranchSelectionError>,
-    },
-    #[error("WASM processor '{processor}' is publishing another reset")]
-    ResetInProgress {
-        processor: nervix_models::WasmProcessorName,
-    },
-    #[error("transaction operation {operation} has no durable reset request identity")]
-    ResetIdentityMissing {
-        operation: TransactionOperationNumber,
-    },
     #[error("transaction operation {operation} is not valid transaction content")]
     InvalidOperation {
         operation: TransactionOperationNumber,
@@ -327,7 +295,6 @@ impl TransactionPlanningError {
             | Self::ExternalModelValidation { operation }
             | Self::UdfPreparation { operation }
             | Self::ParametrizerPartitionsStillMoving { operation, .. } => Some(*operation),
-            Self::ResetIdentityMissing { operation } => Some(*operation),
             Self::Schedule { .. }
             | Self::MemoryAssessment
             | Self::ClusterParametersUnseeded
@@ -339,10 +306,6 @@ impl TransactionPlanningError {
             | Self::ResourceNotFound { .. }
             | Self::RebindMemberNotFound { .. }
             | Self::RebindMemberDoesNotBind { .. }
-            | Self::ResetProcessorNotFound { .. }
-            | Self::ResetProcessorNotRunning { .. }
-            | Self::ResetInvalidScope { .. }
-            | Self::ResetInProgress { .. }
             | Self::InvalidImpactReport { .. }
             | Self::PlanningBasisEncoding
             | Self::PartialPlanHasNoTransactionReport { .. } => None,
@@ -503,15 +466,6 @@ impl Registry {
             TransactionCommitStepKind::EditResourceLabels { resource, labels } => {
                 PlannedTransactionStepKind::EditResourceLabels { resource, labels }
             }
-            TransactionCommitStepKind::ResetWasmState {
-                reset,
-                request,
-                units,
-            } => PlannedTransactionStepKind::ResetWasmState {
-                reset,
-                request,
-                units,
-            },
         };
         Ok(PlannedTransactionStep {
             impact: step.impact,
@@ -553,10 +507,7 @@ impl Registry {
         let mut in_model_run = false;
         for statement in statements {
             let model_mutation = statement.is_model_mutation();
-            let begins_step = match statement {
-                Statement::ResetWasmState(_) => true,
-                _ => model_mutation && !in_model_run,
-            };
+            let begins_step = model_mutation && !in_model_run;
             if begins_step {
                 scheduled = scheduled
                     .checked_add(1)
@@ -592,7 +543,6 @@ impl Registry {
         let mut resources = snapshot.resources;
         let resource_uploads = snapshot.resource_uploads;
         let mut current_schedule = snapshot.schedule;
-        let operation_references = snapshot.operation_references;
         let hostname_owners = snapshot.hostname_owners;
         let mut operations = Vec::with_capacity(statements.len());
         let mut steps = Vec::new();
@@ -749,33 +699,6 @@ impl Registry {
                         labels,
                     };
                     pause = PauseRequirement::NoPause;
-                }
-                Statement::ResetWasmState(reset) => {
-                    ensure_domain_not_paused(&domain_state)?;
-                    let request = operation_references.get(absolute_index).ok_or_else(|| {
-                        Report::new(TransactionPlanningError::ResetIdentityMissing {
-                            operation: number,
-                        })
-                    })?;
-                    let planned = Self::plan_wasm_state_reset(
-                        reset,
-                        &domain,
-                        domain_state.status.clone(),
-                        &models,
-                        current_schedule.as_ref(),
-                        request,
-                        &attribution,
-                    )?;
-                    operation = planned.operation;
-                    reasons = planned.reasons;
-                    contribution = planned.effects;
-                    pause = planned.pause;
-                    current_schedule = Some(planned.schedule);
-                    kind = PlannedTransactionStepKind::ResetWasmState {
-                        reset: Box::new(reset.clone()),
-                        request: request.clone(),
-                        units: planned.units,
-                    };
                 }
                 _ => {
                     return Err(Report::new(TransactionPlanningError::InvalidOperation {

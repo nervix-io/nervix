@@ -26,7 +26,7 @@ use crate::{
     state_inspection_clauses::{state_table_clauses, state_table_ref},
 };
 
-fn changeable_inspected_processor<'src>()
+fn inspected_processor<'src>()
 -> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
     choice((
         kw(Identifier::Inferencer)
@@ -44,30 +44,17 @@ fn changeable_inspected_processor<'src>()
         kw_phrase2(Identifier::Window, Identifier::Processor)
             .ignore_then(window_processor_ref())
             .map(StateInspectedProcessor::WindowProcessor),
-    ))
-}
-
-fn inspected_processor<'src>()
--> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
-    choice((
-        changeable_inspected_processor(),
         kw_phrase2(Identifier::Wasm, Identifier::Processor)
             .ignore_then(wasm_processor_ref())
             .map(StateInspectedProcessor::WasmProcessor),
     ))
 }
 
-/// `<kind> <name> STATE`: the stateful processor one of whose state tables a read statement names.
+/// `<kind> <name> STATE`: the stateful processor one of whose state tables a read or change
+/// statement names.
 pub(crate) fn processor_state_head<'src>()
 -> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
     inspected_processor().then_ignore(kw(Identifier::State))
-}
-
-/// `<kind> <name> STATE`: the stateful processor one of whose state tables a change statement
-/// (`DELETE`/`UPDATE`) names. WASM processor changes are added in State Tables 08.
-pub(crate) fn changeable_processor_state_head<'src>()
--> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
-    changeable_inspected_processor().then_ignore(kw(Identifier::State))
 }
 
 pub fn show_processor_state_parser<'src>()

@@ -248,11 +248,13 @@ nervix_load_state(ptr: i32, size: i32) -> i32
 nervix_reset_state() -> i32
 nervix_state_tables() -> i32
 nervix_scan_state_table(ptr: i32, size: i32) -> i32
+nervix_delete_state_rows(ptr: i32, size: i32) -> i32
+nervix_update_state_rows(ptr: i32, size: i32) -> i32
 ```
 
 A guest can also expose the three functions of the [optional global-error channel](#batch-envelope).
 
-Return `0` from fallible functions on success. Return a negative code on guest rejection. Nervix treats negative codes as runtime errors: a failed callback is a [guest failure](#guest-failures), which the processor's own error arms handle. `nervix_dump_state` returns the size of the snapshot it wrote, or a negative code when it cannot serialize its state; Nervix then keeps the state saved last. `nervix_state_tables` returns the size of the [state tables declaration](#state-tables) it wrote, `0` when it declares no table, or a negative code on failure; Nervix calls it on a scratch instance before committing any statement that creates, alters or rebinds the processor. `nervix_scan_state_table` takes a `StateScanRequest` from guest memory and returns the size of the `StateScanReply` it wrote, or a negative code on failure; Nervix calls it only to answer a `SHOW WASM PROCESSOR ... STATE <table>` read, on a scratch instance restored from the branch's newest save in memory that is discarded afterwards.
+Return `0` from fallible functions on success. Return a negative code on guest rejection. Nervix treats negative codes as runtime errors: a failed callback is a [guest failure](#guest-failures), which the processor's own error arms handle. `nervix_dump_state` returns the size of the snapshot it wrote, or a negative code when it cannot serialize its state; Nervix then keeps the state saved last. `nervix_state_tables` returns the size of the [state tables declaration](#state-tables) it wrote, `0` when it declares no table, or a negative code on failure; Nervix calls it on a scratch instance before committing any statement that creates, alters or rebinds the processor. `nervix_scan_state_table` takes a `StateScanRequest` from guest memory and returns the size of the `StateScanReply` it wrote, or a negative code on failure; Nervix calls it on a scratch instance for `SHOW WASM PROCESSOR ... STATE <table>`, and on the live instance between callbacks during `DELETE` or `UPDATE WASM PROCESSOR ... STATE <table>`. `nervix_delete_state_rows` and `nervix_update_state_rows` take a `StateDeleteRequest` or `StateUpdateRequest` from guest memory and return the size of the `StateChangeReply` (`Changed { rows_changed }` or `Refused { reason }`) they wrote, or a negative code on failure; Nervix calls them on the live branch instance between callbacks.
 
 Nervix resolves `nervix_reset_state` when it instantiates a branch but never calls it: every new
 state lifetime starts in a newly instantiated guest that is initialized without a restore. A guest
@@ -287,8 +289,9 @@ The guest owns one reusable byte buffer in linear memory.
 4. Because FlatBuffers builds backwards, the completed message may occupy a suffix of the
    allocation. Host calls `nervix_process_batch(ptr, size)` with that exact range.
 5. Guest writes pending output or state back into the same buffer.
-6. On success, `nervix_read_emit()`, `nervix_dump_state()`, `nervix_state_tables()`, and
-   `nervix_scan_state_table(ptr, size)` return the number of bytes written. The host reads that
+6. On success, `nervix_read_emit()`, `nervix_dump_state()`, `nervix_state_tables()`,
+   `nervix_scan_state_table(ptr, size)`, `nervix_delete_state_rows(ptr, size)`, and
+   `nervix_update_state_rows(ptr, size)` return the number of bytes written. The host reads that
    many bytes at the offset returned by `nervix_buffer_ptr()`.
 
 If the capacity estimate is too small, the host finishes the message in temporary spill storage,
@@ -524,7 +527,8 @@ nervix_clear_global_error() -> i32
 If any of these exports exists, all three must exist. After host calls into the guest
 (`nervix_init`, `nervix_process_batch`, `nervix_on_timeout`, `nervix_flush`, and emit reads), and
 after a negative result from `nervix_dump_state`, `nervix_load_state`, `nervix_state_tables`,
-`nervix_scan_state_table`, or an emit read, it checks `nervix_global_error_len()`. A positive length means
+`nervix_scan_state_table`, `nervix_delete_state_rows`, `nervix_update_state_rows`, or an emit read,
+it checks `nervix_global_error_len()`. A positive length means
 `nervix_global_error_ptr()` points at UTF-8 error bytes. The host reads the bytes, calls
 `nervix_clear_global_error()`, and reports them as the reason for the failure. Failures of
 initialization, restore, input processing, timeout callbacks, quiesce flush, and output validation
@@ -938,9 +942,10 @@ Restart](./wasm-state.md#shutdown-and-restart).
 
 ## State Tables
 
-The bytes a guest saves are opaque to Nervix, so only the guest can say what its state holds. A
-guest declares its state as a fixed list of typed tables with `nervix_state_tables`, and serves
-paged scans of those tables with `nervix_scan_state_table`:
+The bytes a guest saves are opaque to Nervix, so only the guest can say what its state holds and
+change it safely. A guest declares its state as a fixed list of typed tables with
+`nervix_state_tables`, serves paged scans with `nervix_scan_state_table`, and applies operator
+row deletions and updates with `nervix_delete_state_rows` and `nervix_update_state_rows`:
 
 1. **Table declaration (`nervix_state_tables() -> i32`).** The guest writes a
    `StateTablesDeclaration` FlatBuffers message into its reusable buffer and returns its byte size,
@@ -953,8 +958,13 @@ paged scans of those tables with `nervix_scan_state_table`:
    names must be distinct, every table must declare at least one column, every type must name a
    valid Nervix type, and counts are bounded. Nervix reads and validates this declaration on a
    scratch instance (without calling `nervix_init`) before any statement that creates, alters or
-   rebinds the processor commits; a module missing `nervix_state_tables` or
-   `nervix_scan_state_table` or returning an invalid declaration is refused before commit.
+   rebinds the processor commits; a module missing `nervix_state_tables`, `nervix_scan_state_table`,
+   `nervix_delete_state_rows`, or `nervix_update_state_rows` or returning an invalid declaration is
+   refused before commit.
+   - **Read-only by default:** Declare `allows_delete` only on tables whose rows can safely be
+     erased, and `allows_update` only on tables whose rows can safely be rewritten. Declare any
+     table that holds messages waiting to be sent (or other buffered delivery work) as read-only so
+     operator statements cannot discard pending output.
 2. **Table scan (`nervix_scan_state_table(ptr: i32, size: i32) -> i32`).** Nervix writes a
    `StateScanRequest` carrying the requested `table_name`, an optional opaque `position` (at most
    1,024 bytes; `null` on the first call for a branch), and `max_rows`. The guest writes a
@@ -963,19 +973,45 @@ paged scans of those tables with `nervix_scan_state_table`:
    nullability, with no nulls in non-optional columns) and an optional opaque `next_position` (at
    most 1,024 bytes, absent at end of table; when present, the batch must be non-empty and
    `next_position` must advance past the requested `position`).
+3. **Row delete (`nervix_delete_state_rows(ptr: i32, size: i32) -> i32`).** Nervix writes a
+   `StateDeleteRequest` carrying the `table_name` and one Arrow IPC stream containing the matched
+   rows to remove (validated against the table's declared schema). The guest removes those rows
+   from its own in-memory state and writes a `StateChangeReply`: either `Changed { rows_changed }`
+   or `Refused { reason }`.
+4. **Row update (`nervix_update_state_rows(ptr: i32, size: i32) -> i32`).** Nervix writes a
+   `StateUpdateRequest` carrying the `table_name`, one Arrow IPC stream of the matched current rows,
+   and one Arrow IPC stream of the corresponding updated rows (evaluated from `SET` and validated
+   against the table's declared schema before the guest sees them). The guest applies the updates
+   to its own in-memory state and writes a `StateChangeReply`: either `Changed { rows_changed }` or
+   `Refused { reason }`.
 
-Nervix calls `nervix_scan_state_table` only to answer
-`SHOW WASM PROCESSOR <processor> STATE <table> [WHERE ...] [LIMIT <n> [AFTER '<token>']]`, never on
-the live instance that processes input. For each selected branch, the branch's owner creates a
-scratch instance from the pinned module, initializes it with the branch's `BranchInit`, restores
-the branch's newest save in memory with `nervix_load_state`, calls `nervix_scan_state_table` in
-bounded batches, applies the `WHERE` predicate in the VM and applies `LIMIT`, and discards the
-scratch instance. Each scratch scan runs behind the node's data-path semaphore under the
-processor's `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit,
-state-read memory admission and the read's deadline. A scan never changes guest state, never holds
-up the live guest, delivers no timeouts, and refuses `nervix_request_state_reset`. The scanned
-state reflects the branch's newest save in memory, which lags the live instance by at most the
-callback in progress. [State Inspection](./state-inspection.md) describes the unified table read.
+For `SHOW WASM PROCESSOR <processor> STATE <table> [WHERE ...] [LIMIT <n> [AFTER '<token>']]`,
+Nervix calls `nervix_scan_state_table` only on a scratch instance restored from the branch's newest
+save in memory, never on the live instance that processes input. For each selected branch, the
+branch's owner creates a scratch instance from the pinned module, initializes it with the branch's
+`BranchInit`, restores the branch's newest save in memory with `nervix_load_state`, calls
+`nervix_scan_state_table` in bounded batches, applies the `WHERE` predicate in the VM and applies
+`LIMIT`, and discards the scratch instance. Each scratch scan runs behind the node's data-path
+semaphore under the processor's `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest
+buffer limit, state-read memory admission and the read's deadline. A scan never changes guest state,
+never holds up the live guest, delivers no timeouts, and refuses `nervix_request_state_reset`. The
+scanned state reflects the branch's newest save in memory, which lags the live instance by at most
+the callback in progress. [State Inspection](./state-inspection.md) describes the unified table read.
+
+For `DELETE WASM PROCESSOR <processor> STATE <table> [WHERE ...] [CANCEL AFTER ...]` and
+`UPDATE WASM PROCESSOR <processor> STATE <table> SET ... [WHERE ...] [CANCEL AFTER ...]`, Nervix
+first checks that the named table is declared and accepts that change (refusing the statement with
+every declared table's allowed changes otherwise). On each selected branch, the change runs on the
+live instance between two callbacks as one uninterrupted sequence behind the node's data-path
+semaphore under the guest's `MAX FUEL`, `MAX MEMORY`, and `MAX TABLE ELEMENTS` limits: Nervix scans
+the table with `nervix_scan_state_table`, filters with the VM, evaluates and schema-checks `SET`
+assignments (for `UPDATE`), calls `nervix_delete_state_rows` or `nervix_update_state_rows`, saves
+the resulting state through `nervix_dump_state`, and publishes the save before reporting the branch's
+counts. No callback runs in between, no input is refused or dropped, and work parked on
+`REQUIRED WAIT` stays parked. A guest refusal (`Refused`) leaves the live instance healthy and its
+state unchanged, reporting `GUEST_REFUSED` for that branch. A guest trap or limit exhaustion is
+handled like a trap in any callback: the live instance is dropped so the next callback restores from
+the newest save, leaving the change unapplied, while other branches continue.
 
 ### Sensitivity Boundary
 
@@ -1139,6 +1175,18 @@ func nervixScanStateTable(ptr int32, size int32) int32 {
     // optional next_position into a StateScanReply in buffer, and returns its byte size.
     return -1
 }
+
+//export nervix_delete_state_rows
+func nervixDeleteStateRows(ptr int32, size int32) int32 {
+    // This sketch declares no changeable tables, so any delete request is refused.
+    return -1
+}
+
+//export nervix_update_state_rows
+func nervixUpdateStateRows(ptr int32, size int32) int32 {
+    // This sketch declares no changeable tables, so any update request is refused.
+    return -1
+}
 ```
 
 The Go guest uses bindings generated from `nervix_wasm.fbs`. FlatBuffers byte
@@ -1275,6 +1323,8 @@ another node reaches the session unchanged.
 | `state snapshot` | `nervix_dump_state`. Nervix keeps the state saved last. |
 | `state tables declaration` | `nervix_state_tables` on the scratch instance validated before commit, or a declaration that violates name, uniqueness, type or count bounds. |
 | `state table scan` | `nervix_scan_state_table` on the scratch instance a state inspection scans, or a scan reply or Arrow batch that violates the declared schema or position rules. Reported in `branch_failures` on the `StateTablePage` reply only. |
+| `state table delete` | `nervix_delete_state_rows` on the live instance between callbacks, or a `StateChangeReply` that cannot be decoded. Reported per branch on `StateChangeReport` (`GUEST_REFUSED`, `GUEST_TRAPPED`, `GUEST_LIMIT_EXCEEDED`, `GUEST_INVALID_REPLY`, `GUEST_FAILED`). |
+| `state table update` | `nervix_update_state_rows` on the live instance between callbacks, or a `StateChangeReply` that cannot be decoded. Reported per branch on `StateChangeReport`. |
 | `state authority check` | This node no longer holds the state: the branch's state generation or ownership moved on, so the guest is not asked to save, or not restored. |
 
 For example, the branch keyed by tenant `alpha` whose guest rejects its saved counters after an

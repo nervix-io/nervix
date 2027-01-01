@@ -17,10 +17,10 @@ use std::num::NonZeroUsize;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    BranchKeyFingerprint, FailedBranchChange, FailedBranchChanges, ModelKind, ModelName, NodeRef,
-    PartitionChangeOutcome, PartitionStateChange, StateAssignments, StateChangeCancellation,
-    StateChangeCounts, StateChangeFailure, StateChangeOperation, StateChangeReport, StateRowChange,
-    StateTable, StateTableTarget, Unit,
+    BranchKeyFingerprint, ChangedStateTable, FailedBranchChange, FailedBranchChanges, FieldName,
+    ModelKind, ModelName, NodeRef, PartitionChangeOutcome, PartitionStateChange, StateAssignments,
+    StateChangeCancellation, StateChangeCounts, StateChangeFailure, StateChangeOperation,
+    StateChangeReport, StateRowChange, StateTableTarget, Unit,
 };
 use strum::IntoEnumIterator as _;
 
@@ -64,17 +64,6 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// A graph node whose state tables a `DELETE`/`UPDATE` statement names in the current
-    /// [`Domain`](crate::Domain): in `Domain::Plexus` this excludes WASM processors until State
-    /// Tables 08 adds their change grammar; in `Domain::Vocabulary` it covers every stateful kind.
-    pub fn changeable_state_table_target(&mut self) -> StateTableTarget {
-        if self.entropy().flag() {
-            StateTableTarget::MaterializedRelay(self.name())
-        } else {
-            StateTableTarget::Processor(self.changeable_state_inspected_processor())
-        }
-    }
-
     pub fn state_change_operation(&mut self) -> StateChangeOperation {
         let operations = StateChangeOperation::iter().collect::<Vec<_>>();
         self.element_of(&operations)
@@ -97,9 +86,16 @@ impl Arbitrary<'_> {
     }
 
     /// A state table of `kind`.
-    pub fn changed_state_table(&mut self, kind: ModelKind) -> StateTable {
+    pub fn changed_state_table(&mut self, kind: ModelKind) -> ChangedStateTable {
+        if kind == ModelKind::WasmProcessor {
+            let mut name = self.name::<FieldName>();
+            if name.as_str().eq_ignore_ascii_case("header") {
+                name = FieldName::parse("entries").assured("entries is a valid field name");
+            }
+            return ChangedStateTable::Guest(name);
+        }
         let tables = kind.state_tables().collect::<Vec<_>>();
-        self.element_of(&tables)
+        ChangedStateTable::Builtin(self.element_of(&tables))
     }
 
     /// Counts that land on zero and the largest count as often as elsewhere.

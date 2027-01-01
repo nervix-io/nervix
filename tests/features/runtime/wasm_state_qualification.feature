@@ -539,7 +539,7 @@ Feature: WASM guest-state qualification across failures, stops and losses
     Then within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
       """
       state reset: READY, branch, generation 2
-      state reset reason: OPERATOR
+      state reset reason: GUEST
       state reset readiness: READY
       """
     When these Plexus commands are executed on the leader node

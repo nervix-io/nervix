@@ -190,7 +190,6 @@ pub(in crate::application) fn is_persistent_statement(statement: &Statement) -> 
                 | Statement::UncordonNode(_)
                 | Statement::DrainNode(_)
                 | Statement::Relocate(_)
-                | Statement::ResetWasmState(_)
                 | Statement::Backup(_)
         )
 }

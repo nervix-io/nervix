@@ -283,9 +283,10 @@ Continuations](../../../docs/src/state-inspection.md#continuations) describes. F
 about part of a branch key, fix the key's first fields, as [Filtering with WHERE and
 seeks](../../../docs/src/state-inspection.md#filtering-with-where-and-seeks) explains.
 For stateful processor tables (`keys`, `pending`, `left`/`right`, `rows`/`header`/`accumulators`,
-`header`/`state`), read [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows)
-and sibling inspection sections; all six non-WASM statements use `STATE <table> [WHERE <condition>]`
-and reject `FOR` clauses (only `SHOW WASM PROCESSOR` and `RESET WASM PROCESSOR` use `FOR`). A
+`header`/`state`, and `header`/guest-declared WASM tables), read
+[Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows) and sibling
+inspection sections; every `SHOW`, `DELETE`, and `UPDATE` state statement uses
+`STATE <table> [WHERE <condition>]` and rejects `FOR` clauses. A
 reorderer's `pending` table carries each row's key as `ordering_key.<field>` columns, and a
 correlator's `left` and `right` tables carry the key each record waits under as
 `correlation_key.<field>` columns, under the key schema's exact field names, beside the row's own
@@ -293,15 +294,20 @@ correlator's `left` and `right` tables carry the key each record waits under as
 the CLI chapter for one-shot JSON output; programs consume `CommandOutcome.state` directly.
 
 To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
-<condition>] [CANCEL AFTER <duration>];`, `DELETE RELAY <name> MATERIALIZED STATE record ...;`, or
+<condition>] [CANCEL AFTER <duration>];`, `DELETE RELAY <name> MATERIALIZED STATE record ...;`,
 `DELETE INFERENCER <name> STATE state ...;` (which clears each selected branch's carried record so
-its next accepted message starts from `INITIALIZE`). To correct a materialized relay's record or a
-stateful inferencer's carried record in place, use `UPDATE RELAY <name> MATERIALIZED STATE record
-SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];` or `UPDATE
+its next accepted message starts from `INITIALIZE`), or `DELETE WASM PROCESSOR <name> STATE <table>
+[WHERE <condition>] [CANCEL AFTER <duration>];` (on a guest-declared table with `allows_delete`).
+To correct a materialized relay's record, a stateful inferencer's carried record, or a guest-declared
+WASM state table (with `allows_update`) in place, use `UPDATE RELAY <name> MATERIALIZED STATE record
+SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`, `UPDATE
 INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER
-<duration>];`. Run the `SHOW` with the same condition first, because without `WHERE` the statement
-changes every row of every branch. No other state table accepts a change (`header` stays read-only,
-and stateless inferencers have no `state` table). Send the statement outside a transaction. Read
+<duration>];`, or `UPDATE WASM PROCESSOR <name> STATE <table> SET <field> = <expression>[, ...]
+[WHERE <condition>] [CANCEL AFTER <duration>];`. Run the `SHOW` with the same condition first,
+because without `WHERE` the statement changes every row of every branch. No other state table accepts
+a change (`header` stays read-only, stateless inferencers have no `state` table, and WASM tables are
+read-only by default unless declared with `allows_delete` or `allows_update`). Send the statement
+outside a transaction. Read
 [Processors → Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys),
 [Processors → Delete And Update Carried Inference State](../../../docs/src/processors.md#delete-and-update-carried-inference-state),
 [Relay → Delete Materialized Records](../../../docs/src/relay.md#delete-materialized-records),
@@ -545,7 +551,7 @@ Use `BEGIN; ... COMMIT;` when sending multiple queueable configuration statement
 belongs to one already-existing domain: `BEGIN` binds it to the selected domain and every queued
 statement must select that same domain. Transactions and commit progress are replicated and
 resumable, but their content is deliberately limited to that domain's model mutations, domain
-configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
+configuration/lifecycle, and `CREATE RESOURCE`. Keep
 `CREATE DOMAIN`, `CREATE USER`, `ALTER USER … SET PASSWORD`, `ALTER USER … DISABLE | ENABLE`, `DELETE USER`, other read-only statements, subscriptions, `USE`,
 `ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, `UPDATE ... STATE`, resource uploads,
 backups, restores, and node administration outside the transaction. Plan restore capacity for independently admitted archive
@@ -752,16 +758,16 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   There is no context-free engine clock. Guest initialization, input, timeout, flush, and state
   lifecycle operations each use the snapshot selected for that operation; guest timeout delays are
   logical, while Wasmtime fuel and epoch yielding are physical safety controls.
-- Do not simulate a targeted WASM guest-state reset with `ALTER`, resource rebinding, or a
-  stop/start cycle. A coordinated reset is a control-plane state-lifetime operation with an explicit
-  unparametrized, branch, or all-branches target and a stable execution reference. Its one
-  public statement is `RESET WASM PROCESSOR ... STATE`, described below, and the
-  `ON REJECTED STATE RESET` policy triggers it for one refused branch lifetime; do not invent any
-  other reset syntax. Guest code reaches the same operation for its own branch through the SDK's
-  `request_state_reset` or the raw `nervix_request_state_reset` import, which discards that
-  callback's uncommitted output and input and never re-enters the guest. `REBIND RESOURCE` does
-  start a fresh lifetime for every branch of each WASM processor it moves, but only as the
-  consequence of changing the module, and it cannot select a branch.
+- Do not simulate a targeted WASM guest-state change with `ALTER`, resource rebinding, or a
+  stop/start cycle, and never emit `RESET WASM PROCESSOR ... STATE` (that statement was removed).
+  Operators remove or update guest rows with `DELETE` or `UPDATE WASM PROCESSOR <processor> STATE
+  <table> [SET ...] [WHERE ...] [CANCEL AFTER ...]`, which runs through the guest's own change
+  exports between callbacks without refusing input or discarding `REQUIRED WAIT` work. Coordinated
+  single-branch resets exist only for internal triggers: `ON REJECTED STATE RESET` for one refused
+  branch lifetime, and guest code calling `request_state_reset` / `nervix_request_state_reset`,
+  which discards that callback's uncommitted output and input and never re-enters the guest.
+  `REBIND RESOURCE` starts a fresh lifetime for every branch of each WASM processor it moves, but
+  only as the consequence of changing the module, and it cannot select a branch.
 - Declare exact schema types and nullability. Use explicit conversions; never invent implicit
   casts between wire, internal, branch, processor, lookup, state, and emitter values.
 - Before mapping database or Iceberg `VALUES`, read `Emitters` → `Values a store does not hold`:
@@ -1447,23 +1453,21 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   fuel, memory, storage, replication, or authority failure; the policy discards state for none of
   those under either value. Only an owner loss whose forced recovery cannot prepare the new owner
   recreates guest state without the guest's verdict.
-- To intentionally replace an existing WASM processor's guest state, use
-  `RESET WASM PROCESSOR <processor> STATE FOR UNPARAMETRIZED|ALL BRANCHES|BRANCH KEY { <field> = <literal>, ... };`.
-  It acts on the session's active domain, so `USE` that domain first.
-  Choose the explicit scope that matches its parametrizer, and supply every branch-key field
-  with an exact typed literal for one selected branch. The processor must be running and the
-  selected branch must already exist. This command loses the selected computation state; a fresh
-  command reference is a new reset, while retrying the same reference returns its original outcome.
-  Keep that reference when publication loses leadership while the reset is applying;
-  `Command Completion` defines recovery and retained failures.
-  See the reset section in `Runtime Nodes` and `Command Completion` before suggesting it.
-- To inspect WASM guest-state progress, use
-  `SHOW WASM PROCESSOR <processor> STATE [FOR ...] [LIMIT <n> [AFTER '<continuation>']] [FORMAT TEXT|JSONL];`.
-  Read each unit's reset phase, generation and readiness. For every selected branch, read the
-  revision of the guest's newest save in the owner's memory, the one on the owner's disk, the one
-  each replica holds, and the guest's description of its newest save, whose values are always
-  withheld; follow a returned continuation with `AFTER` to page the rest. Copies that trail the
-  published revision hold no message up. `DESCRIBE WASM PROCESSOR <processor>;` prints only the
+- To remove or update rows of a WASM processor's guest-declared state table without refusing or
+  losing messages, use
+  `DELETE WASM PROCESSOR <processor> STATE <table> [WHERE <condition>] [CANCEL AFTER <duration>];`
+  or
+  `UPDATE WASM PROCESSOR <processor> STATE <table> SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
+  outside a transaction. The table must be declared with `allows_delete` or `allows_update`; a
+  read-only table refuses the statement with every guest table's allowed changes before anything
+  runs. Do not emit `RESET WASM PROCESSOR ... STATE` (removed).
+- To inspect WASM guest-state progress or guest-declared tables, use
+  `SHOW WASM PROCESSOR <processor> STATE <table> [WHERE <condition>] [LIMIT <n> [AFTER '<continuation>']] [FORMAT TEXT|JSON];`
+  (`<table>` is `header` or any table declared by `nervix_state_tables`).
+  For `header`, read each branch's generation, published/persisted/replicated revisions, save
+  status, and recovery fields; for guest-declared tables, read the typed rows and any per-branch
+  `branch_failures`; follow a returned continuation with `AFTER` to page the rest. Copies that trail
+  the published revision hold no message up. `DESCRIBE WASM PROCESSOR <processor>;` prints only the
   binding and each unit's summary of those counts and revisions. See `Runtime Nodes` and
   `WASM Processor Guests` for the meaning of each revision.
 - Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's

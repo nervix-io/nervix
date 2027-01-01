@@ -43,15 +43,16 @@
 use std::{sync::Arc, time::Duration};
 
 use arrow_array::{
-    Array, ArrayRef, DurationNanosecondArray, Int32Array, Int64Array, StringArray, UInt64Array,
+    Array, ArrayRef, DurationNanosecondArray, Int32Array, Int64Array, RecordBatch, StringArray,
+    UInt64Array,
 };
 use arrow_schema::ArrowError;
 use error_stack::{Report, Result};
 use nervix_wasm_sdk::{
     AckSidecar, AckTokenSet, BranchContext, GuestContext, GuestError, InputBatch, MessageErrorSet,
     NackSet, OutputColumnRef, OutputEnvelope, OutputRow, Processor, ProcessorField,
-    ProcessorSchema, ProcessorType, StateResetRequestAnswer, StateScanBatch, StateTableSpec,
-    TimeoutHandle,
+    ProcessorSchema, ProcessorType, StateChangeOutcome, StateResetRequestAnswer, StateScanBatch,
+    StateTableSpec, TimeoutHandle,
 };
 
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -64,6 +65,17 @@ const HOLD_VALUE: i32 = -600;
 const RELEASE_HELD_VALUE: i32 = -601;
 /// The first value of a batch that marks this branch to trap when its `entries` table is scanned.
 const TRAP_ON_SCAN_VALUE: i32 = -700;
+/// The first value of a batch that marks this branch to dirty memory and trap during a state
+/// table change (`DELETE` or `UPDATE`), proving the host drops the live instance and restores from
+/// the newest save.
+const TRAP_ON_CHANGE_VALUE: i32 = -701;
+/// The first value of a batch that marks this branch to refuse a state table change (`DELETE` or
+/// `UPDATE`), leaving branch state unchanged without latching error state.
+const REFUSE_ON_CHANGE_VALUE: i32 = -702;
+/// Optional destination field reporting how many rows the `entries` state table currently holds.
+const ENTRIES_COUNT_FIELD: &str = "entries_count";
+/// Optional destination field reporting the sum of `value` across rows in `entries`.
+const ENTRIES_SUM_FIELD: &str = "entries_sum";
 /// The input field whose lengths of time the guest totals.
 const WAIT_FIELD: &str = "wait";
 /// The destination field that receives the running total of the waits.
@@ -103,6 +115,10 @@ struct EvenRowFilter {
     /// Set by sentinel `-700` so a scratch-instance scan of `entries` traps while live processing
     /// continues unaffected.
     trap_on_scan: bool,
+    /// Set by sentinel `-701` so a state-table change traps after dirtying in-memory `entries`.
+    trap_on_change: bool,
+    /// Set by sentinel `-702` so a state-table change returns a typed refusal.
+    refuse_on_change: bool,
     /// Batches this instance has received, which drives the every-second-batch flush.
     processed_batches: u64,
     /// The accepted batch whose keep or drop decisions are not emitted yet.
@@ -142,11 +158,13 @@ enum SummaryReports {
 }
 
 /// The rows an envelope emits: each one's `value`, the total wait after it when the branch totals
-/// its waits, and the total a summary row reports.
+/// its waits, the total a summary row reports, and optional `entries` table aggregates.
 struct SelectedRows {
     values: Vec<i32>,
     total_waits: Option<Vec<i64>>,
     totals: Vec<i64>,
+    entries_count: u64,
+    entries_sum: i64,
 }
 
 impl SelectedRows {
@@ -157,6 +175,8 @@ impl SelectedRows {
             values: Vec::new(),
             total_waits: Some(Vec::new()),
             totals: Vec::new(),
+            entries_count: 0,
+            entries_sum: 0,
         }
     }
 }
@@ -178,6 +198,7 @@ impl EvenRowFilter {
             ctx.branch().input_schema(),
             ctx.branch().output_schemas(),
             &pending,
+            &self.entries,
         )?;
         ctx.emit(output)
     }
@@ -253,6 +274,8 @@ impl EvenRowFilter {
             values: Vec::new(),
             total_waits: None,
             totals: vec![total],
+            entries_count: 0,
+            entries_sum: 0,
         };
         let output = routed_output(
             ctx.branch().input_schema(),
@@ -276,6 +299,8 @@ impl EvenRowFilter {
             values: Vec::new(),
             total_waits: None,
             totals: Vec::new(),
+            entries_count: 0,
+            entries_sum: 0,
         };
         let mut rows = Vec::new();
         for input in &held {
@@ -336,6 +361,8 @@ impl Processor for EvenRowFilter {
             total_wait,
             entries: Vec::new(),
             trap_on_scan: false,
+            trap_on_change: false,
+            refuse_on_change: false,
             processed_batches: 0,
             pending: None,
             held: Vec::new(),
@@ -407,6 +434,12 @@ impl Processor for EvenRowFilter {
             Some(TRAP_ON_SCAN_VALUE) => {
                 self.trap_on_scan = true;
             }
+            Some(TRAP_ON_CHANGE_VALUE) => {
+                self.trap_on_change = true;
+            }
+            Some(REFUSE_ON_CHANGE_VALUE) => {
+                self.refuse_on_change = true;
+            }
             _ => {}
         }
         self.flush_pending(ctx)?;
@@ -431,6 +464,8 @@ impl Processor for EvenRowFilter {
         });
         if self.unserializable_by.is_some()
             || self.trap_on_scan
+            || self.trap_on_change
+            || self.refuse_on_change
             || self.processed_batches.is_multiple_of(FLUSH_EVERY_BATCHES)
         {
             return self.flush_pending(ctx);
@@ -473,7 +508,11 @@ impl Processor for EvenRowFilter {
         } else {
             self.total_wait
         };
-        if self.entries.is_empty() && !self.trap_on_scan {
+        if self.entries.is_empty()
+            && !self.trap_on_scan
+            && !self.trap_on_change
+            && !self.refuse_on_change
+        {
             if let Some(total) = second_slot {
                 state.extend_from_slice(&total.to_le_bytes());
             }
@@ -487,6 +526,12 @@ impl Processor for EvenRowFilter {
         }
         if self.trap_on_scan {
             flags |= 2;
+        }
+        if self.trap_on_change {
+            flags |= 4;
+        }
+        if self.refuse_on_change {
+            flags |= 8;
         }
         state.push(flags);
         let count = u32::try_from(self.entries.len())
@@ -509,70 +554,87 @@ impl Processor for EvenRowFilter {
     }
 
     fn restore(branch: &BranchContext, state: &[u8]) -> Result<Self, GuestError> {
-        let (ordinal, saved_total_wait, entries, trap_on_scan) = match state.len() {
-            8 => (state, None, Vec::new(), false),
-            16 => {
-                let (ordinal, total) = state.split_at(8);
-                let total = <[u8; 8]>::try_from(total)
-                    .expect("the second half of sixteen bytes is eight bytes");
-                (ordinal, Some(i64::from_le_bytes(total)), Vec::new(), false)
-            }
-            len if len >= 25 && &state[16..20] == EXTENDED_STATE_MAGIC => {
-                let ordinal = &state[0..8];
-                let second = <[u8; 8]>::try_from(&state[8..16])
-                    .expect("bytes 8..16 are eight bytes");
-                let flags = state[20];
-                let saved_total = if flags & 1 != 0 {
-                    Some(i64::from_le_bytes(second))
-                } else {
-                    None
-                };
-                let trap_on_scan = flags & 2 != 0;
-                let count = u32::from_le_bytes(
-                    <[u8; 4]>::try_from(&state[21..25]).expect("bytes 21..25 are four bytes"),
-                ) as usize;
-                let mut cursor = &state[25..];
-                let mut entries = Vec::with_capacity(count.min(1024));
-                for _ in 0..count {
-                    if cursor.len() < 16 {
-                        return Err(GuestError::failed(SAVED_STATE_REJECTION));
-                    }
-                    let entry_id = u64::from_le_bytes(
-                        <[u8; 8]>::try_from(&cursor[0..8]).expect("8 bytes for entry_id"),
-                    );
-                    let value = i32::from_le_bytes(
-                        <[u8; 4]>::try_from(&cursor[8..12]).expect("4 bytes for value"),
-                    );
-                    let secret_len = u32::from_le_bytes(
-                        <[u8; 4]>::try_from(&cursor[12..16]).expect("4 bytes for secret_len"),
-                    );
-                    cursor = &cursor[16..];
-                    let secret_tag = if secret_len == u32::MAX {
-                        None
+        let (ordinal, saved_total_wait, entries, trap_on_scan, trap_on_change, refuse_on_change) =
+            match state.len() {
+                8 => (state, None, Vec::new(), false, false, false),
+                16 => {
+                    let (ordinal, total) = state.split_at(8);
+                    let total = <[u8; 8]>::try_from(total)
+                        .expect("the second half of sixteen bytes is eight bytes");
+                    (
+                        ordinal,
+                        Some(i64::from_le_bytes(total)),
+                        Vec::new(),
+                        false,
+                        false,
+                        false,
+                    )
+                }
+                len if len >= 25 && &state[16..20] == EXTENDED_STATE_MAGIC => {
+                    let ordinal = &state[0..8];
+                    let second = <[u8; 8]>::try_from(&state[8..16])
+                        .expect("bytes 8..16 are eight bytes");
+                    let flags = state[20];
+                    let saved_total = if flags & 1 != 0 {
+                        Some(i64::from_le_bytes(second))
                     } else {
-                        let len = secret_len as usize;
-                        if cursor.len() < len {
+                        None
+                    };
+                    let trap_on_scan = flags & 2 != 0;
+                    let trap_on_change = flags & 4 != 0;
+                    let refuse_on_change = flags & 8 != 0;
+                    let count = u32::from_le_bytes(
+                        <[u8; 4]>::try_from(&state[21..25]).expect("bytes 21..25 are four bytes"),
+                    ) as usize;
+                    let mut cursor = &state[25..];
+                    let mut entries = Vec::with_capacity(count.min(1024));
+                    for _ in 0..count {
+                        if cursor.len() < 16 {
                             return Err(GuestError::failed(SAVED_STATE_REJECTION));
                         }
-                        let secret = std::str::from_utf8(&cursor[..len])
-                            .map_err(|_| GuestError::failed(SAVED_STATE_REJECTION))?
-                            .to_string();
-                        cursor = &cursor[len..];
-                        Some(secret)
-                    };
-                    entries.push(StateEntry {
-                        entry_id,
-                        value,
-                        secret_tag,
-                    });
+                        let entry_id = u64::from_le_bytes(
+                            <[u8; 8]>::try_from(&cursor[0..8]).expect("8 bytes for entry_id"),
+                        );
+                        let value = i32::from_le_bytes(
+                            <[u8; 4]>::try_from(&cursor[8..12]).expect("4 bytes for value"),
+                        );
+                        let secret_len = u32::from_le_bytes(
+                            <[u8; 4]>::try_from(&cursor[12..16]).expect("4 bytes for secret_len"),
+                        );
+                        cursor = &cursor[16..];
+                        let secret_tag = if secret_len == u32::MAX {
+                            None
+                        } else {
+                            let len = secret_len as usize;
+                            if cursor.len() < len {
+                                return Err(GuestError::failed(SAVED_STATE_REJECTION));
+                            }
+                            let secret = std::str::from_utf8(&cursor[..len])
+                                .map_err(|_| GuestError::failed(SAVED_STATE_REJECTION))?
+                                .to_string();
+                            cursor = &cursor[len..];
+                            Some(secret)
+                        };
+                        entries.push(StateEntry {
+                            entry_id,
+                            value,
+                            secret_tag,
+                        });
+                    }
+                    if !cursor.is_empty() {
+                        return Err(GuestError::failed(SAVED_STATE_REJECTION));
+                    }
+                    (
+                        ordinal,
+                        saved_total,
+                        entries,
+                        trap_on_scan,
+                        trap_on_change,
+                        refuse_on_change,
+                    )
                 }
-                if !cursor.is_empty() {
-                    return Err(GuestError::failed(SAVED_STATE_REJECTION));
-                }
-                (ordinal, saved_total, entries, trap_on_scan)
-            }
-            _ => return Err(GuestError::failed(SAVED_STATE_REJECTION)),
-        };
+                _ => return Err(GuestError::failed(SAVED_STATE_REJECTION)),
+            };
         let processed_rows = <[u8; 8]>::try_from(ordinal)
             .expect("the row ordinal is the first eight bytes of the saved state");
         // The second eight bytes are a summarizing branch's total amount, and otherwise the total
@@ -590,6 +652,8 @@ impl Processor for EvenRowFilter {
             total_wait,
             entries,
             trap_on_scan,
+            trap_on_change,
+            refuse_on_change,
             processed_batches: 0,
             pending: None,
             held: Vec::new(),
@@ -602,7 +666,9 @@ impl Processor for EvenRowFilter {
         vec![
             StateTableSpec::read_only("progress", progress_table_fields()),
             StateTableSpec::read_only("waits", waits_table_fields()),
-            StateTableSpec::read_only("entries", entries_table_fields()),
+            StateTableSpec::read_only("entries", entries_table_fields())
+                .allow_delete()
+                .allow_update(),
         ]
     }
 
@@ -693,6 +759,147 @@ impl Processor for EvenRowFilter {
                 table: table.to_string(),
             })),
         }
+    }
+
+    fn delete_state_rows(
+        &mut self,
+        table: &str,
+        rows: &[RecordBatch],
+    ) -> Result<StateChangeOutcome, GuestError> {
+        if table != "entries" {
+            return Ok(StateChangeOutcome::Refused(format!(
+                "state table '{table}' does not accept DELETE"
+            )));
+        }
+        if self.refuse_on_change {
+            return Ok(StateChangeOutcome::Refused(
+                "branch refused DELETE on entries".to_string(),
+            ));
+        }
+        if self.trap_on_change {
+            // Dirty in-memory state right before trapping so tests verify the host drops the
+            // trapped live instance and restores the branch from its newest save.
+            self.entries.clear();
+            #[cfg(target_arch = "wasm32")]
+            {
+                core::arch::wasm32::unreachable();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return Err(GuestError::failed(
+                    "guest trapped during state table delete",
+                ));
+            }
+        }
+        let mut to_remove = Vec::new();
+        for batch in rows {
+            let entry_ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| {
+                    Report::new(GuestError::ArrowIpc(ArrowError::SchemaError(
+                        "entries column 0 is not a U64 entry_id column".to_string(),
+                    )))
+                })?;
+            for row in 0..entry_ids.len() {
+                if entry_ids.is_valid(row) {
+                    to_remove.push(entry_ids.value(row));
+                }
+            }
+        }
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| !to_remove.contains(&entry.entry_id));
+        let deleted = u64::try_from(before.saturating_sub(self.entries.len()))
+            .expect("deleted entry count fits u64");
+        Ok(StateChangeOutcome::Changed(deleted))
+    }
+
+    fn update_state_rows(
+        &mut self,
+        table: &str,
+        current_rows: &[RecordBatch],
+        new_rows: &[RecordBatch],
+    ) -> Result<StateChangeOutcome, GuestError> {
+        if table != "entries" {
+            return Ok(StateChangeOutcome::Refused(format!(
+                "state table '{table}' does not accept UPDATE"
+            )));
+        }
+        if self.refuse_on_change {
+            return Ok(StateChangeOutcome::Refused(
+                "branch refused UPDATE on entries".to_string(),
+            ));
+        }
+        if self.trap_on_change {
+            self.entries.clear();
+            #[cfg(target_arch = "wasm32")]
+            {
+                core::arch::wasm32::unreachable();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return Err(GuestError::failed(
+                    "guest trapped during state table update",
+                ));
+            }
+        }
+        let mut updated = 0_u64;
+        for (current_batch, new_batch) in current_rows.iter().zip(new_rows.iter()) {
+            let current_ids = current_batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| {
+                    Report::new(GuestError::ArrowIpc(ArrowError::SchemaError(
+                        "current entries column 0 is not a U64 entry_id column".to_string(),
+                    )))
+                })?;
+            let new_ids = new_batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| {
+                    Report::new(GuestError::ArrowIpc(ArrowError::SchemaError(
+                        "new entries column 0 is not a U64 entry_id column".to_string(),
+                    )))
+                })?;
+            let new_values = new_batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| {
+                    Report::new(GuestError::ArrowIpc(ArrowError::SchemaError(
+                        "new entries column 1 is not an I32 value column".to_string(),
+                    )))
+                })?;
+            let new_tags = new_batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    Report::new(GuestError::ArrowIpc(ArrowError::SchemaError(
+                        "new entries column 2 is not a STRING secret_tag column".to_string(),
+                    )))
+                })?;
+            for row in 0..current_batch.num_rows().min(new_batch.num_rows()) {
+                let target_id = current_ids.value(row);
+                if let Some(entry) = self
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.entry_id == target_id)
+                {
+                    entry.entry_id = new_ids.value(row);
+                    entry.value = new_values.value(row);
+                    entry.secret_tag = new_tags
+                        .is_valid(row)
+                        .then(|| new_tags.value(row).to_string());
+                    updated = updated.saturating_add(1);
+                }
+            }
+        }
+        Ok(StateChangeOutcome::Changed(updated))
     }
 }
 
@@ -940,16 +1147,23 @@ fn filter_even_rows(
     input_schema: &ProcessorSchema,
     output_schemas: &[ProcessorSchema],
     pending: &PendingBatch,
+    entries: &[StateEntry],
 ) -> Result<OutputEnvelope, GuestError> {
     if output_schemas.is_empty() {
         return Err(Report::new(GuestError::NotInitialized));
     }
     let acks = pending.input.acks();
     let wait_column = wait_column_index(input_schema);
+    let entries_count = u64::try_from(entries.len()).expect("entry count fits u64");
+    let entries_sum = entries
+        .iter()
+        .fold(0_i64, |acc, entry| acc.saturating_add(i64::from(entry.value)));
     let mut selected = SelectedRows {
         values: Vec::new(),
         total_waits: pending.start_total_wait.map(|_| Vec::new()),
         totals: Vec::new(),
+        entries_count,
+        entries_sum,
     };
     let mut running_total_wait = pending.start_total_wait;
     let mut selected_rows = Vec::new();
@@ -1163,6 +1377,14 @@ fn generated_column(
             if field.name == TOTAL_FIELD || field.name == PERIOD_TOTAL_FIELD =>
         {
             Ok(Arc::new(Int64Array::from(selected.totals.clone())))
+        }
+        (ProcessorType::U64, _) if field.name == ENTRIES_COUNT_FIELD => {
+            let counts = vec![selected.entries_count; selected.values.len()];
+            Ok(Arc::new(UInt64Array::from(counts)))
+        }
+        (ProcessorType::I64, _) if field.name == ENTRIES_SUM_FIELD => {
+            let sums = vec![selected.entries_sum; selected.values.len()];
+            Ok(Arc::new(Int64Array::from(sums)))
         }
         _ => Err(GuestError::failed(format!(
             "no generated value source for required field '{}'",

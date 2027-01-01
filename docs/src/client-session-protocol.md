@@ -984,7 +984,7 @@ alteration, and removal (including corridor and domain-wide placement rules), `R
 `CREATE DOMAIN`, `CREATE USER`,
 `CREATE RESOURCE`, `START`, `STOP`, `CANCEL`, `ENFORCE`, `DROP NODE`, `CORDON NODE`,
 `UNCORDON NODE`, `DRAIN NODE`,
-`RELOCATE`, `RESET WASM PROCESSOR ... STATE`, `ALTER CLUSTER SET`, `ACTIVATE LICENSE`,
+`RELOCATE`, `ALTER CLUSTER SET`, `ACTIVATE LICENSE`,
 `RELEASE LICENSE`, `ROTATE LICENSE CLUSTER KEY`, `ROTATE CONTINUATION SECRET`, and `BACKUP`. So is
 every transaction request: a request that begins, commits, or reverts a transaction, one sent while
 the session is bound to a transaction, and one that carries an expected transaction position. An

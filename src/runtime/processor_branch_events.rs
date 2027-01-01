@@ -730,9 +730,10 @@ impl BranchCommands {
         let boundary = self.boundary(node.as_deref_mut(), now);
         {
             let changed = node.as_deref_mut();
+            let branch_ref = &mut *branch;
             let change = std::pin::pin!(async move {
                 if let Some(node) = changed {
-                    node.change_state(now, *change).await;
+                    node.change_state(branch_ref, now, *change).await;
                 }
             });
             // A drop that throws the change away also takes the state it changed, and the loop's

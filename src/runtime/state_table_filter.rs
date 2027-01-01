@@ -541,6 +541,27 @@ where
     Ok(columns)
 }
 
+/// Builds the `branch.` column of each of `fields` for `row_count` rows belonging to one `branch`.
+pub(in crate::runtime) fn project_single_branch_columns(
+    fields: &[SchemaField],
+    branch: Option<&BranchKey>,
+    row_count: usize,
+) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError> {
+    let mut columns = Vec::with_capacity(fields.len());
+    for field in fields {
+        let arrow_field = field.arrow_field();
+        let value = branch.and_then(|key| key.field_value(field.name.as_str()));
+        let column = runtime_values_input_column(
+            std::iter::repeat_n(value, row_count),
+            row_count,
+            &arrow_field,
+        )
+        .change_context(StateTableFilterError::Projection)?;
+        columns.push(column);
+    }
+    Ok(columns)
+}
+
 /// Projects `columns` of a materialized relay's `record` table from its `rows`: the record's
 /// `payload_columns` fields, then the low and the high watermark of its ingestion.
 pub(super) fn project_record_columns(

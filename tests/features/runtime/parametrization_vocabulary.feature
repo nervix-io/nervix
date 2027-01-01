@@ -154,9 +154,9 @@ Feature: The parametrization vocabulary on one revision
       SHOW DEDUPLICATOR unique_sequences STATE keys WHERE branch.tenant = 'eta' FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 1 branches
-    When these Plexus commands are executed through the client on the leader node
+    When WASM processor "counting_guest" state is reset for branch
       """
-      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'beta' };
+      {"tenant":"beta"}
       """
     Then within "30s" SHOW WASM PROCESSOR "counting_guest" STATE header on the leader node contains
       """

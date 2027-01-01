@@ -5,7 +5,7 @@
 //! - **Depends on.** The production view and the vocabulary's test generators.
 //! - **Must not know.** Any host language, or how a report travels.
 
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{BranchKeyFingerprint, FailedBranchChanges, NodeRef, StateChangeCounts, Unit};
 
@@ -32,6 +32,15 @@ fn failure(failure: StateChangeFailure) -> nervix_models::StateChangeFailure {
         StateChangeFailure::Interrupted => nervix_models::StateChangeFailure::Interrupted,
         StateChangeFailure::Refused => nervix_models::StateChangeFailure::Refused,
         StateChangeFailure::AssignmentFailed => nervix_models::StateChangeFailure::AssignmentFailed,
+        StateChangeFailure::GuestRefused => nervix_models::StateChangeFailure::GuestRefused,
+        StateChangeFailure::GuestTrapped => nervix_models::StateChangeFailure::GuestTrapped,
+        StateChangeFailure::GuestLimitExceeded => {
+            nervix_models::StateChangeFailure::GuestLimitExceeded
+        }
+        StateChangeFailure::GuestInvalidReply => {
+            nervix_models::StateChangeFailure::GuestInvalidReply
+        }
+        StateChangeFailure::GuestFailed => nervix_models::StateChangeFailure::GuestFailed,
     }
 }
 
@@ -48,10 +57,19 @@ fn rebuilt(report: &StateChangeReport) -> nervix_models::StateChangeReport {
         model_kind(report.entity_kind()),
         model_name(report.entity()),
     );
-    let table = target
-        .kind
-        .state_table(report.table())
-        .assured("a view names a table of its graph node's kind");
+    let table = if target.kind == nervix_models::ModelKind::WasmProcessor {
+        nervix_models::ChangedStateTable::Guest(
+            nervix_models::FieldName::parse(report.table())
+                .assured("a WASM guest table view names a valid identifier"),
+        )
+    } else {
+        nervix_models::ChangedStateTable::Builtin(
+            target
+                .kind
+                .state_table(report.table())
+                .assured("a view names a table of its graph node's kind"),
+        )
+    };
     let operation = match report.operation() {
         StateChangeOperation::Delete => nervix_models::StateChangeOperation::Delete,
         StateChangeOperation::Update => nervix_models::StateChangeOperation::Update,

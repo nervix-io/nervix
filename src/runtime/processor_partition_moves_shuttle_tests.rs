@@ -761,8 +761,9 @@ fn a_claimed_branchs_build_racing_a_reset() {
                 .assured("the unit receives until the claimed key's input ran");
         });
         let (phases, mut reset) = mpsc::channel(1);
+        let scope = WasmStateResetScope::Branch(key.fingerprint());
         nervix_primitives::task::spawn(async move {
-            for replaced in [Some(WasmStateResetScope::AllBranches), None] {
+            for replaced in [Some(scope), None] {
                 phases
                     .send(replaced)
                     .await
@@ -955,7 +956,7 @@ impl HoldingUnit {
             Arc::new(ProcessorBranchSlot::Changing { claimed_copy: None }),
         );
         self.moves
-            .follow_reset(Some(WasmStateResetScope::AllBranches));
+            .follow_reset(Some(WasmStateResetScope::Branch(key.fingerprint())));
     }
 
     /// Ends the reset of `key`. The model leaves out how the unit stops the fresh branch then: it

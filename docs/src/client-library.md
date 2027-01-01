@@ -1090,11 +1090,11 @@ message names why nothing was read.
 every published version with its entries under their exact paths, and the models bound to each
 version.
 
-`SHOW WASM PROCESSOR <name> STATE` is typed through the same state envelope as every
-`SHOW ... STATE` read (see [Typed State Reads](#typed-state-reads)). `RESET WASM PROCESSOR ...
-STATE` is an ordinary command: its success arrives only once the new lifetime is usable, and a retry the client makes
-after an uncertain outcome reuses the same `execution_reference`, so it recovers the original
-reset's outcome rather than starting another. See
+`SHOW WASM PROCESSOR <name> STATE <table>` is typed through the same state envelope as every
+`SHOW ... STATE` read (see [Typed State Reads](#typed-state-reads)). `DELETE` and
+`UPDATE WASM PROCESSOR <name> STATE <table>` return the same typed `StateChangeReport` as every
+other state-change statement, including per-branch guest outcomes (`GUEST_REFUSED`,
+`GUEST_TRAPPED`, `GUEST_LIMIT_EXCEEDED`, `GUEST_INVALID_REPLY`, `GUEST_FAILED`). See
 [WASM State And Recovery](./wasm-state.md#observability).
 
 `Client::inspect_transaction(target, operation)` also returns the typed `InspectionOutcome` from

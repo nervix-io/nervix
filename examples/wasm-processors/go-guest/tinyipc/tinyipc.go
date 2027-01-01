@@ -186,6 +186,22 @@ func (stream Stream) FirstInt32Value() (int32, bool) {
 	return 0, false
 }
 
+func (stream Stream) FirstUint64Value() (uint64, bool) {
+	if stream.ValueWidth != 8 {
+		return 0, false
+	}
+	for i := 0; i < len(stream.Batches); i++ {
+		if len(stream.Batches[i].Rows) == 0 {
+			continue
+		}
+		row := stream.Batches[i].Rows[0]
+		if row.Valid {
+			return readUint64(row.Data), true
+		}
+	}
+	return 0, false
+}
+
 func (stream Stream) EncodeBatches(batches []Batch) ([]byte, bool) {
 	if len(stream.SchemaMetadata) == 0 {
 		return nil, false
@@ -396,11 +412,13 @@ func schemaFirstIntegerType(data []byte, schemaPos int) (arrow.DataType, bool) {
 		return nil, false
 	}
 	bitWidth := readInt32(data[bitWidthOffset:])
-	signedOffset, ok := tableFieldOffset(data, intPos, 6)
-	if !ok || signedOffset >= len(data) {
-		return nil, false
+	signed := false
+	if signedOffset, ok := tableFieldOffset(data, intPos, 6); ok {
+		if signedOffset >= len(data) {
+			return nil, false
+		}
+		signed = data[signedOffset] != 0
 	}
-	signed := data[signedOffset] != 0
 	switch bitWidth {
 	case 8:
 		if signed {
@@ -681,15 +699,19 @@ func readInt32(data []byte) int32 {
 	return int32(readUint32(data))
 }
 
-func readInt64(data []byte) int64 {
-	return int64(uint64(data[0]) |
+func readUint64(data []byte) uint64 {
+	return uint64(data[0]) |
 		uint64(data[1])<<8 |
 		uint64(data[2])<<16 |
 		uint64(data[3])<<24 |
 		uint64(data[4])<<32 |
 		uint64(data[5])<<40 |
 		uint64(data[6])<<48 |
-		uint64(data[7])<<56)
+		uint64(data[7])<<56
+}
+
+func readInt64(data []byte) int64 {
+	return int64(readUint64(data))
 }
 
 func readInt16(data []byte) int16 {

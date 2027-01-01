@@ -8,7 +8,7 @@
 #
 #   counted   eight rounds, each settled before the next, so the state of every branch was saved at
 #             least eight times and the copy followed
-#   reset     RESET WASM PROCESSOR ... STATE of one branch of each source, whose count starts again
+#   reset     guest-requested reset of one branch of each source, whose count starts again
 #   fresh     a round small enough that a reset branch was saved less often than the state it replaced
 #   loss      SIGKILL of the server that runs the graph; the server with the copy takes the graph over
 #   promoted  a round while the lost server is down
@@ -42,14 +42,31 @@ reset_owner_loss_promoted() {
     [[ "$(replica_loss_placement_value "${file}" owner)" == "${owner}" ]]
 }
 
-# Resets the state of every branch the run resets, one command for each.
+# True once SHOW WASM PROCESSOR reports generation >= 2 for BRANCH. FILE keeps the answer.
+reset_owner_loss_branch_generation_advanced() {
+    local branch="$1"
+    local file="$2"
+    replica_loss_cli "SHOW WASM PROCESSOR replica_loss_counter STATE header WHERE branch.branch_name = '${branch}' AND state.generation >= 2 FORMAT JSON;" \
+        >"${file}" 2>&1 || return 1
+    jq -e '.outcome == "table" and (.rows // 0) >= 1' "${file}" >/dev/null 2>&1
+}
+
+# Triggers a guest-requested reset of every branch the run resets via the unledgered trigger topic
+# and waits for each branch's state generation to advance.
 reset_owner_loss_reset() {
     local case_dir="$1"
     local branch
     for branch in "${reset_owner_loss_branches[@]}"; do
-        replica_loss_cli "RESET WASM PROCESSOR replica_loss_counter STATE FOR BRANCH KEY { branch_name = '${branch}' };" \
-            >"${case_dir}/reset-${branch}.txt" 2>&1 \
-            || replica_loss_fail product "the reset of ${branch} was refused; see wasm-reset-owner-loss/reset-${branch}.txt"
+        local file="${artifact_dir}/fixtures/${scenario}-reset-${branch}.ndjson"
+        jq -nc --arg run_id "${run_id}" --arg branch "${branch}" \
+            '{event_id: ($run_id + "-guest-reset-" + $branch), branch_name: $branch, sequence: -1, branch_index: 0, dedup_key: ("reset-" + $branch), content: "__guest_reset__"}' \
+            >"${file}"
+        burst_load_produce "${scenario}-reset-trigger" chaos_replica_loss_reset_input "${file}" \
+            >"${case_dir}/reset-produce-${branch}.log" 2>&1 \
+            || replica_loss_fail controller "could not produce guest reset trigger for ${branch}"
+        wait_for "guest-requested reset of ${branch} to advance generation" 60 \
+            reset_owner_loss_branch_generation_advanced "${branch}" "${case_dir}/reset-${branch}.txt" \
+            || replica_loss_fail product "the guest-requested reset of ${branch} did not advance generation; see wasm-reset-owner-loss/reset-${branch}.txt"
     done
 }
 

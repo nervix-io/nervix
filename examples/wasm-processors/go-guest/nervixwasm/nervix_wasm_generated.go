@@ -117,6 +117,9 @@ const (
 	MessagePayloadStateTablesDeclaration MessagePayload = 5
 	MessagePayloadStateScanRequest       MessagePayload = 6
 	MessagePayloadStateScanReply         MessagePayload = 7
+	MessagePayloadStateDeleteRequest     MessagePayload = 8
+	MessagePayloadStateUpdateRequest     MessagePayload = 9
+	MessagePayloadStateChangeReply       MessagePayload = 10
 )
 
 var EnumNamesMessagePayload = map[MessagePayload]string{
@@ -128,6 +131,9 @@ var EnumNamesMessagePayload = map[MessagePayload]string{
 	MessagePayloadStateTablesDeclaration: "StateTablesDeclaration",
 	MessagePayloadStateScanRequest:       "StateScanRequest",
 	MessagePayloadStateScanReply:         "StateScanReply",
+	MessagePayloadStateDeleteRequest:     "StateDeleteRequest",
+	MessagePayloadStateUpdateRequest:     "StateUpdateRequest",
+	MessagePayloadStateChangeReply:       "StateChangeReply",
 }
 
 var EnumValuesMessagePayload = map[string]MessagePayload{
@@ -139,6 +145,9 @@ var EnumValuesMessagePayload = map[string]MessagePayload{
 	"StateTablesDeclaration": MessagePayloadStateTablesDeclaration,
 	"StateScanRequest":       MessagePayloadStateScanRequest,
 	"StateScanReply":         MessagePayloadStateScanReply,
+	"StateDeleteRequest":     MessagePayloadStateDeleteRequest,
+	"StateUpdateRequest":     MessagePayloadStateUpdateRequest,
+	"StateChangeReply":       MessagePayloadStateChangeReply,
 }
 
 func (v MessagePayload) String() string {
@@ -1932,6 +1941,312 @@ func StateScanReplyStartNextPositionVector(builder *flatbuffers.Builder, numElem
 	return builder.StartVector(1, numElems, 1)
 }
 func StateScanReplyEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
+	return builder.EndObject()
+}
+type StateDeleteRequest struct {
+	_tab flatbuffers.Table
+}
+
+func GetRootAsStateDeleteRequest(buf []byte, offset flatbuffers.UOffsetT) *StateDeleteRequest {
+	n := flatbuffers.GetUOffsetT(buf[offset:])
+	x := &StateDeleteRequest{}
+	x.Init(buf, n+offset)
+	return x
+}
+
+func FinishStateDeleteRequestBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.Finish(offset)
+}
+
+func GetSizePrefixedRootAsStateDeleteRequest(buf []byte, offset flatbuffers.UOffsetT) *StateDeleteRequest {
+	n := flatbuffers.GetUOffsetT(buf[offset+flatbuffers.SizeUint32:])
+	x := &StateDeleteRequest{}
+	x.Init(buf, n+offset+flatbuffers.SizeUint32)
+	return x
+}
+
+func FinishSizePrefixedStateDeleteRequestBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.FinishSizePrefixed(offset)
+}
+
+func (rcv *StateDeleteRequest) Init(buf []byte, i flatbuffers.UOffsetT) {
+	rcv._tab.Bytes = buf
+	rcv._tab.Pos = i
+}
+
+func (rcv *StateDeleteRequest) Table() flatbuffers.Table {
+	return rcv._tab
+}
+
+func (rcv *StateDeleteRequest) TableName() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *StateDeleteRequest) ArrowIpcBatch(j int) byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.GetByte(a + flatbuffers.UOffsetT(j*1))
+	}
+	return 0
+}
+
+func (rcv *StateDeleteRequest) ArrowIpcBatchLength() int {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		return rcv._tab.VectorLen(o)
+	}
+	return 0
+}
+
+func (rcv *StateDeleteRequest) ArrowIpcBatchBytes() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *StateDeleteRequest) MutateArrowIpcBatch(j int, n byte) bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.MutateByte(a+flatbuffers.UOffsetT(j*1), n)
+	}
+	return false
+}
+
+func StateDeleteRequestStart(builder *flatbuffers.Builder) {
+	builder.StartObject(2)
+}
+func StateDeleteRequestAddTableName(builder *flatbuffers.Builder, tableName flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(tableName), 0)
+}
+func StateDeleteRequestAddArrowIpcBatch(builder *flatbuffers.Builder, arrowIpcBatch flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(1, flatbuffers.UOffsetT(arrowIpcBatch), 0)
+}
+func StateDeleteRequestStartArrowIpcBatchVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
+	return builder.StartVector(1, numElems, 1)
+}
+func StateDeleteRequestEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
+	return builder.EndObject()
+}
+type StateUpdateRequest struct {
+	_tab flatbuffers.Table
+}
+
+func GetRootAsStateUpdateRequest(buf []byte, offset flatbuffers.UOffsetT) *StateUpdateRequest {
+	n := flatbuffers.GetUOffsetT(buf[offset:])
+	x := &StateUpdateRequest{}
+	x.Init(buf, n+offset)
+	return x
+}
+
+func FinishStateUpdateRequestBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.Finish(offset)
+}
+
+func GetSizePrefixedRootAsStateUpdateRequest(buf []byte, offset flatbuffers.UOffsetT) *StateUpdateRequest {
+	n := flatbuffers.GetUOffsetT(buf[offset+flatbuffers.SizeUint32:])
+	x := &StateUpdateRequest{}
+	x.Init(buf, n+offset+flatbuffers.SizeUint32)
+	return x
+}
+
+func FinishSizePrefixedStateUpdateRequestBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.FinishSizePrefixed(offset)
+}
+
+func (rcv *StateUpdateRequest) Init(buf []byte, i flatbuffers.UOffsetT) {
+	rcv._tab.Bytes = buf
+	rcv._tab.Pos = i
+}
+
+func (rcv *StateUpdateRequest) Table() flatbuffers.Table {
+	return rcv._tab
+}
+
+func (rcv *StateUpdateRequest) TableName() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *StateUpdateRequest) CurrentArrowIpcBatch(j int) byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.GetByte(a + flatbuffers.UOffsetT(j*1))
+	}
+	return 0
+}
+
+func (rcv *StateUpdateRequest) CurrentArrowIpcBatchLength() int {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		return rcv._tab.VectorLen(o)
+	}
+	return 0
+}
+
+func (rcv *StateUpdateRequest) CurrentArrowIpcBatchBytes() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *StateUpdateRequest) MutateCurrentArrowIpcBatch(j int, n byte) bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.MutateByte(a+flatbuffers.UOffsetT(j*1), n)
+	}
+	return false
+}
+
+func (rcv *StateUpdateRequest) NewArrowIpcBatch(j int) byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(8))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.GetByte(a + flatbuffers.UOffsetT(j*1))
+	}
+	return 0
+}
+
+func (rcv *StateUpdateRequest) NewArrowIpcBatchLength() int {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(8))
+	if o != 0 {
+		return rcv._tab.VectorLen(o)
+	}
+	return 0
+}
+
+func (rcv *StateUpdateRequest) NewArrowIpcBatchBytes() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(8))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *StateUpdateRequest) MutateNewArrowIpcBatch(j int, n byte) bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(8))
+	if o != 0 {
+		a := rcv._tab.Vector(o)
+		return rcv._tab.MutateByte(a+flatbuffers.UOffsetT(j*1), n)
+	}
+	return false
+}
+
+func StateUpdateRequestStart(builder *flatbuffers.Builder) {
+	builder.StartObject(3)
+}
+func StateUpdateRequestAddTableName(builder *flatbuffers.Builder, tableName flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(tableName), 0)
+}
+func StateUpdateRequestAddCurrentArrowIpcBatch(builder *flatbuffers.Builder, currentArrowIpcBatch flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(1, flatbuffers.UOffsetT(currentArrowIpcBatch), 0)
+}
+func StateUpdateRequestStartCurrentArrowIpcBatchVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
+	return builder.StartVector(1, numElems, 1)
+}
+func StateUpdateRequestAddNewArrowIpcBatch(builder *flatbuffers.Builder, newArrowIpcBatch flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(2, flatbuffers.UOffsetT(newArrowIpcBatch), 0)
+}
+func StateUpdateRequestStartNewArrowIpcBatchVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
+	return builder.StartVector(1, numElems, 1)
+}
+func StateUpdateRequestEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
+	return builder.EndObject()
+}
+type StateChangeReply struct {
+	_tab flatbuffers.Table
+}
+
+func GetRootAsStateChangeReply(buf []byte, offset flatbuffers.UOffsetT) *StateChangeReply {
+	n := flatbuffers.GetUOffsetT(buf[offset:])
+	x := &StateChangeReply{}
+	x.Init(buf, n+offset)
+	return x
+}
+
+func FinishStateChangeReplyBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.Finish(offset)
+}
+
+func GetSizePrefixedRootAsStateChangeReply(buf []byte, offset flatbuffers.UOffsetT) *StateChangeReply {
+	n := flatbuffers.GetUOffsetT(buf[offset+flatbuffers.SizeUint32:])
+	x := &StateChangeReply{}
+	x.Init(buf, n+offset+flatbuffers.SizeUint32)
+	return x
+}
+
+func FinishSizePrefixedStateChangeReplyBuffer(builder *flatbuffers.Builder, offset flatbuffers.UOffsetT) {
+	builder.FinishSizePrefixed(offset)
+}
+
+func (rcv *StateChangeReply) Init(buf []byte, i flatbuffers.UOffsetT) {
+	rcv._tab.Bytes = buf
+	rcv._tab.Pos = i
+}
+
+func (rcv *StateChangeReply) Table() flatbuffers.Table {
+	return rcv._tab
+}
+
+func (rcv *StateChangeReply) RowsChanged() uint64 {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(4))
+	if o != 0 {
+		return rcv._tab.GetUint64(o + rcv._tab.Pos)
+	}
+	return 0
+}
+
+func (rcv *StateChangeReply) MutateRowsChanged(n uint64) bool {
+	return rcv._tab.MutateUint64Slot(4, n)
+}
+
+func (rcv *StateChangeReply) Refused() bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(6))
+	if o != 0 {
+		return rcv._tab.GetBool(o + rcv._tab.Pos)
+	}
+	return false
+}
+
+func (rcv *StateChangeReply) MutateRefused(n bool) bool {
+	return rcv._tab.MutateBoolSlot(6, n)
+}
+
+func (rcv *StateChangeReply) RefusalReason() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(8))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func StateChangeReplyStart(builder *flatbuffers.Builder) {
+	builder.StartObject(3)
+}
+func StateChangeReplyAddRowsChanged(builder *flatbuffers.Builder, rowsChanged uint64) {
+	builder.PrependUint64Slot(0, rowsChanged, 0)
+}
+func StateChangeReplyAddRefused(builder *flatbuffers.Builder, refused bool) {
+	builder.PrependBoolSlot(1, refused, false)
+}
+func StateChangeReplyAddRefusalReason(builder *flatbuffers.Builder, refusalReason flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(2, flatbuffers.UOffsetT(refusalReason), 0)
+}
+func StateChangeReplyEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()
 }
 type Message struct {

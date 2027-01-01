@@ -90,7 +90,6 @@ impl SessionServiceImpl {
             resource_uploads: inputs.completed,
             schedule: None,
             basis,
-            operation_references: Vec::new(),
             hostname_owners: control.hostname_owners,
         };
         if let Some(rooms) = rooms {

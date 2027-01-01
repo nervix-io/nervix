@@ -280,12 +280,15 @@ keeps the saved state after a rejection and reports it under the
 [failure stage](./wasm-processor-guests.md#failure-diagnostics), so return an
 error from `restore` only when the saved state itself is unusable.
 
-## Declaring And Scanning State Tables
+## Declaring, Scanning, And Changing State Tables
 
-`state_tables` and `scan_state_table` let an operator inspect a processor's state through the
-unified `SHOW WASM PROCESSOR <processor> STATE <table> [WHERE ...] [LIMIT ...]` statement.
-Because the bytes `save_state` returns are opaque to Nervix, the guest declares the fixed list of
-state tables its module exposes and answers paged scan requests on a scratch instance:
+`state_tables`, `scan_state_table`, `delete_state_rows`, and `update_state_rows` let an operator
+inspect and change a processor's state through `SHOW`, `DELETE`, and
+`UPDATE WASM PROCESSOR <processor> STATE <table> [WHERE ...]`. Because the bytes `save_state`
+returns are opaque to Nervix, the guest declares the fixed list of state tables its module exposes,
+declares per table which changes it accepts (`allow_delete()` / `allow_update()`, both `false` by
+default), answers paged scan requests, and applies row deletions and updates through its own
+functions:
 
 ```rust
 fn state_tables() -> Result<StateTablesDeclaration, GuestError> {
@@ -327,19 +330,53 @@ fn scan_state_table(
         None,
     )
 }
+
+fn delete_state_rows(
+    &mut self,
+    _request: &StateDeleteRequest,
+) -> Result<StateChangeOutcome, GuestError> {
+    Ok(StateChangeOutcome::Refused {
+        reason: "table is read-only".to_string(),
+    })
+}
+
+fn update_state_rows(
+    &mut self,
+    _request: &StateUpdateRequest,
+) -> Result<StateChangeOutcome, GuestError> {
+    Ok(StateChangeOutcome::Refused {
+        reason: "table is read-only".to_string(),
+    })
+}
 ```
 
 The default `Processor::state_tables` declares no tables (the processor still offers the built-in
-read-only `header` table), and the default `Processor::scan_state_table` refuses every table name
-as unknown. Nervix validates `state_tables` on a scratch instance before the statement that
-creates, alters or rebinds the processor commits.
+read-only `header` table), the default `Processor::scan_state_table` refuses every table name as
+unknown, and the default `Processor::delete_state_rows` and `Processor::update_state_rows` refuse
+every change with `StateChangeOutcome::Refused` without latching the guest's error state. Nervix
+validates `state_tables` and verifies that all four state-table exports exist on a scratch instance
+before the statement that creates, alters or rebinds the processor commits.
 
-The host calls `scan_state_table` only on a scratch instance it restored from the branch's newest
-save in memory and discards afterwards, never on the instance that processes input, so scanning
-state cannot change, delay or fail the branch, and `GuestContext` is not available. An error, trap
-or limit exhaustion during a scan skips only that branch and reports its fingerprint and typed
-failure reason on the `StateTablePage` reply without stopping other branches or latching the live
-instance.
+A table is read-only by default. Only opt into `allow_delete()` or `allow_update()` for tables
+whose rows can safely be removed or edited by an operator; declare any table that holds messages
+waiting to be sent (or other buffered delivery work) as read-only so an operator cannot discard
+pending messages through a state-change statement.
+
+For `SHOW`, the host calls `scan_state_table` only on a scratch instance it restored from the
+branch's newest save in memory and discards afterwards, never on the instance that processes input,
+so scanning state cannot change, delay or fail the branch, and `GuestContext` is not available. An
+error, trap or limit exhaustion during a scan skips only that branch and reports its fingerprint
+and typed failure reason on the `StateTablePage` reply without stopping other branches or latching
+the live instance.
+
+For `DELETE` and `UPDATE`, Nervix runs one uninterrupted sequence on each selected branch's live
+instance between callbacks: it scans the table through `scan_state_table`, filters rows with the VM
+(and computes and schema-checks updated rows for `UPDATE`), calls `delete_state_rows` or
+`update_state_rows` with the matched Arrow batches, saves the resulting guest state like any
+callback, and publishes it. No input is refused and no `REQUIRED WAIT` work is discarded. Returning
+`StateChangeOutcome::Refused` leaves the live instance healthy and unchanged and reports
+`GUEST_REFUSED` for that branch; trapping or exceeding limits drops the live instance so the next
+callback restores from the newest save, leaving the change unapplied, while other branches continue.
 
 Nervix passes every input field's `sensitive` attribute to the guest in `BranchInit` and redacts
 every state column the guest marks `sensitive: true` in `SHOW WASM PROCESSOR ... STATE` replies
@@ -355,7 +392,7 @@ responsibility. See [WASM Processor Guests](./wasm-processor-guests.md#state-tab
 the branch the callback is running in. Nervix performs the replacement after the callback returns
 and never calls back into the guest to do it, so the SDK is never re-entered. The request selects
 nothing: it is scoped to the calling branch and to the generation it runs in, and it is routed
-through the same coordinated reset an operator triggers, with the same guarantees.
+through the coordinated reset with its durability and replica-fencing guarantees.
 
 The request is terminal for the callback that made it. Output queued with `GuestContext::emit` is
 discarded, the input the branch holds is left unacknowledged for its ingestor to redeliver, nothing

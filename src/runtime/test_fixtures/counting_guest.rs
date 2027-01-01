@@ -88,6 +88,8 @@ impl CountingGuest {
                 (func (export "nervix_reset_state") (result i32) i32.const 0)
                 (func (export "nervix_state_tables") (result i32) i32.const 0)
                 (func (export "nervix_scan_state_table") (param i32 i32) (result i32) i32.const -5)
+                (func (export "nervix_delete_state_rows") (param i32 i32) (result i32) i32.const -5)
+                (func (export "nervix_update_state_rows") (param i32 i32) (result i32) i32.const -5)
                 (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
                 (func (export "nervix_global_error_len") (result i32) i32.const 0)
                 (func (export "nervix_clear_global_error") (result i32) i32.const 0)

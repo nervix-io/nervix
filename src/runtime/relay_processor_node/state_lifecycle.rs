@@ -274,6 +274,7 @@ impl RelayProcessorNode {
     /// nothing.
     pub(in crate::runtime) async fn change_state(
         &mut self,
+        branch: &mut BranchRuntime,
         now: Timestamp,
         change: BranchStateChange,
     ) {
@@ -288,11 +289,62 @@ impl RelayProcessorNode {
                     drop(change);
                 }
             }
+            RelayProcessorOperationNode::WasmProcessor {
+                output_routes,
+                resource,
+                resource_version,
+                file,
+                limits,
+                rejected_state_policy,
+                compiled,
+                instance,
+                replicated_state,
+                lifetime,
+                ack_map,
+                state_reset,
+                ..
+            } => {
+                let BranchStateChange::ChangeWasmTable {
+                    work,
+                    request,
+                    ticket,
+                } = change
+                else {
+                    return;
+                };
+                let Some(begun) = ticket.begin() else {
+                    return;
+                };
+                let outcome = crate::runtime::state_change::wasm::apply_wasm_state_change(
+                    crate::runtime::state_change::wasm::WasmBranchChangeContext {
+                        branch,
+                        node_kind: self.kind,
+                        processor: &self.processor,
+                        input_relays: &self.input_relays,
+                        output_routes,
+                        resource,
+                        resource_version: *resource_version,
+                        file,
+                        limits: *limits,
+                        rejected_state_policy: *rejected_state_policy,
+                        replicated_state,
+                        lifetime: *lifetime,
+                        state_reset,
+                        now,
+                    },
+                    compiled,
+                    instance,
+                    ack_map,
+                    request,
+                )
+                .await;
+                begun.finish(outcome);
+                drop(work);
+            }
             RelayProcessorOperationNode::Junction { .. }
             | RelayProcessorOperationNode::WindowProcessor { .. }
             | RelayProcessorOperationNode::Reorderer { .. }
-            | RelayProcessorOperationNode::Correlator { .. }
-            | RelayProcessorOperationNode::WasmProcessor { .. } => drop(change),
+            | RelayProcessorOperationNode::Correlator { .. } => drop(change),
         }
     }
 

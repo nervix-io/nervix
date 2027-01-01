@@ -145,7 +145,8 @@ public final class Nervix {
     }
     /** Why a branch, or a partition as a whole, could not be changed. */
     public enum StateChangeFailure implements Coded {
-        CONDITION_FAILED(1), ROWS_TOO_LARGE(2), INTERRUPTED(3), REFUSED(4), ASSIGNMENT_FAILED(5);
+        CONDITION_FAILED(1), ROWS_TOO_LARGE(2), INTERRUPTED(3), REFUSED(4), ASSIGNMENT_FAILED(5),
+        GUEST_REFUSED(6), GUEST_TRAPPED(7), GUEST_LIMIT_EXCEEDED(8), GUEST_INVALID_REPLY(9), GUEST_FAILED(10);
         private final int code;
         StateChangeFailure(int code) { this.code = code; }
         public int code() { return code; }

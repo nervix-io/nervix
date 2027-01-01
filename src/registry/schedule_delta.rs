@@ -1757,7 +1757,7 @@ mod tests {
         assert!(first_placement(&mut publishing).begin_wasm_state_reset(
             request.clone(),
             WasmStateResetScope::Unparametrized,
-            nervix_models::WasmStateResetReason::Operator,
+            nervix_models::WasmStateResetReason::Guest,
             None,
         ));
         let publishing_reset = first_placement(&mut publishing)

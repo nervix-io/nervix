@@ -204,12 +204,6 @@ streams the archive again, and a leader without the archive ends the restore as 
 reference's retry validity passes without one. See
 [Backup And Restore](./backup-and-restore.md#retries-disconnects-and-leader-changes).
 
-`RESET WASM PROCESSOR ... STATE` uses the same durable execution reference and retained outcome.
-The ordered transaction records the reset as an effect even though it changes no Model. Success
-waits for the selected guest-state generation to be durable and its replacement execution usable.
-Retrying an admitted reference resumes or reads the original outcome; an expired reference cannot
-start another destructive reset. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
-
 `DELETE ... STATE` and `UPDATE ... STATE` are no part of a transaction and record no outcome. A
 statement that is sent again runs again, on the rows that match then. A client that lost the reply to
 a `DELETE` with its session sends it again. It does not send an `UPDATE` again and reports its

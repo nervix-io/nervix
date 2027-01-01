@@ -690,9 +690,10 @@ impl CompletionSnapshot<'_> {
             SemanticReference::StateTableColumn { target, table } => {
                 self.state_table_column_candidates(&target, &table, &prefix)
             }
-            SemanticReference::WasmStateTable(processor) => {
-                self.wasm_state_table_candidates(&processor, &prefix)
-            }
+            SemanticReference::WasmStateTable {
+                processor,
+                operation,
+            } => self.wasm_state_table_candidates(&processor, operation, &prefix),
             SemanticReference::StateTableOrderingKeyField(reorderer) => {
                 self.state_table_ordering_key_candidates(&reorderer, &prefix)
             }
