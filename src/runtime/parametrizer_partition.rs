@@ -954,7 +954,7 @@ impl ParametrizerPartition {
         let incarnation = incarnation.verified("the removal decision found this branch");
         self.registry.remove(key);
         if let Some(transition) = self.transition.as_mut() {
-            transition.forgot(&self.registry);
+            transition.forgot(key, &self.registry);
         }
         self.table.remove(key);
         self.sync_held_branches();

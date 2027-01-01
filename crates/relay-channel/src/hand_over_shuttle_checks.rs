@@ -144,9 +144,8 @@ fn shuttle_closing_the_line_ends_every_wait_it_did_not_serve() {
         for _ in 0..2 {
             let places = places.clone();
             senders.push(spawn(async move {
-                match places.take().await {
-                    Ok(reserved) => drop(reserved),
-                    Err(PlacesClosed) => {}
+                if let Ok(reserved) = places.take().await {
+                    drop(reserved);
                 }
             }));
         }

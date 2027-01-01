@@ -243,10 +243,11 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// installed last. An owner that goes on in a later history keeps numbering on in this one.
     installed_lineage: AtomicU64,
     current_lsm: LsmSequence,
-    /// How far this node has saved the state, which only its checkpoint writer raises. Each raise
-    /// wakes the unit's moves: a claimed row's holder is asked to forget the row once the state's
-    /// replicas were offered a revision with it, and a row given away counts as forgotten once this
-    /// node has stored a revision without it.
+    /// How far this node has saved the state. Its checkpoint writer raises it, and so does the task
+    /// that stores the owner's copies on a replica. Each raise wakes the unit's moves: a claimed
+    /// row's holder is asked to forget the row once the state's replicas were offered a revision
+    /// with it, and a row given away counts as forgotten once this node has stored a revision
+    /// without it.
     saves: watch::Sender<SaveProgress>,
     /// What the state's unit waits to see saved, which this state's checkpoint writer does at once
     /// instead of at its next interval.
@@ -1623,12 +1624,18 @@ impl MaterializedRelayStatePersistence {
     /// Records that this node stored `revision`. `rows` is the owner history that numbered the
     /// rows, read before they were captured: were it read later, a snapshot of another history
     /// installed meanwhile would pass for stored.
+    ///
+    /// The store keeps its newest copy, whoever wrote it. So a save that was captured before a
+    /// replica stored a newer copy of its owner's, and that ends after it, changes nothing here.
     pub(super) fn record_persisted(&self, revision: CheckpointRevision, rows: CheckpointLineage) {
         let stored = SavedRevision { rows, revision };
-        self.read
-            .state
-            .saves
-            .send_modify(|saves| saves.stored = stored);
+        self.read.state.saves.send_if_modified(|saves| {
+            if revision <= saves.stored.revision {
+                return false;
+            }
+            saves.stored = stored;
+            true
+        });
     }
 
     /// The newest revision this node stored, unless the state's replicas were offered it already.

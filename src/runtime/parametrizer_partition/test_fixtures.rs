@@ -34,6 +34,7 @@ impl TestBranchPartition {
     /// `version`, the way a publication from the owner reaches this node. Returns `false` when the
     /// service has already been superseded or its table no longer stands at the revision the
     /// publication follows.
+    #[cfg(test)]
     pub(in crate::runtime) fn try_publish(
         &self,
         version: u64,
@@ -58,6 +59,7 @@ impl TestBranchPartition {
 
     /// Applies the owner's next decisions about `changes`, as one publication of version
     /// `version`, the way a publication from the owner reaches this node.
+    #[cfg(test)]
     pub(in crate::runtime) fn publish(
         &self,
         version: u64,
@@ -71,6 +73,7 @@ impl TestBranchPartition {
 
     /// Has another partition take over the branch that `key` has in `incarnation`. The owner tells
     /// this node only that the branch left, as version `version` of its table.
+    #[cfg(test)]
     pub(in crate::runtime) fn give_away(&self, version: u64, key: &BranchKey, incarnation: u64) {
         let steps = [BranchDecisionKind::Release, BranchDecisionKind::Remove];
         self.publish(version, steps.map(|step| (key.clone(), incarnation, step)));
@@ -91,6 +94,7 @@ impl TestBranchPartition {
 
     /// Replaces this node's view with the owner's complete table holding `branches` at `version`,
     /// sharing branch work counts already held by `former` (as during a partition transition).
+    #[cfg(test)]
     pub(in crate::runtime) fn replace_with_former(
         &self,
         version: u64,
@@ -106,6 +110,7 @@ impl TestBranchPartition {
 
     /// The count that rows of `key`'s branch of `incarnation` get, when they reach this node before
     /// any table that names the branch and its owner cannot be asked.
+    #[cfg(test)]
     pub(in crate::runtime) fn count_ahead(&self, key: &BranchKey, incarnation: u64) -> BranchWork {
         self.service
             .count_ahead(key, incarnation, &FormerViews::default())
@@ -266,6 +271,7 @@ fn parse_as_type_of_remote_value(
 }
 
 /// The view of a node that follows `owner`'s table of `branches`, at `version`.
+#[cfg(test)]
 pub(in crate::runtime) fn test_table_view(
     owner: ClusterNodeName,
     version: u64,
@@ -274,6 +280,7 @@ pub(in crate::runtime) fn test_table_view(
     BranchTableView::following_test_table(&owners_test_table(owner, version, branches))
 }
 
+#[cfg(test)]
 impl BranchTableView {
     /// The view of a node that follows `owner`'s table of `entries`, at version 1.
     pub(in crate::runtime) fn of_test_table(

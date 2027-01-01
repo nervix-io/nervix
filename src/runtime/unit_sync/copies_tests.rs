@@ -57,7 +57,8 @@ const TURNS: usize = 100;
 /// synchronization, and the one the sync asked for.
 const REPEATED_ROUNDS: usize = 4;
 
-/// A state whose copy a replica takes into memory first.
+/// A state a replica can have in its memory alone until its own writer stores it: offsets it
+/// copied, and a relay's rows that it read for a promotion which then failed.
 #[derive(Debug, Clone, Copy)]
 enum CopiedInMemory {
     Rows,
@@ -180,8 +181,8 @@ impl SyncedServer {
         }
     }
 
-    /// Take the owner's copy with `changes` changes into memory and finish the round, as the task
-    /// that copies the unit does.
+    /// Take the owner's copy with `changes` changes into memory alone, and finish a round of the
+    /// task that copies the unit.
     fn take_copy(&self, copied: CopiedInMemory, changes: u64) {
         match copied {
             CopiedInMemory::Rows => self.take_rows(changes),
@@ -288,8 +289,8 @@ impl SyncedServer {
     }
 }
 
-/// A failover starts from what a replica stored. Rows and offsets reach its memory first, and its
-/// own regular save is an hour away, so the replica stores them before it answers.
+/// A failover starts from what a replica stored. These copies are in its memory alone, and its own
+/// regular save is an hour away, so the replica stores them before it answers.
 #[nervix_primitives::test]
 async fn a_copy_counts_once_the_replica_has_stored_it() {
     for copied in [CopiedInMemory::Rows, CopiedInMemory::Offsets] {

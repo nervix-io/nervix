@@ -1156,7 +1156,7 @@ impl HoldingUnit {
     /// What each pass of the unit's loop does before it waits.
     fn pass(&mut self) {
         self.moves.retain_held(&self.parts);
-        self.moves.observe_stored_lifecycle(
+        self.moves.observe_offered_lifecycle(
             &self.moving.context.runtime_handle,
             &self.moving.context.domain,
             self.snapshotted,

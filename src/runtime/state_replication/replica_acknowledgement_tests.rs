@@ -1,7 +1,7 @@
 //! Layer: test harness.
 //! Owns: what an owner learns of its replica's copies when membership drops it before it takes an
 //! acknowledgement, how long the replica waits to tell it, and what it learns of a relay's rows its
-//! replica had before, over a real loopback connection.
+//! replica had stored before, over a real loopback connection.
 //! May depend on: the runtime's replica acknowledgements, its Kafka position and relay replica
 //! tasks and the remote owner of a branch-keyed entity, the replica acknowledgement hold and
 //! runtime test fixtures.
@@ -1013,6 +1013,7 @@ async fn an_acknowledgement_waiting_for_its_owner_ends_with_the_replica_task() {
 
 /// A materialized relay the replica copies from an owner that has nothing newer than the replica.
 struct ReplicatedRelay {
+    rows: MaterializedRelayStatePersistence,
     copy: MaterializedRelaySnapshotInstaller,
     /// Whether the replica asked its owner for newer rows.
     asked: watch::Receiver<bool>,
@@ -1047,18 +1048,21 @@ impl ReplicatedRelay {
         ));
         let roles =
             StateReplicationRoles::new(Some(nodes.owner.clone()), vec![nodes.replica.clone()], 0);
-        let copy = ReplicatedMaterializedRelayState::bind(&state, roles, Some(&nodes.replica), 2)
-            .installer
-            .assured("the replica installs copies");
-        Self { copy, asked }
+        let assignment =
+            ReplicatedMaterializedRelayState::bind(&state, roles, Some(&nodes.replica), 2);
+        Self {
+            rows: assignment.persistence,
+            copy: assignment.installer.assured("the replica installs copies"),
+            asked,
+        }
     }
 
     fn row() -> crate::runtime_schema::RuntimeRow {
         test_runtime_row([("value".to_string(), RuntimeValue::I64(1))])
     }
 
-    /// The replica took the relay's row from its owner at revision `lsm`.
-    fn copied_at(&self, lsm: u64) {
+    /// The replica took the relay's row from its owner at revision `lsm`, and stored it.
+    async fn copied_at(&self, nodes: &ReplicaAndOwner, lsm: u64) {
         let row = Self::row();
         let generation = MaterializedGeneration::new(
             lsm,
@@ -1077,6 +1081,17 @@ impl ReplicatedRelay {
                 generation,
             ))
             .assured("the first copy of a relay installs");
+        nodes
+            .runtime
+            .spawn_materialized_stream_snapshot_task(self.rows.clone())
+            .assured("a node with a state store saves the relay's rows")
+            .write_last();
+        nodes
+            .runtime
+            .inner
+            .state_snapshot_tasks
+            .wait_for_domain(&self.rows.read().placement().domain)
+            .await;
     }
 
     /// Runs the relay's replica task until it has asked its owner and is through with the answer.
@@ -1087,6 +1102,7 @@ impl ReplicatedRelay {
             .spawn_materialized_stream_replica_poll_task(
                 &shutdown,
                 self.copy,
+                self.rows,
                 crate::runtime::unit_sync::UnitCopies::default(),
             )
             .assured("the replica's assignment names an owner");
@@ -1109,9 +1125,9 @@ impl ReplicatedRelay {
 /// the replica has.
 #[nervix_primitives::test]
 async fn a_relay_replica_that_starts_again_tells_its_owner_of_the_rows_it_has() {
-    let mut nodes = ReplicaAndOwner::connected().await;
+    let (mut nodes, _directory) = ReplicaAndOwner::with_persistence().await;
     let relay = ReplicatedRelay::of(&nodes);
-    relay.copied_at(5);
+    relay.copied_at(&nodes, 5).await;
     let placement = relay.copy.read().placement().clone();
 
     relay.follow_once(&nodes).await;
@@ -1136,7 +1152,7 @@ async fn a_relay_replica_that_starts_again_tells_its_owner_of_the_rows_it_has() 
 /// none.
 #[nervix_primitives::test]
 async fn a_relay_replica_without_a_row_tells_its_owner_nothing() {
-    let mut nodes = ReplicaAndOwner::connected().await;
+    let (mut nodes, _directory) = ReplicaAndOwner::with_persistence().await;
 
     ReplicatedRelay::of(&nodes).follow_once(&nodes).await;
 

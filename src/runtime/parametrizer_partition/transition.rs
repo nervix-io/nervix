@@ -534,11 +534,18 @@ impl OwnerTransition {
         }
     }
 
-    /// Keep a forgotten key in the published holdings until the saved registry without it reaches
-    /// every replica assigned to this partition.
-    pub(super) fn forgot(&mut self, registry: &BranchRegistry<BranchKey, BranchWasmStates>) {
+    /// Keep the forgotten `key` in the published holdings until the saved `registry` without it
+    /// reaches every replica assigned to this partition.
+    pub(super) fn forgot(
+        &mut self,
+        key: &BranchKey,
+        registry: &BranchRegistry<BranchKey, BranchWasmStates>,
+    ) {
+        let forgotten = std::iter::once(key.fingerprint());
         self.holdings
-            .leave_once_replicated(registry.version(), |key| registry.contains_key(key));
+            .leave_once_replicated(registry.version(), forgotten, |key| {
+                registry.contains_key(key)
+            });
     }
 
     /// The partition's store no longer names any forgotten key at or before `revision`.

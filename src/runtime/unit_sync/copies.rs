@@ -142,8 +142,10 @@ struct FollowedCopy<'a> {
 struct FollowedState {
     placement: RuntimeStatePlacement,
     mark: CheckpointRevision,
-    /// The writer of a copy this server takes into memory first, and stores on a schedule of its
-    /// own. Every other copy is stored before this server counts it as taken.
+    /// The writer that saves what this server has of the state in memory alone, on a schedule of
+    /// its own: Kafka positions it took from their owner, and a relay's rows that it applied as
+    /// their owner or read for a promotion that failed. Every other copy is stored before this
+    /// server counts it as taken.
     writer: Option<UnitSaves>,
 }
 

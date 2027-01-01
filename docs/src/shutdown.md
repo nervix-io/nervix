@@ -2309,7 +2309,7 @@ it confirms a copy, depends on the state:
 | What a processor keeps for its branches: a deduplicator's keys, open windows, an inferencer's tensors, the rows a reorderer holds, the records a correlator holds, a WASM guest's saves | About one publication interval later at most | Stored the copy and forced it to disk |
 | The list of a partition's branches, and the metric totals of a graph node | About one publication interval later at most. The one branch of an unparametrized processor is named at once | Stored the copy and forced it to disk |
 | The positions of a Kafka ingestor with `OFFSET BY DOMAIN` | Before the commit completes, from the owner's memory | Taken the position into memory. It stores it with its own next regular save |
-| The materialized rows of a relay | After each save of the owner: the regular one, a `SYNC`'s, or the one that a key which moved to the partition asks for | Taken the rows into memory. It stores them with its own next regular save |
+| The materialized rows of a relay | After each save of the owner: the regular one, a `SYNC`'s, the one that a key which moved to the partition asks for, or the one that settles a key's move away from it | Stored the copy and forced it to disk |
 
 A commit of `OFFSET BY DOMAIN` completes once every replica has confirmed the position. No other
 message waits for a confirmation. A partition that gave a key away keeps its copy of the key until
@@ -2317,11 +2317,8 @@ message waits for a confirmation. A partition that gave a key away keeps its cop
 partition](data-plane-concurrency.md#a-forget-waits-for-the-claimants-replicas) has confirmed it.
 
 When the owner is lost, the partition goes on from the newest copy that is stored on a server it is
-still assigned to, as [When The Former Owner Is Gone](#when-the-former-owner-is-gone) describes. The
-rows of a relay that a replica has confirmed but not stored yet are not in that copy. A row whose key
-has just moved to the partition is then gone, because the key's former partition dropped its copy on
-that confirmation. A replica that takes over a Kafka ingestor itself counts the position it has in
-memory as well.
+still assigned to, as [When The Former Owner Is Gone](#when-the-former-owner-is-gone) describes. A
+replica that takes over a Kafka ingestor itself counts the position it has in memory as well.
 
 ### What Is Forced To Disk
 
@@ -2330,7 +2327,7 @@ puts it on the disk later. Such a copy survives the death of the process, `SIGKI
 host that loses power can lose the newest ones. The regular save is written this way, that of a WASM
 guest of any size included, and so is the last save of a domain's `STOP`. Forced to disk are:
 
-- every copy that a replica confirms in the first two rows of the table above;
+- every copy that a replica confirms, except the positions of a Kafka ingestor;
 - the materialized rows of a relay, and the copy of a window processor's, a reorderer's or a
   correlator's branch when it is larger than one 8 MiB snapshot section. Such a copy is written in
   pieces, through a file in the [staging area](backup-and-restore.md#staging-room) or, without room
@@ -2446,9 +2443,9 @@ keeps them after all, the statement goes on with it. If the other one takes a pa
 statement fails.
 
 The confirmations a `SYNC` waits for are answers to questions of its own. The ordinary ones of the
-table [above](#how-copies-reach-the-replicas) do not count, because a replica gives two of them
-before it has stored its copy. A replica that a `SYNC` asks stores first, and for `DURABLE` it also
-forces its copy to disk.
+table [above](#how-copies-reach-the-replicas) do not count, because a replica confirms a Kafka
+position before it has stored it. A replica that a `SYNC` asks stores first, and for `DURABLE` it
+also forces its copy to disk.
 
 A replica counts from its confirmation until the cluster no longer sees it as live. One that is lost
 just before the answer may therefore still be counted, like one that is lost right after it. A

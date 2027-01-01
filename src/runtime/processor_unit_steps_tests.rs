@@ -869,7 +869,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             ..
         } = &holder.context;
         let revision = instances.version();
-        moves.observe_stored_lifecycle(runtime_handle, domain, revision, instances);
+        moves.observe_offered_lifecycle(runtime_handle, domain, revision, instances);
         assert_eq!(stored.now_or_never(), Some(true));
     };
 

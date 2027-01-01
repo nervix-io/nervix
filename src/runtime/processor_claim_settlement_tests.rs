@@ -1067,10 +1067,10 @@ impl<'unit> DrivenClaims<'unit> {
         assert!(!snapshot_due, "a stored lifecycle asks for no snapshot");
     }
 
-    /// Tells the unit that its node stored its lifecycle at `revision`, as each pass of the unit's
-    /// loop does.
+    /// Tells the unit that its node stored its lifecycle at `revision` and has the unit's replicas
+    /// offered it, as each pass of the unit's loop does.
     fn observe_stored(&mut self, revision: u64) {
-        self.moves.observe_stored_lifecycle(
+        self.moves.observe_offered_lifecycle(
             &self.unit.runtime,
             &self.unit.domain,
             revision,

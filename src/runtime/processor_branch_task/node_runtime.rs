@@ -866,10 +866,10 @@ pub(super) async fn run_processor_unit_with_relays(
         }
         // Whatever stored the lifecycle settles the installed claims it names and confirms the
         // forgets of keys it no longer names. Those that came since the last save for them ask for
-        // another, which a reset holds back as it does the snapshots.
+        // another. Each save above has the unit's replicas offered what it stored.
         if let Some(moves) = moves.as_mut() {
             moves.observe_freeze(ownership_frozen);
-            moves.observe_stored_lifecycle(
+            moves.observe_offered_lifecycle(
                 &runtime_handle,
                 &domain,
                 last_persisted_lru_lsm,

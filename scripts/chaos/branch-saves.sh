@@ -221,6 +221,25 @@ branch_saves_observe() {
         >"${case_dir}/parametrizer-${label}.txt" 2>&1 || true
 }
 
+# Reads the rows that RELAY shows into CASE_DIR/rows-LABEL.json as {answered, rows}, and keeps the
+# answer itself beside it. A read the product refuses is an answer for the verdict, and one that cannot
+# be understood ends the run.
+branch_saves_read_rows() {
+    local case_dir="$1"
+    local label="$2"
+    local relay="$3"
+    local output="${case_dir}/rows-${label}"
+    if ! branch_saves_cli "SHOW RELAY ${relay} MATERIALIZED STATE record LIMIT 100 FORMAT JSON;" \
+        "${output}.stderr" >"${output}.txt"; then
+        jq -n '{answered: false, rows: []}' >"${output}.json"
+        return 0
+    fi
+    sed -n '/^{/,$p' "${output}.txt" \
+        | jq -s --arg domain "${branch_saves_domain}" --arg relay "${relay}" \
+            -f "${script_dir}/materialized-rows.jq" >"${output}.json" \
+        || recovery_fail observation "the rows the relay shows could not be read; see ${branch_saves_scenario}/rows-${label}.txt"
+}
+
 # Kills every node and starts each again from its own volume.
 branch_saves_crash() {
     local case_dir="$1"

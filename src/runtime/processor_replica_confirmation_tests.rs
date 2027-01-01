@@ -43,11 +43,11 @@ mod offered_keys;
 #[path = "processor_claimed_copy_tests.rs"]
 mod claimed_copies;
 
-/// The node the claiming unit runs on.
-const LOCAL: &str = "node-1";
+/// The node the unit of a test runs on.
+pub(super) const LOCAL: &str = "node-1";
 
 /// The owner history the units of these tests run in, unless a test names another one.
-const HISTORY: CheckpointLineage = CheckpointLineage::new(0);
+pub(super) const HISTORY: CheckpointLineage = CheckpointLineage::new(0);
 
 /// The revision of the state each claim brings.
 const CLAIMED_REVISION: u64 = 3;
@@ -64,7 +64,7 @@ impl RepartitionedUnit {
 
     /// Gives the unit to `owner` since `history`, with a copy of its state on each of `replicas`, as
     /// a node does that installs the schedule which says so.
-    fn assign(&self, owner: &str, replicas: &[&str], history: CheckpointLineage) {
+    pub(super) fn assign(&self, owner: &str, replicas: &[&str], history: CheckpointLineage) {
         self.runtime.publish_unit_state_assignment(
             self.lifecycle_placement().unit_ref(),
             unit_state_assignment(Some(owned_by(owner, replicas)), history),
@@ -90,7 +90,7 @@ impl RepartitionedUnit {
     }
 
     /// Takes the word of `replica` that it stored revision `lsm` of the state `placement` places.
-    fn replica_stored(&self, replica: &str, placement: RuntimeStatePlacement, lsm: u64) {
+    pub(super) fn replica_stored(&self, replica: &str, placement: RuntimeStatePlacement, lsm: u64) {
         let confirmed = StateSyncAck {
             placement,
             revision: CheckpointRevision::new(HISTORY, lsm),
