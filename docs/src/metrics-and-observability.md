@@ -218,12 +218,14 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_window_state_recoveries_total{domain,window,physical_node_id}`: restores of a window
   processor's branches in which some continued from a running copy and lost the rows the window
   confirmed after it, described under [Window State Recoveries](#window-state-recoveries)
-- `nervix_window_lost_branches_total{domain,window,physical_node_id}`: window branches such a restore
-  brought back that ended, with every row their copies held, because their parametrizer's list of
-  branches does not name them
 - `nervix_window_dropped_rows_total{domain,window,physical_node_id}`: rows that rested in a window
-  when their branch was removed, by its `TTL` or by `MAX BRANCHES`. The window had confirmed them
-  as it took them in, and no result will include them
+  when their branch was removed, by its `TTL`, by `MAX BRANCHES` or because it was [lost with its
+  list](#lost-branches). The window had confirmed them as it took them in, and no result will
+  include them
+- `nervix_graph_node_lost_branches_total{domain,kind,node,physical_node_id}`: branches of a graph
+  node that ended with everything the graph node kept of them, because their parametrizer's list of
+  branches came back from an older copy that does not name them, described under [Lost
+  Branches](#lost-branches)
 - `nervix_session_subscriptions`: open session subscriptions the node delivers from a relay. The
   node advertises interest in the relay to the cluster exactly while this is above zero, and the
   series stays at `0` once the relay's last subscription on the node closes
@@ -1449,14 +1451,26 @@ or field carries a branch key. A restore whose every branch continues from a fin
 planned ending or a quiesced backup cut leaves, counts nothing.
 
 Such a restore can bring back a branch that the recovered list of branches of its parametrizer's
-partition does not name. That branch ends, and every row its copy held is lost
-([Window Acknowledgements And
-Recovery](processors.md#window-acknowledgements-and-recovery)).
-`nervix_window_lost_branches_total{domain,window,physical_node_id}` counts these branches on the
-physical node. An `info` event reports them, `window branches ended because their parametrizer's list
-of branches does not name them; every row their copies held is lost`, and its `branches` field says
-how many ended. The `branches` of the recovery event includes them, because their windows did come
-back from copies.
+partition does not name. That branch ends, and [counts as lost](#lost-branches) if the list is older
+than the branch. The `branches` of the recovery event includes it, because its window did come back
+from a copy.
+
+## Lost Branches
+
+When the node that keeps a parametrizer partition's list of branches is lost, the copy that takes
+over can lack the branches that began last. They end on every node, with whatever its graph nodes
+kept of them ([Branches Lost With Their List](processors.md#branches-lost-with-their-list)).
+`nervix_graph_node_lost_branches_total{domain,kind,node,physical_node_id}` counts them on each
+physical node that kept something of them, once for each graph node. `kind` is the kind of the graph
+node in its snake_case name: `window_processor`, `deduplicator`, `reorderer`, `correlator`,
+`inferencer` or `wasm_processor`. An inferencer counts only when it declares `STATE`.
+
+Each increase matches one `info` event of a partition of that graph node, `branches ended because
+their parametrizer's list of branches came back from an older copy that does not name them`. Its
+`branches` field says how many ended, and its `lost` field what was lost with them. No label or
+field carries a branch key. A branch that its partition ended by its `TTL` or by `MAX BRANCHES` does
+not count here; [`nervix_branch_evictions_total`](#branch-lifecycle-signals) counts those. A graph
+node without a sample has lost no branch on that physical node since the physical node started.
 
 ## Changed State Rows
 
@@ -1515,7 +1529,8 @@ Prometheus exposes branch lifecycle state without a branch-key label:
   hold the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction of a branch
   whose partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration,
   counted when the [drained](relay.md#ttl) branch is removed. A branch whose records cannot be
-  finished stays in `nervix_branches`, and neither metric says why.
+  finished stays in `nervix_branches`, and neither metric says why. A branch that was [lost with its
+  list](#lost-branches) was not evicted and does not count here.
 - `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
   the parametrizer executes in on that physical node: `1` until its first partition count change,
   then one more for each committed change.

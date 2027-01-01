@@ -1,7 +1,7 @@
 use meticulous::ResultExt as _;
 use nervix_models::FieldName;
 
-use super::{test_fixtures::test_table, *};
+use super::{test_fixtures::owners_test_table, *};
 use crate::runtime_schema::RuntimeValue;
 
 pub(super) fn tenant(name: &str) -> BranchKey {
@@ -82,16 +82,12 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
         follower.view.load().owner.is_none(),
         "an empty follower view cannot claim to be the owner's table"
     );
-    let old = OwnersTable {
-        owner: lost_owner,
-        table: test_table(100, [(tenant("old"), 100)]),
-    };
+    let old = owners_test_table(lost_owner, 100, [(tenant("old"), 100)]);
     follower.replace_view(old, &former);
 
-    let recovered = OwnersTable {
-        owner: promoted_owner.clone(),
-        table: test_table(80, [(tenant("recovered"), 80)]),
-    };
+    let start = recovered_table_start(80, at(1));
+    let recovered = owners_test_table(promoted_owner.clone(), 80, [(tenant("recovered"), 80)])
+        .of_owner_begun_with(start);
     // A follower may query the promoted owner before its first full publication arrives.
     follower.replace_view(recovered, &former);
     assert_eq!(follower.view.load().owner.as_ref(), Some(&promoted_owner));
@@ -99,10 +95,8 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
     assert!(follower.view.load().entry(&tenant("recovered")).is_some());
 
     // A delayed query from that same owner must not roll back its newer publication.
-    let delayed = OwnersTable {
-        owner: promoted_owner,
-        table: test_table(79, [(tenant("obsolete"), 79)]),
-    };
+    let delayed = owners_test_table(promoted_owner, 79, [(tenant("obsolete"), 79)])
+        .of_owner_begun_with(start);
     follower.replace_view(delayed, &former);
     assert!(follower.view.load().entry(&tenant("recovered")).is_some());
     assert!(follower.view.load().entry(&tenant("obsolete")).is_none());

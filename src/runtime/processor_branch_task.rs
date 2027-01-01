@@ -32,6 +32,7 @@ use super::{
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop,
+    lost_branches::LostBranches,
     materialized_wait::MaterializedStateWait,
     partition_holdings::ClaimStepTurn,
     partition_key_handover::DemandedKey,
@@ -236,6 +237,9 @@ pub(super) struct ProcessorBranchTask {
     /// enforced stop ends one, ends every branch with it rather than leaving them running without
     /// an owner.
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<AbortOnDropHandle<()>>>,
+    /// The branch's count on this node, which knows what the partition's tables say of the branch.
+    /// `None` where no installed partition decides about it.
+    pub(super) work: Option<BranchWork>,
     /// The copy a restore continued the branch from, when the partition's list of branches decides
     /// whether the branch keeps the rows of that copy.
     pub(super) continued_copy: Option<ContinuedCopy>,
@@ -358,7 +362,7 @@ impl ProcessorBranchTask {
     }
     /// Whether a restore continued the branch from a copy, and no list of branches is known to have
     /// named the branch since.
-    pub(super) fn is_an_unlisted_copy(&self) -> bool {
+    fn is_an_unlisted_copy(&self) -> bool {
         self.continued_copy
             .as_ref()
             .is_some_and(ContinuedCopy::is_unlisted)
@@ -446,6 +450,7 @@ impl ProcessorBranchTask {
             commands,
             delivery_lifetime: CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(task.map(AbortOnDropHandle::new)),
+            work: None,
             continued_copy: None,
             wasm_generation: None,
             claimed: None,

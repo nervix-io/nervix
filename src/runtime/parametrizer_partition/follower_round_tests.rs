@@ -321,6 +321,9 @@ pub(super) fn served_table(home: &ParametrizerPartitionService) -> OwnersTable {
     let entries = view.wire_entries(0, view.branches.len());
     OwnersTable {
         owner: owning(),
+        start: view
+            .start
+            .assured("the node that owns the partition shows the owner's table"),
         table: BranchTable::from_wire(tenant_order(), view.version, entries)
             .assured("a branch these tests place has a valid key"),
     }

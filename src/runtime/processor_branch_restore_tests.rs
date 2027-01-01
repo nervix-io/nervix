@@ -8,6 +8,7 @@ use std::{
 
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use nervix_interconnect::BranchTableStart;
 use nervix_models::{
     CommandExecutionReference, ModelKind, ModelName, ParametrizerName, ParseAsType,
     PartitionEpochNumber, RelayName, WasmStateResetReason, WasmStateResetScope,
@@ -22,7 +23,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        parametrizer_partition::TestBranchPartition,
+        parametrizer_partition::{TestBranchPartition, recovered_table_start},
         processor_branch_task::{
             PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchStopMode,
             ProcessorBranchTask, ProcessorNodeChannels, ProcessorUnitStart, run_processor_unit,
@@ -33,8 +34,8 @@ use crate::{
         },
         processor_template::RetainedStateOpening,
         test_fixtures::{
-            SilentOwner, node_worker_stack::on_a_node_worker_stack, processor_feed::ProcessorFeed,
-            schedule_parametrizer,
+            SilentOwner, lost_branches_of, node_worker_stack::on_a_node_worker_stack,
+            processor_feed::ProcessorFeed, schedule_parametrizer,
         },
         window_state::{
             WindowSnapshotSchemas, decode_window_processor_snapshot,
@@ -48,6 +49,12 @@ use crate::{
 };
 
 const WAIT: Duration = Duration::from_secs(30);
+
+/// What the owner of a partition began with that took over after every copy of these tests was
+/// made. It went on from a copy of the registry at `revision`.
+fn taken_over_from(revision: u64) -> BranchTableStart {
+    recovered_table_start(revision, Timestamp::from_unix_nanos(2_000))
+}
 
 /// One branch a stopped node left behind: its lifetime and the single row of the window it had
 /// open.
@@ -1337,8 +1344,9 @@ async fn a_restarted_window_processor_resumes_every_open_window_before_its_domai
 }
 
 /// A node that takes over from a lost owner holds the windows of both branches, and a list of
-/// branches its partition recovered that names only acme. The unit ends beta and reports once that
-/// the row its window held is lost. Acme continues the window it had open.
+/// branches its partition recovered that names only acme. The copy that list comes from was made
+/// before beta began. The unit ends beta and reports once that its window is lost. Acme continues
+/// the window it had open.
 #[nervix_primitives::test]
 async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_lacks() {
     let fixture = OpenWindowFixture::promoted();
@@ -1372,7 +1380,11 @@ async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_
         Unit::SINGLE,
         named("node-1"),
     );
-    partition.replace(1, [(acme.clone().expect("acme is a concrete key"), 3)]);
+    partition.replace_recovered(
+        taken_over_from(3),
+        3,
+        [(acme.clone().expect("acme is a concrete key"), 3)],
+    );
     let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
@@ -1384,7 +1396,7 @@ async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_
         "both windows came back from copies published while their branches ran"
     );
     assert_eq!(
-        window_counter(&runtime, "nervix_window_lost_branches_total"),
+        lost_branches_of(&runtime, &fixture.template.owner.node),
         Some(1),
         "the branch the partition's list lacks is reported as lost"
     );
@@ -1401,9 +1413,10 @@ async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_
 /// A crash can leave the unit's own list naming a lifetime of acme that another one had replaced.
 /// The partition's list names the present lifetime, so the unit ends the former one it brought back
 /// and creates its part of the present one, which keeps that lifetime's copy of the window. The
-/// former one has no copy, so nothing counts as lost, although beta did continue from a running copy.
+/// copy that list comes from was made after the partition had replaced the former lifetime, so
+/// nothing counts as lost, although beta did continue from a running copy.
 #[nervix_primitives::test]
-async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
+async fn a_former_lifetime_that_the_partition_replaced_is_not_reported_as_lost() {
     const REPLACED: u64 = 4;
     const PRESENT: u64 = 6;
     let fixture = OpenWindowFixture::promoted();
@@ -1454,11 +1467,15 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
     schedule_parametrizer(&runtime, &domain);
     let owner = SilentOwner::beside(&runtime).await;
     owner.confirm_table();
-    let _partition = runtime.install_test_branch_partition(
+    let partition = runtime.install_test_branch_partition_without_table(
         &domain,
         &named("by_tenant"),
         Unit::SINGLE,
         owner.node.clone(),
+    );
+    partition.replace_recovered(
+        taken_over_from(PRESENT),
+        PRESENT,
         [
             (acme.clone().expect("acme is a concrete key"), PRESENT),
             (beta.clone().expect("beta is a concrete key"), 5),
@@ -1477,9 +1494,9 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
         "beta continued from a copy published while its branch ran"
     );
     assert_eq!(
-        window_counter(&runtime, "nervix_window_lost_branches_total"),
+        lost_branches_of(&runtime, &fixture.template.owner.node),
         None,
-        "a former lifetime without a copy of the window loses no row"
+        "the partition itself had replaced the former lifetime"
     );
     processor.stop().await;
     assert_eq!(

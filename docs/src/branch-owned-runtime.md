@@ -137,6 +137,14 @@ belongs to the time in which its owner owned the partition, also one that an own
 another node replaced it. An owner that comes back as a replica therefore takes its successor's
 registry, as [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone) describes.
 
+The promoted owner's table also says which revision of the registry it went on from. A branch's
+number is the revision that created it. So a node that holds a part of a branch the table does not
+name can tell how the branch ended. If its number is higher than that revision, the copy never knew
+the branch, and it is lost. If it is lower, the former owner had ended it. Say the former owner
+created `acme` in revision 1 and `beta` in revision 3, and was lost while its replica's copy was at
+revision 2. The new table names `acme` alone and says 2, so every node knows that `beta` was lost. A
+processor that kept state of a lost branch [says so](processors.md#branches-lost-with-their-list).
+
 Before a route of an entry point takes a record, it asks the partition's owner about the record's
 branch: it has the owner place a new key, and tells the owner of a living branch that the branch
 took input. A processor unit reads a record's branch from the count that holds the record on its

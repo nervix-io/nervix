@@ -61,6 +61,8 @@ mod service_restore_tests;
 mod swap_rollback_tests;
 mod table;
 #[cfg(test)]
+mod table_succession_tests;
+#[cfg(test)]
 mod table_tests;
 mod takeover_questions;
 #[cfg(any(test, feature = "benchmarks"))]
@@ -98,10 +100,10 @@ use nervix_interconnect::{
     AskedStanding, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
     BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
     BranchPlaceMode, BranchPublicationRequest, BranchReference, BranchTableEntryWire,
-    BranchTablePageRequest, BranchTablePublication, BranchTableStanding, HeldBranchTable,
-    PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime, PartitionTransitionAnswer,
-    PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject,
-    RuntimeStateKind,
+    BranchTablePageRequest, BranchTablePublication, BranchTableStanding, BranchTableStart,
+    HeldBranchTable, PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime,
+    PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure,
+    RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     BranchWasmStates, ClusterNodeName, CommandExecutionReference, DomainName, DomainNodeRef,
@@ -126,7 +128,9 @@ use publication::OwnReading;
 pub(super) use relay_parts::Superseded;
 pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView, OwnersTable};
 #[cfg(test)]
-pub(super) use test_fixtures::{TestBranchPartition, tenant_order, test_table_view};
+pub(super) use test_fixtures::{
+    TestBranchPartition, recovered_table_start, tenant_order, test_table_start, test_table_view,
+};
 use view_decisions::ViewStep;
 pub(super) use walk::{BranchWalk, WalkedBranch};
 
@@ -180,6 +184,9 @@ pub(super) struct ParametrizerPartition {
     /// is due to leave, and counts toward the partition's share no more until its next record.
     pub(super) registry: BranchRegistry<BranchKey, BranchWasmStates>,
     pub(super) table: BranchTable,
+    /// What this owner began with. The owner of a later partition epoch that goes on from this
+    /// one's registry itself, on the same node, has begun with the same.
+    pub(super) start: BranchTableStart,
     pub(super) subject: BranchPartitionSubject,
     pub(super) limit: Option<NonZeroUsize>,
     pub(super) ttl: std::time::Duration,
@@ -386,8 +393,8 @@ impl ParametrizerPartition {
         Some(transition)
     }
 
-    /// An owner that holds no branch yet. Its table keeps the parametrizer's keys in `order`, and it
-    /// forms its registry in the history `checkpoint_lineage`.
+    /// An owner that begins with an empty registry. Its table keeps the parametrizer's keys in
+    /// `order`, and it forms its registry in the history `checkpoint_lineage`.
     pub(super) fn new(
         subject: BranchPartitionSubject,
         limit: Option<NonZeroUsize>,
@@ -399,6 +406,11 @@ impl ParametrizerPartition {
         Self {
             registry: BranchRegistry::new(),
             table: BranchTable::empty(order),
+            start: BranchTableStart {
+                lineage: checkpoint_lineage.current(),
+                revision: 0,
+                at: None,
+            },
             subject,
             limit,
             ttl,
@@ -1463,6 +1475,7 @@ impl ParametrizerPartitionService {
     fn table_of(&self, owner: &ParametrizerPartition) -> OwnersTable {
         OwnersTable {
             owner: self.scheduled_owner.clone(),
+            start: owner.start,
             table: owner.table.clone(),
         }
     }
@@ -2325,8 +2338,9 @@ impl Runtime {
         }
     }
 
-    /// Read one immutable owner revision in bounded command replies. If the owner changes its
-    /// table between pages, discard the partial result instead of installing a mixed revision.
+    /// Read one immutable owner revision in bounded command replies. If the owner changes its table
+    /// between pages, or begins anew, discard the partial result instead of installing a mixed
+    /// revision.
     async fn fetch_branch_partition_table(
         &self,
         subject: &BranchPartitionSubject,
@@ -2334,6 +2348,7 @@ impl Runtime {
         expected_version: Option<u64>,
     ) -> error_stack::Result<OwnersTable, BranchOwnershipError> {
         let mut entries = Vec::new();
+        let mut start = None;
         let mut version = expected_version;
         let mut total = None;
         loop {
@@ -2375,6 +2390,7 @@ impl Runtime {
                 return Err(Report::new(BranchOwnershipError::Unavailable));
             }
             let BranchOwnershipAnswer::Table {
+                start: page_start,
                 version: page_version,
                 total: page_total,
                 entries: page,
@@ -2382,7 +2398,8 @@ impl Runtime {
             else {
                 return Err(Report::new(BranchOwnershipError::UnexpectedAnswer));
             };
-            if version.is_some_and(|version| version != page_version)
+            if start.is_some_and(|start| start != page_start)
+                || version.is_some_and(|version| version != page_version)
                 || total.is_some_and(|total| total != page_total)
                 || (page.is_empty() && offset < page_total)
             {
@@ -2399,8 +2416,13 @@ impl Runtime {
                 let order = service.view.load().branches.order().clone();
                 let table = BranchTable::from_wire(order, page_version, entries)
                     .ok_or_else(|| Report::new(BranchOwnershipError::UnexpectedAnswer))?;
-                return Ok(OwnersTable { owner, table });
+                return Ok(OwnersTable {
+                    owner,
+                    start: page_start,
+                    table,
+                });
             }
+            start = Some(page_start);
             version = Some(page_version);
             total = Some(page_total);
         }

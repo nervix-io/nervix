@@ -247,6 +247,24 @@ impl ProcessorParts {
         self.holding(key).map(|parts| parts.incarnation())
     }
 
+    /// Whether the owner that decides about this unit's partition now began without the branch the
+    /// unit holds for `key`, although the branch had begun by then.
+    pub(super) fn owner_began_without(&self, key: &Option<BranchKey>) -> bool {
+        let HeldProcessorParts::Parametrized { partition, .. } = &self.held else {
+            return false;
+        };
+        let Some(view) = partition.current() else {
+            return false;
+        };
+        let held = self.with_held(key, |parts, part| {
+            (parts.incarnation(), part.activity.clone())
+        });
+        let Some((incarnation, activity)) = held else {
+            return false;
+        };
+        view.began_without(incarnation, activity.latest().at)
+    }
+
     /// The partition epoch in which this unit last took `key`'s branch over from another unit.
     pub(super) fn claimed_in_of(
         &self,

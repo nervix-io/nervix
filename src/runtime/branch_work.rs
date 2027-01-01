@@ -116,7 +116,20 @@ enum Naming {
     /// At least one table holds the branch.
     Named(Vec<TableWord>),
     /// The branch is over: no table that decides about it holds it any more.
-    Over,
+    Over(BranchEnd),
+}
+
+/// How a branch that is over came to its end, as far as the tables on this node tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BranchEnd {
+    /// The partition decided it: the branch's `TTL` passed, the partition made room for another
+    /// one, or another partition has the branch.
+    Decided,
+    /// Nobody decided it. The partition's owner was lost, and the next one went on from a copy of
+    /// the registry that was made before the branch began.
+    Lost,
+    /// The table that let the branch go had never named it here, so it does not tell.
+    Unknown,
 }
 
 /// What the table of one view says about a branch.
@@ -203,7 +216,7 @@ impl Naming {
     fn is_living(&self) -> bool {
         let words = match self {
             Self::Unnamed => return true,
-            Self::Over => return false,
+            Self::Over(_) => return false,
             Self::Named(words) => words,
         };
         let is_decided = words.iter().any(|word| word.is_current && word.decides());
@@ -257,7 +270,7 @@ impl Naming {
     /// has no table of it. `partition` is whom to wake when the branch is finished here. What was
     /// finished since the partition began to drain the branch is still to be looked at.
     fn close(&mut self, view: ViewGeneration, partition: &Arc<Notify>) {
-        if matches!(self, Self::Over) {
+        if matches!(self, Self::Over(_)) {
             return;
         }
         let finished = self.word_of(view).is_some_and(|word| word.finished);
@@ -269,16 +282,29 @@ impl Naming {
         });
     }
 
-    /// The table of `view` does not hold the branch. That ends the branch unless another table
-    /// decides about it, which one that only gave the branch away does not.
-    fn lose(&mut self, view: ViewGeneration) {
-        if let Self::Named(words) = self {
-            words.retain(|word| word.view != view);
-            if words.iter().any(TableWord::decides) {
-                return;
+    /// The table of `view` does not hold the branch, and `end` is how the branch ended by what that
+    /// table tells. It ends the branch unless another table decides about it, which one that only
+    /// gave the branch away does not.
+    ///
+    /// A branch that the table before drained or had given away was leaving the partition by the
+    /// partition's own decision, whatever became of its owner afterwards.
+    fn lose(&mut self, view: ViewGeneration, end: BranchEnd) {
+        let end = match self.word_of(view).map(|word| &word.standing) {
+            Some(BranchStanding::Draining(_) | BranchStanding::Released) => BranchEnd::Decided,
+            Some(BranchStanding::Living) | None => end,
+        };
+        match self {
+            // The table that ended the branch told how, and a later one knows no better.
+            Self::Over(_) => return,
+            Self::Named(words) => {
+                words.retain(|word| word.view != view);
+                if words.iter().any(TableWord::decides) {
+                    return;
+                }
             }
+            Self::Unnamed => {}
         }
-        *self = Self::Over;
+        *self = Self::Over(end);
     }
 
     /// Nobody goes by the table of `view` any more. That ends the branch only if no other table
@@ -289,7 +315,17 @@ impl Naming {
         };
         words.retain(|word| word.view != view);
         if words.is_empty() {
-            *self = Self::Over;
+            *self = Self::Over(BranchEnd::Unknown);
+        }
+    }
+
+    /// How the branch ended, or nothing while a table holds it. Of one that no table has named here
+    /// nobody can tell.
+    fn end(&self) -> Option<BranchEnd> {
+        match self {
+            Self::Unnamed => Some(BranchEnd::Unknown),
+            Self::Named(_) => None,
+            Self::Over(end) => Some(*end),
         }
     }
 }
@@ -333,7 +369,7 @@ impl BranchWork {
     /// The count of a branch that is over, for what outlived it here. Nothing starts in it, unless
     /// a table names the branch after all.
     pub(crate) fn removed(key: BranchKey, incarnation: u64, clock: DomainClockLifecycle) -> Self {
-        Self::with(key, incarnation, clock, Naming::Over)
+        Self::with(key, incarnation, clock, Naming::Over(BranchEnd::Unknown))
     }
 
     fn with(key: BranchKey, incarnation: u64, clock: DomainClockLifecycle, naming: Naming) -> Self {
@@ -435,7 +471,13 @@ impl BranchWork {
 
     /// Whether the branch is over, so that its parts take nothing of it any more.
     pub(crate) fn is_removed(&self) -> bool {
-        matches!(self.0.count.lock().naming, Naming::Over)
+        matches!(self.0.count.lock().naming, Naming::Over(_))
+    }
+
+    /// How the branch ended, for a unit that ends its part of it because the partition's table does
+    /// not name it. Nothing while a table on this node holds the branch.
+    pub(crate) fn end(&self) -> Option<BranchEnd> {
+        self.0.count.lock().naming.end()
     }
 
     /// Completes once the branch lives. A draining branch lives again when its partition gets
@@ -512,9 +554,10 @@ impl BranchWork {
         self.0.decided.notify_waiters();
     }
 
-    /// Record that the table of `view` does not hold the branch.
-    pub(crate) fn let_go(&self, view: ViewGeneration) {
-        self.0.count.lock().naming.lose(view);
+    /// Record that the table of `view` does not hold the branch, which ended by `end` as far as
+    /// that table tells.
+    pub(crate) fn let_go(&self, view: ViewGeneration, end: BranchEnd) {
+        self.0.count.lock().naming.lose(view, end);
         self.0.decided.notify_waiters();
     }
 

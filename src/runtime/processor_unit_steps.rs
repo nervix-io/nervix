@@ -467,9 +467,9 @@ fn checkpointed_lifecycle(
     })
 }
 
-/// Stop exactly the local handles whose lifetime the partition owner removed or replaced, except one
-/// that a step or a reset is changing. Returns how many of those branches a restore had continued
-/// from a copy, without any list of branches known to have named them since.
+/// Stop exactly the local handles whose lifetime the partition owner removed or replaced, except
+/// one that a step or a reset is changing. Returns how many of those branches the partition lost,
+/// instead of having ended them.
 pub(super) fn begin_owner_removals(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
@@ -495,6 +495,7 @@ fn begin_branch_stops(
     steps: &mut UnitSteps,
 ) -> usize {
     let mut stopping = Vec::new();
+    let mut lost = 0_usize;
     for key in keys {
         let Some(slot) = parts.get(&key) else {
             continue;
@@ -514,7 +515,12 @@ fn begin_branch_stops(
                 Some(BranchEvictionReason::Lru),
             )
         );
-        if slot.live().is_some() {
+        if let Some(branch) = slot.live() {
+            if parts.has_lost(&key, branch) {
+                lost = lost
+                    .checked_add(1)
+                    .assured("each lost branch is one entry of a map in memory");
+            }
             parts.replace_slot(&key, Arc::new(slot.changing()));
             stopping.push(ChangingBranch { key, slot });
         } else {
@@ -538,17 +544,8 @@ fn begin_branch_stops(
         }
     }
     if stopping.is_empty() {
-        return 0;
+        return lost;
     }
-    let unlisted_copies = stopping
-        .iter()
-        .filter(|branch| {
-            branch
-                .slot
-                .live()
-                .is_some_and(ProcessorBranchTask::is_an_unlisted_copy)
-        })
-        .count();
     steps.start_branch_step(
         StepReach::Removing,
         stop_branches(
@@ -559,7 +556,7 @@ fn begin_branch_stops(
             context.runtime_handle.graceful_task_stop(),
         ),
     );
-    unlisted_copies
+    lost
 }
 
 /// Applies the stops of removed branches: each stopped branch leaves the unit.

@@ -1049,26 +1049,3 @@ pub(super) fn report_continued_branches(
          branch took in after its copy is lost unless its source sends it again"
     );
 }
-
-/// Report at `info` the `branches` branches of `correlator` in `domain` that ended although a
-/// restore had brought them back with waiting records, because their parametrizer partition's list
-/// of branches does not name them.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "one processor restore compares its branches with their partition's list once"
-    )
-)]
-pub(super) fn report_lost_branches(domain: &DomainName, correlator: &ModelName, branches: usize) {
-    if branches == 0 {
-        return;
-    }
-    info!(
-        domain = domain.as_str(),
-        correlator = correlator.as_str(),
-        branches,
-        "correlator branches ended because their parametrizer's list of branches does not name \
-         them; every waiting record their copies held is lost"
-    );
-}

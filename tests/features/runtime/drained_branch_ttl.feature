@@ -494,6 +494,12 @@ Feature: A branch's TTL counts from the moment the branch is drained
       domain="{{domain}}"
       window="triples"
       """
+    # The partition ended both branches itself, so neither counts as lost.
+    And node "<holder_node>" observability metric "nervix_graph_node_lost_branches_total" with labels is eventually absent
+      """
+      domain="{{domain}}"
+      node="triples"
+      """
     # Each key's next window starts empty: two rows from before would close it on the first new one.
     When http payload is acknowledged within "60s" by node "node-1" with host "quiet-{{test_id}}.example.com" path "/parcels"
       """

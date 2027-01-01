@@ -538,6 +538,9 @@ impl Runtime {
         {
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
         }
+        let owners_start = view
+            .start
+            .assured("a view that shows an owner's table was made from one, which has its start");
         // The owner's own view holds its complete table. Beside it, the view can count a branch the
         // table does not name, which is no answer.
         let branches = view.len();
@@ -563,6 +566,7 @@ impl Runtime {
         loop {
             let response = BranchOwnershipResponse {
                 result: Ok(BranchOwnershipAnswer::Table {
+                    start: owners_start,
                     version: view.version,
                     total,
                     entries,

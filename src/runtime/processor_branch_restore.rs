@@ -480,38 +480,6 @@ impl InstalledBranches {
     }
 }
 
-/// Report the `branches` branches of a unit that a restore brought back from their copies and that
-/// ended because the partition's list of branches does not name them.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "a unit compares the copies its restore brought back with its partition's list \
-                  once"
-    )
-)]
-pub(super) fn report_lost_copies(
-    context: &ProcessorRuntimeContext,
-    template: &BranchTemplate,
-    branches: usize,
-) {
-    let processor = ModelName::from(&template.owner.node.identifier);
-    match template.owner.node.kind {
-        ModelKind::Reorderer => {
-            held_copy::report_lost_branches(&context.domain, &processor, branches);
-        }
-        ModelKind::Correlator => {
-            correlator_state::report_lost_branches(&context.domain, &processor, branches);
-        }
-        _ => WindowRecoveries::report_lost_branches(
-            &context.runtime_handle,
-            &context.domain,
-            &processor,
-            branches,
-        ),
-    }
-}
-
 impl PendingProcessorBranchRestore {
     /// Subscribes, as an attempt begins and before it reads anything, to what ends a cause it may
     /// fail on, so what arrives while it runs ends the wait of a failure it meets.

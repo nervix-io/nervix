@@ -427,6 +427,7 @@ fn a_node_names_a_finished_branch_once_and_again_after_it_took_in_the_whole_tabl
     );
     let owners_table = |owner: &ParametrizerPartition| OwnersTable {
         owner: node("node-1"),
+        start: owner.start,
         table: owner.table.clone(),
     };
     follower.replace_view(owners_table(&owner), &former);

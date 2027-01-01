@@ -405,11 +405,13 @@ pub(super) async fn run_processor_unit_with_relays(
     // command waits and the unit looked after what waited with it.
     let mut ending = None::<UnitEnding>;
     let mut owner_removal_due = false;
-    // Whether the unit brought windows back from running copies, or a reorderer's branches back
-    // with the rows of theirs, and has yet to compare those branches with its partition's list. A
-    // node recovers that list apart from the copies, so the list can lack a branch whose copy came
-    // back: the unit ends that branch, and reports the rows its copy held as lost.
+    // Whether the unit brought windows back from running copies, or a reorderer's or a correlator's
+    // branches back with what theirs held, and has yet to compare those branches with its
+    // partition's list. A node recovers that list apart from the copies, so the list can lack a
+    // branch whose copy came back, and the unit ends that branch.
     let mut copies_await_list = false;
+    // The branches the unit ended because the partition lost them, until it reports them.
+    let mut lost_branches = LostBranches::default();
     // Whether the lists this node knows may decide about the branches the unit restored. Until
     // their owners confirmed them the unit ends no branch by them.
     let mut confirmation = ListConfirmation::without_restored_branches();
@@ -736,12 +738,18 @@ pub(super) async fn run_processor_unit_with_relays(
                     }
                     Some(key)
                 });
-                let lost_copies = begin_owner_removals(
+                lost_branches.add(begin_owner_removals(
                     &restore_context,
                     &template,
                     stale,
                     &mut parts,
                     &mut steps,
+                ));
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a unit reports the branches its partition lost once, after it compared its \
+                     own with the partition's list",
+                    lost_branches.report(&restore_context, &template)
                 );
                 // A branch that holds back the rows it continued with learns here that the list
                 // names it, and passes them on.
@@ -752,12 +760,6 @@ pub(super) async fn run_processor_unit_with_relays(
                     lists.confirm(&parts)
                 );
                 if copies_await_list {
-                    nervix_primitives::expect_lint!(
-                        nervix::lifecycle_call,
-                        "a unit compares the copies its restore brought back with its partition's \
-                         list once",
-                        report_lost_copies(&restore_context, &template, lost_copies)
-                    );
                     copies_await_list = !every_branch_compared || branches_wait;
                 }
                 if let Some(moves) = moves.as_mut() {
@@ -1247,21 +1249,14 @@ pub(super) async fn run_processor_unit_with_relays(
                         // begins. A running step that changes single branches or visits all of them
                         // ends first.
                         if !steps.branch_step_runs() && !steps.visits_whole_unit() {
-                            let lost_copies = begin_owner_removals(
+                            lost_branches.add(begin_owner_removals(
                                 &restore_context,
                                 &template,
                                 std::iter::once(found.key.clone()),
                                 &mut parts,
                                 &mut steps,
-                            );
-                            if copies_await_list {
-                                nervix_primitives::expect_lint!(
-                                    nervix::lifecycle_call,
-                                    "a unit compares the copies its restore brought back with its \
-                                     partition's list once",
-                                    report_lost_copies(&restore_context, &template, lost_copies)
-                                );
-                            }
+                            ));
+                            owner_removal_due |= lost_branches.await_report();
                         }
                         // The end of a step makes the unit look again. A branch whose state had moved
                         // on leaves without one, and its batch is found again at once.
@@ -1825,6 +1820,12 @@ pub(super) async fn run_processor_unit_with_relays(
         }
     }
 
+    // A batch can have ended a lost branch after the unit compared its branches for the last time.
+    nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "a unit that ends reports the branches its partition lost, if it has yet to",
+        lost_branches.report(&restore_context, &template)
+    );
     // The unit ends, so a sync still waiting here looks it up again where it runs next.
     drop(asked_syncs);
     let mut handoff_response = None;

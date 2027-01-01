@@ -120,10 +120,20 @@ pub(super) fn hear_table(
     version: u64,
     branches: impl IntoIterator<Item = (BranchKey, u64)>,
 ) -> bool {
-    let followed = OwnersTable {
-        owner: service.scheduled_owner.clone(),
-        table: test_fixtures::test_table(version, branches),
-    };
+    hear_table_of(runtime, service, test_table_start(), version, branches)
+}
+
+/// The same for the table of an owner that began with `start`.
+pub(super) fn hear_table_of(
+    runtime: &Runtime,
+    service: &ParametrizerPartitionService,
+    start: BranchTableStart,
+    version: u64,
+    branches: impl IntoIterator<Item = (BranchKey, u64)>,
+) -> bool {
+    let owner = service.scheduled_owner.clone();
+    let followed =
+        test_fixtures::owners_test_table(owner, version, branches).of_owner_begun_with(start);
     let heard = service.view.load().heard;
     let question = service.confirmation.begin_question();
     let former = runtime.former_views(service);
@@ -159,7 +169,7 @@ pub(super) fn hear(
 }
 
 /// The count that the view of `service` has for `key`'s branch of `incarnation`.
-fn count_in(
+pub(super) fn count_in(
     service: &ParametrizerPartitionService,
     key: &BranchKey,
     incarnation: u64,
@@ -477,10 +487,11 @@ async fn a_part_of_a_branch_that_an_outdated_table_has_passed_goes_on_by_the_pre
     );
 
     let present = || async {
-        Ok(OwnersTable {
-            owner: node("node-2"),
-            table: test_fixtures::test_table(6, [(tenant("acme"), 1), (tenant("gamma"), 4)]),
-        })
+        Ok(test_fixtures::owners_test_table(
+            node("node-2"),
+            6,
+            [(tenant("acme"), 1), (tenant("gamma"), 4)],
+        ))
     };
     let told = service
         .install_table(|| runtime.former_views(service), present)
@@ -814,10 +825,11 @@ async fn a_view_that_was_replaced_takes_nothing_in() {
     assert!(!hear(&runtime, &replaced, &gamma, 2, Create));
     assert!(!hear_table(&runtime, &replaced, 3, [(gamma.clone(), 2)]));
     let late = || async {
-        Ok(OwnersTable {
-            owner: node("node-2"),
-            table: test_fixtures::test_table(3, [(tenant("gamma"), 2)]),
-        })
+        Ok(test_fixtures::owners_test_table(
+            node("node-2"),
+            3,
+            [(tenant("gamma"), 2)],
+        ))
     };
     let held = replaced
         .install_table(FormerViews::default, late)
