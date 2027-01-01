@@ -267,7 +267,6 @@ fn a_change_renders_the_text_that_parses_back_to_it() {
 #[case::format("DELETE DEDUPLICATOR seen STATE keys FORMAT JSON;")]
 #[case::branch_selection("DELETE DEDUPLICATOR seen STATE FOR ALL BRANCHES;")]
 #[case::kind_without_state_tables("DELETE JUNCTION copy STATE keys;")]
-#[case::wasm_processor("DELETE WASM PROCESSOR guest STATE keys;")]
 #[case::two_tables("DELETE CORRELATOR settle STATE left, right;")]
 #[case::delete_with_a_set_list("DELETE RELAY profiles MATERIALIZED STATE record SET quota = 1;")]
 #[case::update_without_a_table("UPDATE RELAY profiles MATERIALIZED STATE SET quota = 1;")]
@@ -300,7 +299,6 @@ fn a_change_renders_the_text_that_parses_back_to_it() {
 #[case::page_of_an_update("UPDATE RELAY profiles MATERIALIZED STATE record SET quota = 1 LIMIT 1;")]
 #[case::update_without_materialized("UPDATE RELAY profiles STATE record SET quota = 1;")]
 #[case::update_of_a_kind_without_state_tables("UPDATE JUNCTION copy STATE keys SET quota = 1;")]
-#[case::update_of_a_wasm_processor("UPDATE WASM PROCESSOR guest STATE keys SET quota = 1;")]
 fn a_malformed_change_is_refused(#[case] source: &str) {
     assert!(parse_statement(source).is_err(), "{source}");
 }

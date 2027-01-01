@@ -238,7 +238,7 @@ Feature: Coordinated WASM processor state reset
       """
       {"tenant":"alpha"}
       """
-    And WASM processor "counting_guest" state reset for branch fails
+    And WASM processor "counting_guest" state reset for branch with the same request fails
       """
       {"tenant":"beta"}
       """

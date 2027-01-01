@@ -736,8 +736,12 @@ struct ScenarioWorld {
     /// The exact source of the last request a named client submitted, which the spans of that
     /// request's diagnostics index.
     last_client_request: Option<String>,
-    /// Reused when a coordinated WASM reset is retried after an ambiguous or failed response.
-    wasm_state_reset_reference: Option<nervix_models::CommandExecutionReference>,
+    /// Reused when a coordinated WASM reset for the same processor and target is retried after an
+    /// ambiguous or failed response, while distinct branches receive distinct request references.
+    wasm_state_reset_references: BTreeMap<String, nervix_models::CommandExecutionReference>,
+    /// The most recently used coordinated WASM reset reference, for explicit conflict checks that
+    /// submit a different scope under the same request reference.
+    last_wasm_state_reset_reference: Option<nervix_models::CommandExecutionReference>,
     /// The plan block `DESCRIBE RELOCATION` returned, so the executing `RELOCATE` can be compared
     /// against it verbatim.
     saved_relocation_plan: Option<String>,
@@ -10412,17 +10416,33 @@ async fn when_fresh_wasm_reset_guest_initialization_succeeds_again(world: &mut S
 
 fn wasm_state_reset_reference(
     world: &mut ScenarioWorld,
+    processor: &str,
+    branch: Option<&[nervix_models::RemoteRuntimeField]>,
 ) -> nervix_models::CommandExecutionReference {
-    world
-        .wasm_state_reset_reference
-        .get_or_insert_with(|| {
+    let key = match branch {
+        None => format!("{processor}:unparametrized"),
+        Some(fields) => {
+            let mut ordered = fields
+                .iter()
+                .map(|field| format!("{}={:?}", field.name, field.value))
+                .collect::<Vec<_>>();
+            ordered.sort();
+            format!("{processor}:{}", ordered.join(","))
+        }
+    };
+    let reference = world
+        .wasm_state_reset_references
+        .entry(key)
+        .or_insert_with(|| {
             nervix_models::CommandExecutionReference::parse(format!(
                 "wasm-state-reset-{}",
                 uuid::Uuid::now_v7()
             ))
             .assured("the generated UUID uses only execution-reference characters")
         })
-        .clone()
+        .clone();
+    world.last_wasm_state_reset_reference = Some(reference.clone());
+    reference
 }
 
 /// The prefix every guest-requested reset is coordinated under, which is what tells a guest's
@@ -10534,7 +10554,7 @@ async fn reset_wasm_processor_branch(
     processor: String,
     branch: Vec<nervix_models::RemoteRuntimeField>,
 ) -> error_stack::Result<(), WasmStateResetRequestError> {
-    let reference = wasm_state_reset_reference(world);
+    let reference = wasm_state_reset_reference(world, &processor, Some(&branch));
     reset_wasm_processor_branch_with_reference(world, processor, reference, branch).await
 }
 
@@ -10604,8 +10624,8 @@ async fn when_wasm_processor_state_is_reset_through_node_for_branch(
     step: &Step,
 ) {
     let node = expand_placeholders(world, &node);
-    let reference = wasm_state_reset_reference(world);
     let branch = wasm_state_reset_branch(step);
+    let reference = wasm_state_reset_reference(world, &processor, Some(&branch));
     reset_wasm_processor_branch_through_node(world, node, processor, reference, branch)
         .await
         .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
@@ -10619,11 +10639,28 @@ async fn when_wasm_processor_state_reset_through_node_for_branch_fails(
     step: &Step,
 ) {
     let node = expand_placeholders(world, &node);
-    let reference = wasm_state_reset_reference(world);
     let branch = wasm_state_reset_branch(step);
+    let reference = wasm_state_reset_reference(world, &processor, Some(&branch));
     let error = reset_wasm_processor_branch_through_node(world, node, processor, reference, branch)
         .await
         .expect_err("the WASM processor state reset through the selected node must fail");
+    world.last_command_error = Some(format!("{error:#}"));
+}
+
+#[when(expr = "WASM processor {string} state reset for branch with the same request fails")]
+async fn when_wasm_processor_state_reset_for_branch_with_the_same_request_fails(
+    world: &mut ScenarioWorld,
+    processor: String,
+    step: &Step,
+) {
+    let reference = world
+        .last_wasm_state_reset_reference
+        .clone()
+        .expect("a prior WASM state reset must have recorded a request reference");
+    let branch = wasm_state_reset_branch(step);
+    let error = reset_wasm_processor_branch_with_reference(world, processor, reference, branch)
+        .await
+        .expect_err("reusing one request reference for a different scope must fail");
     world.last_command_error = Some(format!("{error:#}"));
 }
 
@@ -10650,7 +10687,7 @@ async fn when_unparametrized_wasm_processor_state_is_reset(
     world: &mut ScenarioWorld,
     processor: String,
 ) {
-    let reference = wasm_state_reset_reference(world);
+    let reference = wasm_state_reset_reference(world, &processor, None);
     let leader = current_leader_node(world).await;
     let domain = nervix_models::DomainName::try_from(world.domain.as_str())
         .expect("the scenario domain must be valid");
