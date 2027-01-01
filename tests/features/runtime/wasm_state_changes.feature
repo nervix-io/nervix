@@ -147,6 +147,27 @@ Feature: Changing WASM guest state tables through the guest's own functions
       key={"tenant":"eta"} | "value":10 | "entries_count":5 | "entries_sum":127
       key={"tenant":"gamma"} | "value":12 | "entries_count":6 | "entries_sum":70
       """
+    # Restarting the domain recreates every branch task without a live guest instance or cached
+    # routing snapshot. A state-table DELETE must still instantiate from the saved state and apply
+    # before any callback arrives on the restarted branch.
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      START;
+      DELETE WASM PROCESSOR guest_entries STATE entries WHERE branch.tenant = 'gamma' AND state.value = 20;
+      """
+    Then the last command output contains
+      """
+      deleted 1 row of table 'entries' of wasm_processor 'guest_entries'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW WASM PROCESSOR guest_entries STATE entries WHERE branch.tenant = 'gamma';
+      """
+    Then the last command output does not contain
+      """
+      "state.value":20
+      """
 
     Examples:
       | cluster_size | replica_count |

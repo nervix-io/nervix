@@ -4199,7 +4199,7 @@ elif [[ "${scenario}" == surviving-copy || "${scenario}" == missing-copy || "${s
 elif [[ "${scenario}" == replaced-replica ]]; then
     scenario_topics=(chaos_replaced_input chaos_replaced_totals chaos_replaced_control_totals)
 elif [[ "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss || "${scenario}" == wasm-change-before-failover ]]; then
-    scenario_topics=(chaos_replica_loss_no_ack_input chaos_replica_loss_ack_input chaos_replica_loss_counted)
+    scenario_topics=(chaos_replica_loss_no_ack_input chaos_replica_loss_ack_input chaos_replica_loss_reset_input chaos_replica_loss_counted)
 elif [[ "${scenario}" == wasm-state-delete ]]; then
     scenario_topics=(chaos_wasm_delete_profiles chaos_wasm_delete_no_ack_input chaos_wasm_delete_ack_input chaos_wasm_delete_counted)
 elif [[ "${scenario}" == held-rows ]]; then

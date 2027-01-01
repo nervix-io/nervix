@@ -366,6 +366,14 @@ pub(in crate::runtime) async fn apply_wasm_state_change(
     if !matches!(context.state_reset, WasmGuestStateResetFence::Open) {
         return Err(StateChangeFailure::Interrupted);
     }
+    if let Err(error) = context.branch.refresh_domain_routing() {
+        tracing::warn!(
+            processor = %context.processor,
+            error = %format_args!("{error:#}"),
+            "failed to refresh domain routing before WASM guest state change"
+        );
+        return Err(StateChangeFailure::GuestFailed);
+    }
     ensure_live_instance(&context, compiled, instance).await?;
 
     let layout = StdArc::new(SchemaField::arrow_schema(&request.columns));
@@ -408,13 +416,31 @@ async fn ensure_live_instance(
     let Some(guest_input_relay) = context.input_relays.first() else {
         return Err(StateChangeFailure::GuestFailed);
     };
-    let Ok(input_schema) = context.branch.relay_schema(guest_input_relay) else {
-        return Err(StateChangeFailure::GuestFailed);
+    let input_schema = match context.branch.relay_schema(guest_input_relay) {
+        Ok(schema) => schema,
+        Err(error) => {
+            tracing::warn!(
+                processor = %context.processor,
+                relay = %guest_input_relay,
+                error = %format_args!("{error:#}"),
+                "failed to resolve input relay schema for WASM guest state change"
+            );
+            return Err(StateChangeFailure::GuestFailed);
+        }
     };
     let mut output_schemas = Vec::with_capacity(context.output_routes.routes.len());
     for route in &context.output_routes.routes {
-        let Ok(schema) = context.branch.relay_schema(&route.relay) else {
-            return Err(StateChangeFailure::GuestFailed);
+        let schema = match context.branch.relay_schema(&route.relay) {
+            Ok(schema) => schema,
+            Err(error) => {
+                tracing::warn!(
+                    processor = %context.processor,
+                    relay = %route.relay,
+                    error = %format_args!("{error:#}"),
+                    "failed to resolve output relay schema for WASM guest state change"
+                );
+                return Err(StateChangeFailure::GuestFailed);
+            }
         };
         output_schemas.push((route.relay.clone(), schema));
     }
