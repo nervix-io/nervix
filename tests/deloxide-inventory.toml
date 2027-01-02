@@ -5462,6 +5462,18 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads send through relays for longer than one ten-second step and make senders wait, which is when a relay unit's tracked lock on its recent waits is taken; a description and the periodic graph snapshot take it as well. It is a leaf lock: nothing else is acquired and nothing waits while it is held. The Shuttle checks in src/runtime/relay_boundary_waits_shuttle_tests.rs cover the counts beside it."
+path = "src/metrics/relay_waits.rs"
+workloads = [
+  "scenario.diagnostic-nodes",
+  "stress.diagnostic-nodes",
+  "scenario.forced-failover-delivery",
+  "stress.forced-failover-delivery",
+  "scenario.relay-partition-failover",
+  "stress.relay-partition-failover",
+]
+
+[[owner]]
 path = "src/metrics/state_changes.rs"
 workloads = ["scenario.wasm-state-changes", "stress.wasm-state-changes"]
 

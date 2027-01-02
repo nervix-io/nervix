@@ -460,7 +460,9 @@ Once the places of a branch are taken, its next senders wait in line and get a p
 they came. Each of them has at most one batch in the line. The producers of the branch on another
 node are one sender in the owner's line and take turns among themselves. A sender waits for its
 place before it comes to the relay's gates, so a change that fences the relay never waits for one of
-them.
+them. `nervix_relay_waiting_senders` counts the senders that wait now, and
+`nervix_relay_wait_seconds` how long each send waited; see [Waiting
+Senders](metrics-and-observability.md#waiting-senders).
 
 A route of an ingestor or a reingestor takes nothing further from its source while a batch in its
 hand waits, whatever the branch of the next one. Branches are isolated from each other inside a
@@ -742,10 +744,12 @@ its rendering against the session's reply bound; a row that can never fit is ref
 the command's unsuccessful disposition and use the requested text or JSON format.
 
 `DESCRIBE RELAY <relay>` reports the owner and state replicas immediately after `kind: RELAY`, then
-the logical definition and the owner's buffer-utilization metrics. An ordinary relay reports
+the logical definition, the owner's buffer-utilization metrics and, for every node that runs or
+feeds the relay, how its senders wait
+([`relay_waits`](metrics-and-observability.md#describe-metrics)). An ordinary relay reports
 `replicas: -`. Traffic metrics remain on the producing or consuming runtime-node edge. A partitioned
 relay reports its partition count and then one line per partition in place of the owner and replica
-lines, and its metric lines come from every partition owner, each naming its partition:
+lines, and its buffer metrics come from every partition owner. Each metric line names its partition:
 
 ```text
 partitions: 4

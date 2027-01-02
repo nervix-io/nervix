@@ -180,6 +180,15 @@ impl DeferredOwnerState {
             .any(|queue| queue.batches.iter().any(|entry| entry.batch.key == *key))
     }
 
+    /// Whether a batch of `key` for `unit` has to let the deferred batches of its branch go first. A
+    /// handoff that is active for the unit takes it in behind them instead.
+    fn holds_back(&self, unit: Unit, key: &Option<BranchKey>) -> bool {
+        !self.dropped
+            && !self.retired
+            && !self.handoff_units.contains_key(&unit)
+            && self.has_batch_for(key)
+    }
+
     fn clear_services_if_idle(&mut self) {
         if !self.is_active() {
             self.target_services = None;
@@ -561,6 +570,11 @@ impl DeferredOwnerDeliveries {
         }
     }
 
+    /// Whether [`Self::wait_until_drained_or_handoff`] has something to wait for now.
+    pub(in crate::runtime) fn holds_back(&self, unit: Unit, key: &Option<BranchKey>) -> bool {
+        self.is_active() && self.state.lock().holds_back(unit, key)
+    }
+
     /// Waits until either no deferred batch for `key` remains queued OR `unit` has an active
     /// swap handoff (so a producer during a retry swap appends in FIFO order behind earlier
     /// deferred batches instead of stalling the swap).
@@ -576,15 +590,8 @@ impl DeferredOwnerDeliveries {
         loop {
             nervix_primitives::task::consume_budget().await;
             changes.borrow_and_update();
-            {
-                let state = self.state.lock();
-                if state.dropped
-                    || state.retired
-                    || state.handoff_units.contains_key(&unit)
-                    || !state.has_batch_for(key)
-                {
-                    return;
-                }
+            if !self.state.lock().holds_back(unit, key) {
+                return;
             }
             if changes.changed().await.is_err() {
                 return;

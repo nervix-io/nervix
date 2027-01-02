@@ -83,6 +83,7 @@ mod peer_resolver;
 mod peer_target;
 mod pool;
 mod publication_rehearsal;
+mod relay_waits;
 mod request;
 mod retry;
 mod runtime_state;
@@ -161,6 +162,9 @@ pub use peer_target::PeerTarget;
 pub use pool::PoolClass;
 pub use publication_rehearsal::{
     PublicationRehearsalRequest, PublicationRehearsalStep, RehearsedParkedRecords, RehearsedShare,
+};
+pub use relay_waits::{
+    DescribeRelayWaitsRequest, DescribeRelayWaitsResponse, RelayUnitWaits, RelayWaitPercentiles,
 };
 use request::RequestState;
 // This is already the public supertrait and response bound of the typed request contracts.

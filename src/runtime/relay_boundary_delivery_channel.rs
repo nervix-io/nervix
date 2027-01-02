@@ -70,6 +70,11 @@ impl<'a> RelayDeliveryChannel<'a> {
         }
     }
 
+    /// Whether the delivery's route or its producer ended.
+    pub(in crate::runtime) fn is_cancelled(self) -> bool {
+        self.slot.cancellation().is_cancelled() || self.producer_ended()
+    }
+
     pub(in crate::runtime) async fn cancelled(self) {
         if let Some(lifetime) = self.producer_lifetime {
             nervix_primitives::select! {

@@ -880,14 +880,16 @@ impl Runtime {
         self.inner.metrics.dataflow_edge_statistics(domain, metric)
     }
 
-    pub(crate) fn dataflow_relay_buffer_statistics(
+    /// What this node knows of how full `relay` is and how its senders wait.
+    pub(crate) fn dataflow_relay_statistics(
         &self,
         domain: &DomainName,
         relay: &RelayName,
     ) -> nervix_dataflow_graph::DataflowStatistics {
+        let waits = self.describe_relay_waits(domain, relay);
         self.inner
             .metrics
-            .dataflow_relay_buffer_statistics(domain, relay)
+            .dataflow_relay_statistics(domain, relay, &waits)
     }
 
     pub(crate) fn dataflow_edge_branch_statistics(

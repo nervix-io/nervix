@@ -30,10 +30,12 @@ use nervix_primitives::{
 use prometheus::{
     Gauge, GaugeVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
     core::{Collector, Desc},
-    proto::{LabelPair, Metric, MetricFamily, MetricType},
+    proto::{Metric, MetricFamily, MetricType},
 };
 
-use super::{MetricKey, PROMETHEUS_LABELS, RuntimeMetrics, prometheus_label_values};
+use super::{
+    MetricKey, PROMETHEUS_LABELS, RuntimeMetrics, exported_labels, prometheus_label_values,
+};
 
 const STATE_BYTES: &str = "inferencer_state_bytes";
 const SESSIONS: &str = "inferencer_sessions";
@@ -209,22 +211,10 @@ impl InferencerStateMetricSeries {
         }
         let mut metrics = Vec::with_capacity(live.len());
         for children in &live {
-            let mut labels = Vec::with_capacity(PROMETHEUS_LABELS.len());
-            for (name, value) in PROMETHEUS_LABELS
-                .iter()
-                .zip(prometheus_label_values(&children.key))
-            {
-                let mut label = LabelPair::default();
-                label.set_name((*name).to_owned());
-                label.set_value(value.into_owned());
-                labels.push(label);
-            }
-            // Sorted by name, as every family of the registry renders its labels.
-            labels.sort_by(|left, right| left.name().cmp(right.name()));
             let mut gauge = prometheus::proto::Gauge::default();
             gauge.set_value(children.session_bytes().approx_into());
             let mut metric = Metric::default();
-            metric.set_label(labels);
+            metric.set_label(exported_labels(&children.key));
             metric.set_gauge(gauge);
             metrics.push(metric);
         }

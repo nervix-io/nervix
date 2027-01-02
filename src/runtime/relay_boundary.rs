@@ -215,6 +215,16 @@ impl RelayOutboundSlot {
         }
     }
 
+    /// The turn on this channel, if its route still stands and no delivery has the turn now.
+    pub(super) fn try_lock_for_delivery(
+        &self,
+    ) -> Option<nervix_primitives::sync::MutexGuard<'_, ()>> {
+        if self.cancellation.is_cancelled() {
+            return None;
+        }
+        self.gate.try_lock().ok()
+    }
+
     pub(super) fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
     }
@@ -644,7 +654,7 @@ impl RelayBoundaryFanout {
     }
 
     /// Every unit the relay has had on this node.
-    fn units(&self) -> Vec<Arc<RelayUnit>> {
+    pub(super) fn units(&self) -> Vec<Arc<RelayUnit>> {
         match &self.0.units {
             RelayUnits::Unparametrized { unit, .. } => vec![unit.clone()],
             RelayUnits::Parametrized { units, .. } => units.lock().values().cloned().collect(),
@@ -1701,6 +1711,8 @@ impl Runtime {
             session_executor,
         });
         owned_unit.begin_ownership(owned.clone());
+        // The unit's owner says that nobody waits, also before the first batch comes.
+        self.relay_unit_waits(domain, relay, owned_unit);
         Ok(RelayUnitOwner {
             fanout: services.fanout.clone(),
             metrics,
@@ -1780,6 +1792,10 @@ mod tests;
 #[path = "relay_boundary_keepalive_tests.rs"]
 mod keepalive_tests;
 
+#[cfg(test)]
+#[path = "relay_boundary_waits_tests.rs"]
+mod waits_tests;
+
 #[cfg(all(test, feature = "testing"))]
 #[path = "relay_boundary_reroute_tests.rs"]
 mod reroute_tests;
@@ -1803,3 +1819,7 @@ mod branch_readers_shuttle_tests;
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "relay_boundary_hold_shuttle_tests.rs"]
 mod hold_shuttle_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "relay_boundary_waits_shuttle_tests.rs"]
+mod waits_shuttle_tests;

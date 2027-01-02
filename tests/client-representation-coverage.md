@@ -47,8 +47,9 @@ the complete equality assertion.
   selected order and branch association are the oracle. Selection of no rows emits no frames;
   every encoded Row batch is nonempty.
 - The generic wire properties own no Arrow representation. Graph JSON, connector submission and
-  consumer payloads remain exact opaque text or bytes. There is no Row JSON conversion or implicit
-  cast in these assertions.
+  consumer payloads remain exact opaque text or bytes. The `dataflow-graph-json` property compares
+  the graph that Graph JSON describes. There is no Row JSON conversion or implicit cast in these
+  assertions.
 - A host spells a field name in any ASCII letter case, and the binding folds it to the
   vocabulary's lower-case name, so a name read back is the canonical spelling. The descriptor
   properties compare `nx_type` integers with the values the header declares, not with the

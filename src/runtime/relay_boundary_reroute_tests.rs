@@ -102,6 +102,11 @@ impl ForwardingNode {
     }
 }
 
+/// How many senders of relay `orders` wait on the node of `runtime` now.
+fn waiting_senders(runtime: &Runtime) -> u64 {
+    runtime.waiting_relay_senders(&domain("default"), &named("orders"))
+}
+
 fn acknowledged_batch() -> (RelayRecordBatch, AckSet, AckCompletion) {
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
@@ -524,6 +529,7 @@ async fn a_batch_its_owner_gave_back_waits_for_the_next_route_holding_no_gate() 
         !forward.is_finished(),
         "a batch its owner gave back waits for the next route of this node"
     );
+    assert_eq!(waiting_senders(&node.runtime), 1);
 
     let mut installation = FailoverInstallation::begin(&services);
     installation.wait_quiescent().await;
@@ -534,7 +540,69 @@ async fn a_batch_its_owner_gave_back_waits_for_the_next_route_holding_no_gate() 
         .expect("the batch goes on once the next route is in force")
         .expect("the delivery task joins")
         .expect("the unit's new owner admits the batch");
+    assert_eq!(waiting_senders(&node.runtime), 0);
     new_owner.assert_delivers_once(acks, completion).await;
+    former.stop_with_nothing_more().await;
+}
+
+/// The batches of one branch go to their owner one after another. While the owner has not decided
+/// about the first, its sender waits for the owner's answer and the sender behind it waits for its
+/// turn, so one sender waits for the relay on this node. A hold of the relay keeps the next one
+/// waiting just as well.
+#[nervix_primitives::test]
+async fn a_sender_behind_another_delivery_or_a_hold_waits_on_its_own_node() {
+    let ForwardingNode {
+        node,
+        services,
+        mut former,
+    } = ForwardingNode::start().await;
+    let runtime = &node.runtime;
+    let send = || {
+        let (batch, _acks, _completion) = acknowledged_batch();
+        spawn_forward(runtime, &services, batch)
+    };
+    let wait_until_waiting = async |senders: u64| {
+        timeout(HANG_GUARD, async {
+            while waiting_senders(runtime) != senders {
+                nervix_primitives::task::consume_budget().await;
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the senders of this node are counted");
+    };
+    let first = send();
+    let undecided = former.take_next().await;
+    assert_eq!(waiting_senders(runtime), 0);
+    let second = send();
+    wait_until_waiting(1).await;
+
+    let mut hold = services.fanout.engage_hold(
+        None,
+        RelayHold::Entries,
+        Instant::now() + Duration::from_secs(30),
+        "a change of the domain holds what enters the relay",
+    );
+    wait_quiescent(&mut hold, "a batch on its way to its owner holds no gate").await;
+    former.admit(undecided).await;
+    let sent = timeout(HANG_GUARD, first).await;
+    sent.expect("the owner answered")
+        .expect("the delivery task joins")
+        .expect("the owner admits the first batch");
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        waiting_senders(runtime),
+        1,
+        "the second sender has its turn and waits at the gate"
+    );
+
+    drop(hold);
+    former.admit_next().await;
+    let sent = timeout(HANG_GUARD, second).await;
+    sent.expect("the owner answered")
+        .expect("the delivery task joins")
+        .expect("the owner admits the second batch");
+    assert_eq!(waiting_senders(runtime), 0);
     former.stop_with_nothing_more().await;
 }
 
@@ -769,6 +837,7 @@ async fn a_delivery_whose_owner_left_waits_for_the_route_that_replaces_it_holdin
         !forward.is_finished(),
         "a change that leaves the route in force does not end the wait"
     );
+    assert_eq!(waiting_senders(&runtime), 1);
 
     let mut installation = FailoverInstallation::begin(&services);
     installation.wait_quiescent().await;

@@ -38,6 +38,7 @@ use super::{
     },
     *,
 };
+use crate::metrics::SenderWait;
 
 /// Who delivers a batch, and the name under which it waits for the answer.
 #[derive(Clone, Copy)]
@@ -162,6 +163,8 @@ struct HeldDelivery<'a> {
     /// The delivery's own admission bound.
     deadline: Instant,
     waits: RuntimeReconnectBackoff,
+    /// Counts the sender among those that wait for the relay here while the delivery is held.
+    waiting: Option<SenderWait>,
 }
 
 impl<'a> HeldDelivery<'a> {
@@ -183,6 +186,22 @@ impl<'a> HeldDelivery<'a> {
                 max: timing.retry_ceiling(),
                 settings: nervix_connector::RetryBackoffSettings::default(),
             },
+            waiting: None,
+        }
+    }
+
+    /// Counts the sender of `remote` among those that wait for the relay here, until the delivery
+    /// is held no longer. A batch that entered the relay at its owner on another node has its place
+    /// there.
+    fn begin_to_wait(&mut self, remote: &RelayPayload) {
+        if self.waiting.is_none()
+            && let RelayPayloadRoute::Ingress { .. } = &remote.route
+        {
+            self.waiting = Some(self.runtime.begin_wait_for_relay_unit(
+                &remote.domain,
+                &remote.relay,
+                remote.unit,
+            ));
         }
     }
 
@@ -191,12 +210,14 @@ impl<'a> HeldDelivery<'a> {
     /// admission bound passes.
     async fn look_again(
         &mut self,
+        remote: &RelayPayload,
         missing: Report<RuntimeError>,
     ) -> error_stack::Result<bool, RuntimeError> {
         let now = Instant::now();
         if now >= self.deadline {
             return Err(missing);
         }
+        self.begin_to_wait(remote);
         let ask_again = now
             .checked_add(self.waits.take_next_delay())
             .assured("a wait bounded by the retry ceiling fits the monotonic clock")
@@ -329,7 +350,7 @@ impl<'a> HeldDelivery<'a> {
                     return Ok(Some(target));
                 }
                 // The graph that divides the relay into this unit is not installed here yet.
-                if !self.look_again(Self::not_running(remote)).await? {
+                if !self.look_again(remote, Self::not_running(remote)).await? {
                     return Ok(None);
                 }
                 continue;
@@ -354,6 +375,7 @@ impl<'a> HeldDelivery<'a> {
                     None => std::future::pending().await,
                 }
             };
+            self.begin_to_wait(remote);
             nervix_primitives::select! {
                 biased;
                 () = self.sender.gone() => return Ok(None),
@@ -378,7 +400,7 @@ impl<'a> HeldDelivery<'a> {
             return Err(Report::new(RelayRefusal::ServiceLifetimeEnded)
                 .change_context(Self::not_taken_in(remote)));
         }
-        self.look_again(missing).await
+        self.look_again(remote, missing).await
     }
 
     /// What a delivery that is held for its relay fails with once its admission bound passes.
@@ -443,6 +465,7 @@ impl<'a> HeldDelivery<'a> {
                 })?;
             match self.bind(remote, arrival, &target.services).await {
                 Ok(part) => {
+                    self.waiting = None;
                     let route = part.part().unit().owner_route();
                     let entering = arrival.entering(remote, &route);
                     // The owner may have moved on since this node was found to be it.
@@ -488,7 +511,7 @@ impl<'a> HeldDelivery<'a> {
                         return Err(missing);
                     }
                     // The partition of the batch's branch is not installed here now.
-                    if !self.look_again(missing).await? {
+                    if !self.look_again(remote, missing).await? {
                         return Ok(None);
                     }
                 }
@@ -566,7 +589,7 @@ impl<'a> HeldDelivery<'a> {
                     if arrival.batch.key.is_none() {
                         return Err(missing);
                     }
-                    if !self.look_again(missing).await? {
+                    if !self.look_again(remote, missing).await? {
                         return Ok(None);
                     }
                 }
@@ -729,6 +752,7 @@ impl Runtime {
         let Some(target) = target else {
             return Ok(());
         };
+        held.waiting = None;
         // The delivery reached its relay: its body, the rows it decodes into and the watches of
         // those rows count for the relay from here on. Until now they counted for the node alone.
         let executor = target.services.executor_for_relay(self.executor());
