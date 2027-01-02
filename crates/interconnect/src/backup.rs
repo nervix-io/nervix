@@ -15,7 +15,7 @@
     )
 )]
 
-use nervix_models::{CoordinationIdentity, DomainName, RestoreStateAuthority};
+use nervix_models::{CoordinationIdentity, DomainName, NodeUnitRef, RestoreStateAuthority};
 use rkyv::{Archive, Deserialize, Serialize};
 use thiserror::Error;
 
@@ -27,8 +27,8 @@ pub struct RestoreStateInventory {
 }
 
 use crate::{
-    InterconnectRequest, InterconnectStreamRequest, PoolClass, RemoteOperationFailure,
-    RequestAnswer, RequestSubquota, StatePlacementEnvelope,
+    DuplexSetupDeadline, InterconnectDuplexRequest, InterconnectRequest, InterconnectStreamRequest,
+    PoolClass, RemoteOperationFailure, RequestAnswer, RequestSubquota, StatePlacementEnvelope,
 };
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +38,26 @@ pub struct CaptureDomainStateRequest {
     pub revision: u64,
     pub quiesced: bool,
     pub purpose: CapturePurpose,
+}
+
+/// An owner of a paused cut names the unit it is waiting for before it finishes the capture.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+pub struct WatchBackupCapture(pub CaptureDomainStateRequest);
+
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+pub enum BackupCaptureUpdate {
+    /// None after the owner has finished its lifecycle checkpoints.
+    Checkpointing(Option<NodeUnitRef>),
+    Answered(Result<DomainStateCapture, RemoteOperationFailure>),
+}
+
+impl InterconnectDuplexRequest for WatchBackupCapture {
+    type Item = ();
+    type Response = BackupCaptureUpdate;
+
+    const NAME: &'static str = "watch_backup_capture";
+    const CLASS: PoolClass = PoolClass::Management;
+    const SETUP_DEADLINE: DuplexSetupDeadline = DuplexSetupDeadline::Liveness;
 }
 
 /// What a node does with its share of a cut.

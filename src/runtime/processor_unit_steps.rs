@@ -451,7 +451,7 @@ pub(super) fn finish_checkpoint(
         .means_peer_left("processor lifecycle checkpoint requester");
 }
 
-fn checkpointed_lifecycle(
+pub(super) fn checkpointed_lifecycle(
     template: &BranchTemplate,
     parts: &ProcessorParts,
 ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {

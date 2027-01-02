@@ -164,6 +164,14 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
         a_batch_waits_for_the_data_class(&executor),
         "alpha's batch still waits for the data class while its unit answers"
     );
+    let lifecycle = timeout(
+        WAIT,
+        ScheduledNodeTask::backup_lifecycle_via(&processor.reads),
+    )
+    .await
+    .expect("a lifecycle-only backup read does not queue behind either checkpoint")
+    .expect("the branch already installed appears in the unit's lifecycle");
+    assert_eq!(branch_lifetimes(&lifecycle), vec![(alpha.clone(), 1)]);
 
     filled.release().await;
     let checkpointed = answer_to(checkpoint)
