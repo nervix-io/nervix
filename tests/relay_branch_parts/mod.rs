@@ -207,6 +207,17 @@ impl Arrivals {
         None
     }
 
+    /// The first arrival that repeats a record already seen.
+    fn repeated(&self) -> Option<String> {
+        let mut seen = BTreeSet::new();
+        for number in &self.numbers {
+            if !seen.insert(*number) {
+                return Some(format!("record {number} arrived more than once"));
+            }
+        }
+        None
+    }
+
     fn distinct(&self) -> BTreeSet<usize> {
         self.numbers.iter().copied().collect()
     }
@@ -330,6 +341,17 @@ async fn then_http_receiver_has_every_record_in_order(
     sender: String,
 ) {
     wait_for_every_record_of(world, &receiver, &sender, Arrivals::disorder).await;
+}
+
+/// For a sender whose parallel ingestor lets records in out of order, where every record must still
+/// arrive exactly once.
+#[then(expr = "HTTP receiver {string} eventually has every record of {string} once")]
+async fn then_http_receiver_has_every_record_once(
+    world: &mut ScenarioWorld,
+    receiver: String,
+    sender: String,
+) {
+    wait_for_every_record_of(world, &receiver, &sender, Arrivals::repeated).await;
 }
 
 /// For a sender whose source brings a record again when a node ended before it acknowledged it.

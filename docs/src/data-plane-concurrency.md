@@ -1412,7 +1412,9 @@ nothing in the loop and run there.
 
 Each branch reads its own part of every input relay on its own task, so a full or busy branch holds
 back only its own senders and never stops the unit's loop from answering commands or looking after
-other branches.
+other branches. The owner test `a_full_branch_leaves_its_unit_answering_lifecycle_commands` holds
+one branch's input full while a batch waits for room in it and checks that the unit answers a
+partition-move release for another branch meanwhile.
 
 A processor branch's task answers its commands beside the event it runs: a batch, a tick, a retry of
 messages parked on materialized state, a force flush, or a checkpoint's own work. It takes its
