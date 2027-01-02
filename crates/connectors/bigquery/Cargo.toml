@@ -29,6 +29,7 @@ error-stack = { workspace = true }
 futures-util = { workspace = true }
 googleapis-tonic-google-api = { workspace = true }
 googleapis-tonic-google-cloud-bigquery-storage-v1 = { workspace = true }
+h2 = { workspace = true }
 http = { workspace = true }
 hyper-util = { workspace = true, features = [
   "client-legacy",

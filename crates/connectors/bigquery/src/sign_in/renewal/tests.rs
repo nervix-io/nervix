@@ -202,7 +202,7 @@ async fn an_emitter_that_is_cut_off_leaves_the_exchange_to_the_next_one_that_wai
 async fn a_wait_for_another_emitters_exchange_ends_with_the_clients_timeout() {
     let client = Exchanges::new();
     // An exchange that ignores its deadline stands for one whose emitter is not polled.
-    let mut stuck = Box::pin(client.renewal.current(None, |_| pending()));
+    let mut stuck = std::pin::pin!(client.renewal.current(None, |_| pending()));
     assert!(matches!(futures_util::poll!(stuck.as_mut()), Poll::Pending));
     let began = Instant::now();
     let failure = client

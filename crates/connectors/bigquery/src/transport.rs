@@ -62,7 +62,7 @@ use crate::{
     authorization::{Authorization, RequestToken},
     config::{AccessToken, BigQuerySettings, invalid_configuration},
     encode::FirstRequestSizer,
-    errors::{GrpcFailureClassification, classify_rest_error},
+    errors::{GrpcFailureClassification, RequestFailure, classify_rest_error},
     schema::TableMetadata,
     sign_in::TokenMark,
 };
@@ -134,8 +134,13 @@ pub(crate) enum RestTransportError {
     Request,
     #[error("{BIGQUERY} REST tables.get response exceeded {limit} bytes")]
     ResponseTooLarge { limit: usize },
-    #[error("{BIGQUERY} REST tables.get response could not be parsed as table metadata")]
-    InvalidJson,
+    /// Where the answer stops being table metadata. What stands there is BigQuery's text and is not
+    /// repeated.
+    #[error(
+        "{BIGQUERY} REST tables.get response could not be parsed as table metadata at line {line} \
+         column {column}"
+    )]
+    InvalidJson { line: usize, column: usize },
 }
 
 /// Why per-RPC gRPC metadata could not be formatted for an `AppendRows` call.
@@ -205,6 +210,33 @@ pub(crate) struct ActiveStream {
     responses: Streaming<AppendRowsResponse>,
     /// The service account's token the stream was opened with.
     opened_with: Option<TokenMark>,
+}
+
+impl ActiveStream {
+    /// Why BigQuery ended the stream after its last answer. The append that found out was never
+    /// sent, and a refused token is known by this status alone.
+    async fn ended_before_append(mut self) -> AppendOutcome {
+        match self.responses.message().await {
+            Err(status) => {
+                let classification = GrpcFailureClassification::from_tonic_status(&status);
+                let message = format!(
+                    "{BIGQUERY} AppendRows stream ended with {} before the append was sent",
+                    classification.code_name
+                );
+                AppendOutcome::FailedBeforeSend {
+                    classification,
+                    message,
+                }
+            }
+            // BigQuery ended the stream without saying why.
+            Ok(_) => AppendOutcome::FailedBeforeSend {
+                classification: GrpcFailureClassification::from_tonic_status(
+                    &GrpcStatus::unavailable("AppendRows stream closed before send"),
+                ),
+                message: format!("{BIGQUERY} AppendRows stream closed before send"),
+            },
+        }
+    }
 }
 
 /// What the next append travels on.
@@ -329,6 +361,16 @@ impl BigQueryTransport {
         self.stream = None;
     }
 
+    /// Waits until BigQuery has ended the stream that is open between two appends.
+    #[cfg(test)]
+    pub(crate) async fn until_stream_ends(&self) {
+        let stream = self
+            .stream
+            .as_ref()
+            .expect("the last append left a stream open");
+        stream.sender.closed().await;
+    }
+
     /// Performs a read-only REST `tables.get` verification request for `table`, authorized by
     /// `token`.
     pub(crate) async fn get_table_metadata(
@@ -418,7 +460,7 @@ impl BigQueryTransport {
                 } else {
                     RestTransportError::Request
                 };
-                return Err(Report::new(sanitized)
+                return Err(Report::new(RequestFailure::from(sanitized))
                     .change_context(context)
                     .change_context(EntityVerificationError::Unavailable {
                         kind: "table",
@@ -439,12 +481,16 @@ impl BigQueryTransport {
             return Err(report);
         }
 
-        serde_json::from_slice::<TableMetadata>(&body)
-            .change_context(RestTransportError::InvalidJson)
+        serde_json::from_slice::<TableMetadata>(&body).map_err(|error| {
+            Report::new(RestTransportError::InvalidJson {
+                line: error.line(),
+                column: error.column(),
+            })
             .change_context(EntityVerificationError::Unavailable {
                 kind: "table",
                 name: table.to_owned(),
             })
+        })
     }
 
     /// What the next append travels on: the open stream while `authorization` still admits it, and
@@ -532,12 +578,7 @@ impl BigQueryTransport {
                     ..AppendRowsRequest::default()
                 };
                 if stream.sender.send(request).await.is_err() {
-                    return AppendExchange::ended(AppendOutcome::FailedBeforeSend {
-                        classification: GrpcFailureClassification::from_tonic_status(
-                            &GrpcStatus::unavailable("AppendRows stream closed before send"),
-                        ),
-                        message: format!("{BIGQUERY} AppendRows stream closed before send"),
-                    });
+                    return AppendExchange::ended(stream.ended_before_append().await);
                 }
                 stream
             }
@@ -710,8 +751,7 @@ async fn read_bounded_http_body(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(err) => {
-                let sanitized = err.without_url();
-                return Err(Report::new(sanitized)
+                return Err(Report::new(RequestFailure::from(err))
                     .change_context(RestTransportError::Request)
                     .change_context(EntityVerificationError::Unavailable {
                         kind: "table",

@@ -44,9 +44,7 @@ use nervix_connector::{
 use nervix_connector_rabbitmq::{RabbitMqQueueEmitter, RabbitMqQueueEmitterConfig};
 use nervix_dns::{DnsConfiguration, DnsResolver};
 use nervix_execution::Executor;
-use nervix_models::{
-    ClientConfigEntry, RabbitMqQueueName, SignInOutcome, SignInStep, Timestamp,
-};
+use nervix_models::{ClientConfigEntry, RabbitMqQueueName, SignInOutcome, SignInStep, Timestamp};
 use nervix_primitives::{
     runtime::{Builder, Runtime},
     sync::CancellationToken,

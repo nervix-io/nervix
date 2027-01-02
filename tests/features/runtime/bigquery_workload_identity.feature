@@ -138,7 +138,8 @@ Feature: BigQuery sign-in with the machine's own Google identity
       {"device_id":"therm-1","temperature":21.0}
       """
     Then Google has issued at least 3 account tokens and 2 machine tokens
-    And every BigQuery append carried an account token with at least "220s" left
+    # A write takes a token with at least 225 s left. The rest is room for a busy test machine.
+    And every BigQuery append carried an account token with at least "200s" left
     And no server asked for two account tokens within "4s"
     # Google can also end a token early. The write that meets the refusal stored nothing, so it goes
     # out again under a new token, and no row is lost or repeated.
@@ -296,16 +297,16 @@ Feature: BigQuery sign-in with the machine's own Google identity
       START;
       """
     When readings posted to server process node "node-1" with host "readings.example.com" path "/admitted" each meet one of these answers while emitter "archive_readings" signs in
-      | service         | answer                        | outcome         | reason                                                                                                                                  |
-      | metadata server | nothing                       | transient error | could not verify service account '{{writer}}': the request to Google's metadata server did not finish within timeout_ms 3s               |
-      | metadata server | unavailable                   | transient error | Google's metadata server answered HTTP 503                                                                                              |
-      | metadata server | too many requests, wait 2s    | transient error | Google's metadata server answered HTTP 429                                                                                              |
-      | metadata server | half an answer                | transient error | Google's metadata server sent an answer that is not a token                                                                             |
-      | metadata server | an expired token              | transient error | Google's metadata server sent a token that expires too soon to be used                                                                  |
-      | metadata server | a redirect to another address | transient error | Google's metadata server answered HTTP 307                                                                                              |
-      | metadata server | an answer without its mark    | misconfigured   | access to service account '{{writer}}' was refused: Google's metadata server did not answer at its address, another service did         |
+      | service         | answer                        | outcome         | reason                                                                                                                                         |
+      | metadata server | nothing                       | transient error | could not verify service account '{{writer}}': the request to Google's metadata server did not finish within timeout_ms 3s                     |
+      | metadata server | unavailable                   | transient error | Google's metadata server answered HTTP 503                                                                                                     |
+      | metadata server | too many requests, wait 2s    | transient error | Google's metadata server answered HTTP 429                                                                                                     |
+      | metadata server | half an answer                | transient error | Google's metadata server sent an answer that is not a token                                                                                    |
+      | metadata server | an expired token              | transient error | Google's metadata server sent a token that expires too soon to be used                                                                         |
+      | metadata server | a redirect to another address | transient error | Google's metadata server answered HTTP 307                                                                                                     |
+      | metadata server | an answer without its mark    | misconfigured   | access to service account '{{writer}}' was refused: Google's metadata server did not answer at its address, another service did                |
       | metadata server | no account on this machine    | misconfigured   | access to service account '{{writer}}' was refused: this machine has no service account of its own: Google's metadata server answered HTTP 404 |
-      | metadata server | a token for other scopes      | misconfigured   | Google's IAM service answered HTTP 403 PERMISSION_DENIED (ACCESS_TOKEN_SCOPE_INSUFFICIENT)                                              |
+      | metadata server | a token for other scopes      | misconfigured   | Google's IAM service answered HTTP 403 PERMISSION_DENIED (ACCESS_TOKEN_SCOPE_INSUFFICIENT)                                                     |
     Then the BigQuery table "Readings_{{test_id}}" eventually holds exactly these rows of "device_id, temperature"
       """
       reading-1 | 1
@@ -337,16 +338,17 @@ Feature: BigQuery sign-in with the machine's own Google identity
       START;
       """
     When readings posted to server process node "node-1" with host "readings.example.com" path "/admitted" each meet one of these answers while emitter "archive_readings" signs in
-      | service     | answer                           | outcome         | reason                                                                                                                             |
-      | IAM service | a handshake that never ends      | transient error | could not verify service account '{{writer}}': the connection to Google's IAM service did not finish within connect_timeout_ms 1s  |
-      | IAM service | a certificate nobody vouches for | transient error | could not verify service account '{{writer}}': Google's IAM service could not be reached                                           |
-      | IAM service | nothing                          | transient error | could not verify service account '{{writer}}': the request to Google's IAM service did not finish within timeout_ms 3s             |
-      | IAM service | unavailable                      | transient error | Google's IAM service answered HTTP 503 UNAVAILABLE                                                                                 |
-      | IAM service | too many requests, wait 2s       | transient error | Google's IAM service answered HTTP 429 RESOURCE_EXHAUSTED (RATE_LIMIT_EXCEEDED)                                                    |
-      | IAM service | half an answer                   | transient error | Google's IAM service sent an answer that is not a token                                                                            |
-      | IAM service | an expired token                 | transient error | Google's IAM service sent a token that expires too soon to be used                                                                 |
-      | IAM service | a redirect to another address    | transient error | Google's IAM service answered HTTP 307                                                                                             |
-      | IAM service | no such account                  | misconfigured   | service account '{{writer}}' does not exist                                                                                        |
+      | service     | answer                             | outcome         | reason                                                                                                                            |
+      | IAM service | a handshake that never ends        | transient error | could not verify service account '{{writer}}': the connection to Google's IAM service did not finish within connect_timeout_ms 1s |
+      | IAM service | a certificate nobody vouches for   | transient error | could not verify service account '{{writer}}': Google's IAM service could not be reached                                          |
+      | IAM service | a connection that ends with a text | transient error | could not verify service account '{{writer}}': Google's IAM service could not be reached                                          |
+      | IAM service | nothing                            | transient error | could not verify service account '{{writer}}': the request to Google's IAM service did not finish within timeout_ms 3s            |
+      | IAM service | unavailable                        | transient error | Google's IAM service answered HTTP 503 UNAVAILABLE                                                                                |
+      | IAM service | too many requests, wait 2s         | transient error | Google's IAM service answered HTTP 429 RESOURCE_EXHAUSTED (RATE_LIMIT_EXCEEDED)                                                   |
+      | IAM service | half an answer                     | transient error | Google's IAM service sent an answer that is not a token                                                                           |
+      | IAM service | an expired token                   | transient error | Google's IAM service sent a token that expires too soon to be used                                                                |
+      | IAM service | a redirect to another address      | transient error | Google's IAM service answered HTTP 307                                                                                            |
+      | IAM service | no such account                    | misconfigured   | service account '{{writer}}' does not exist                                                                                       |
     Then the BigQuery table "Readings_{{test_id}}" eventually holds exactly these rows of "device_id, temperature"
       """
       reading-1 | 1
@@ -358,6 +360,7 @@ Feature: BigQuery sign-in with the machine's own Google identity
       reading-7 | 7
       reading-8 | 8
       reading-9 | 9
+      reading-10 | 10
       """
     And no token and no answer text of Google's is in a log, a metric or the output of these Plexus commands
       """

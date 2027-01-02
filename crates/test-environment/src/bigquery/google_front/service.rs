@@ -96,6 +96,9 @@ pub enum Fault {
     HandshakeHeld,
     /// The handshake shows a certificate that no authority the machine trusts has signed.
     Untrusted,
+    /// The connection ends at its first request, with a text of the service's choice instead of an
+    /// answer.
+    EndsConnection,
     /// A request waits for the repair, and then gets its ordinary answer.
     Held,
     /// `307`, pointing at the front's decoy, which is no address of Google's.
@@ -123,7 +126,7 @@ impl Fault {
     pub(super) const fn applies_to(self, service: Service) -> bool {
         match self {
             Self::Held | Self::Unavailable | Self::Throttled { .. } => true,
-            Self::HandshakeHeld | Self::Untrusted => service.is_https(),
+            Self::HandshakeHeld | Self::Untrusted | Self::EndsConnection => service.is_https(),
             Self::SentElsewhere | Self::Truncated | Self::Expired => {
                 matches!(service, Service::Metadata | Service::IamCredentials)
             }
@@ -134,8 +137,11 @@ impl Fault {
         }
     }
 
-    /// Whether a connection meets the fault before any request does.
-    pub(super) const fn breaks_handshakes(self) -> bool {
-        matches!(self, Self::HandshakeHeld | Self::Untrusted)
+    /// Whether a new connection meets the fault, which no request on an open one would notice.
+    pub(super) const fn breaks_connections(self) -> bool {
+        matches!(
+            self,
+            Self::HandshakeHeld | Self::Untrusted | Self::EndsConnection
+        )
     }
 }

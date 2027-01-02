@@ -44,6 +44,7 @@ use tonic::{
     server::{Grpc, StreamingService},
 };
 
+use super::ended_connection::end_with_text;
 use crate::{DependencyEnvironment, TlsMaterials};
 
 const APPEND_ROWS: &str = "/google.cloud.bigquery.storage.v1.BigQueryWrite/AppendRows";
@@ -71,6 +72,9 @@ pub enum RestBody {
     Json(Value),
     Malformed(Vec<u8>),
     Empty,
+    /// The request opens a connection, and the peer ends that connection with this text instead of
+    /// answering. The step's other expectations are not checked.
+    EndsConnection(&'static str),
 }
 
 /// An HTTP interaction. The authorization value is compared without recording it in diagnostics.
@@ -90,6 +94,9 @@ pub enum WriteReply {
     /// rows on a stream it is still waiting for.
     NeverOpens,
     Message(AppendRowsResponse),
+    /// The peer answers the append and then ends the stream with this status, before the client
+    /// sends another.
+    MessageThenFailure(AppendRowsResponse, Status),
     Failure(Status),
     DisconnectBeforeAcceptance,
     DisconnectAfterAcceptance(oneshot::Sender<()>),
@@ -229,6 +236,12 @@ async fn serve_connection(stream: TcpStream, acceptor: TlsAcceptor, script: Arc<
     let Ok(stream) = acceptor.accept(stream).await else {
         return;
     };
+    if let Some(text) = script.text_that_ends_the_connection().await {
+        end_with_text(stream, text)
+            .await
+            .discarded("the scripted peer expects its client to leave at any time");
+        return;
+    }
     let disconnect = CancellationToken::new();
     let end = disconnect.clone();
     let builder = Builder::new(TokioExecutor::new());
@@ -275,6 +288,16 @@ async fn respond(
 }
 
 impl Script {
+    /// The text a new connection ends with, when the next REST step ends its own.
+    async fn text_that_ends_the_connection(&self) -> Option<&'static str> {
+        let mut rest = self.rest.lock().await;
+        let RestBody::EndsConnection(text) = rest.front()?.response else {
+            return None;
+        };
+        rest.pop_front();
+        Some(text)
+    }
+
     async fn rest_response(&self, request: HttpRequest<Incoming>) -> HttpResponse<Body> {
         let Some(step) = self.rest.lock().await.pop_front() else {
             return rest_response(StatusCode::PRECONDITION_FAILED, RestBody::Empty);
@@ -323,7 +346,8 @@ impl Script {
 
 fn rest_response(status: StatusCode, reply: RestBody) -> HttpResponse<Body> {
     let bytes = match reply {
-        RestBody::Empty => Bytes::new(),
+        // A connection that was open before such a step is not ended by it.
+        RestBody::Empty | RestBody::EndsConnection(_) => Bytes::new(),
         RestBody::Json(value) => serde_json::to_vec(&value)
             .assured("a JSON value has a JSON representation")
             .into(),
@@ -360,11 +384,14 @@ impl StreamingService<AppendRowsRequest> for Append {
                 script.take_append(message, authorization.as_ref()).await?;
                 return pending().await;
             }
-            let replies = try_unfold(incoming, move |mut incoming| {
+            let replies = try_unfold((incoming, None), move |(mut incoming, ending)| {
                 let script = script.clone();
                 let disconnect = disconnect.clone();
                 let authorization = authorization.clone();
                 async move {
+                    if let Some(status) = ending {
+                        return Err(status);
+                    }
                     let Some(message) = incoming.message().await? else {
                         return Ok(None);
                     };
@@ -374,8 +401,9 @@ impl StreamingService<AppendRowsRequest> for Append {
                             "the script ended before releasing the append",
                         ));
                     }
+                    let ending = taken.reply.ending();
                     let frame = taken.reply.frame(disconnect).await?;
-                    Ok(frame.map(|frame| (frame, incoming)))
+                    Ok(frame.map(|frame| (frame, (incoming, ending))))
                 }
             });
             let stream: Self::ResponseStream = Box::pin(replies);
@@ -428,12 +456,22 @@ impl Script {
 }
 
 impl WriteReply {
+    /// The status that ends the stream right after this reply.
+    fn ending(&self) -> Option<Status> {
+        match self {
+            Self::MessageThenFailure(_, status) => Some(status.clone()),
+            _ => None,
+        }
+    }
+
     async fn frame(self, disconnect: CancellationToken) -> Result<Option<WriteFrame>, Status> {
         match self {
             Self::NeverOpens => Err(Status::failed_precondition(
                 "the script holds a stream that is open already",
             )),
-            Self::Message(reply) => Ok(Some(WriteFrame::Message(reply))),
+            Self::Message(reply) | Self::MessageThenFailure(reply, _) => {
+                Ok(Some(WriteFrame::Message(reply)))
+            }
             Self::Failure(status) => Err(status),
             Self::DisconnectBeforeAcceptance => {
                 disconnect.cancel();

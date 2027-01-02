@@ -196,8 +196,8 @@ impl AppendRelay {
             return Ok(None);
         };
         match self.state.fault(Service::BigQueryStorage).await {
-            // A handshake breaks only new connections, and this one is open.
-            None | Some(Fault::HandshakeHeld | Fault::Untrusted) => {}
+            // These meet only new connections, and this one is open.
+            None | Some(Fault::HandshakeHeld | Fault::Untrusted | Fault::EndsConnection) => {}
             Some(Fault::Throttled { .. }) => {
                 return Err(Status::resource_exhausted(
                     self.state.answer_text("Exceeded rate limits."),

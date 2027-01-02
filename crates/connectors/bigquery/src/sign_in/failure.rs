@@ -27,12 +27,11 @@ use nervix_connector::{
 };
 use nervix_connector_bigquery_declarations::ServiceAccountEmail;
 use nervix_models::{ConnectorOutcome, ExternalErrorCode, SignInOutcome, SignInStep, Timestamp};
-use nervix_primitives::sync::StdArc;
 use reqwest::{StatusCode, header::HeaderMap};
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::errors::{ClassifiedCode, parse_rest_declared_code};
+use crate::errors::{ClassifiedCode, RequestFailure, parse_rest_declared_code};
 
 /// What the client's account is to the operator who reads an error about it.
 const SERVICE_ACCOUNT: &str = "service account";
@@ -150,8 +149,8 @@ impl SignInError {
 pub(crate) struct SignInFailure {
     error: SignInError,
     /// What the HTTP client met beneath a service that could not be reached: an unknown name, a
-    /// refused connection, a certificate nobody vouches for. It holds no answer and no address.
-    cause: Option<StdArc<reqwest::Error>>,
+    /// refused connection, a certificate nobody vouches for.
+    cause: Option<RequestFailure>,
     hint: Option<BackoffHint>,
     external_code: Option<ExternalErrorCode>,
 }
@@ -171,7 +170,7 @@ impl SignInFailure {
     /// The failure of a request the HTTP client could not finish, for the `error` it amounts to.
     pub(crate) fn of_request(error: SignInError, cause: reqwest::Error) -> Self {
         Self {
-            cause: Some(StdArc::new(cause.without_url())),
+            cause: Some(RequestFailure::from(cause)),
             ..Self::from(error)
         }
     }
@@ -350,7 +349,10 @@ fn published_reason(body: &[u8]) -> Option<ErrorReason> {
     )
 )]
 mod tests {
-    use std::time::Duration;
+    use std::{net::Ipv4Addr, time::Duration};
+
+    use nervix_primitives::{net::TcpListener, task::spawn};
+    use nervix_test_environment::bigquery::ended_connection::end_with_text;
 
     use super::*;
 
@@ -471,6 +473,57 @@ mod tests {
             let delay = failure.hint().map(|hint| hint.delay());
             assert_eq!(delay, hinted.then_some(Duration::from_secs(2)), "{status}");
         }
+    }
+
+    /// An HTTP/2 server may end a connection with a text of its choice, which the HTTP client's own
+    /// error repeats.
+    #[nervix_primitives::test]
+    async fn no_rendering_of_a_failure_repeats_the_text_a_connection_ended_with() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a free port");
+        let address = listener.local_addr().expect("the listener has an address");
+        let service = spawn(async move {
+            let (stream, _) = listener.accept().await.expect("the client connects");
+            end_with_text(stream, "secret text").await
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .http2_prior_knowledge()
+            .build()
+            .expect("a client that speaks HTTP/2 at once");
+        let cause = client
+            .get(format!("http://{address}/secret-address"))
+            .send()
+            .await
+            .expect_err("the service ends the connection instead of answering");
+        drop(client);
+        service
+            .await
+            .expect("the service runs to its end")
+            .expect("the service gets the request");
+
+        let step = SignInStep::ServiceAccount;
+        let failure = SignInFailure::of_request(SignInError::Unreachable { step }, cause);
+        let report = failure.clone().report(&account());
+        for rendered in [
+            described(failure.clone()),
+            format!("{failure:?}"),
+            format!("{report:?}"),
+            format!("{report:#}"),
+        ] {
+            assert!(!rendered.contains("secret"), "{rendered}");
+        }
+        assert_eq!(
+            described(failure),
+            format!(
+                "could not verify service account '{}': Google's IAM service could not be \
+                 reached: error sending request: client error (SendRequest): http2 error: the \
+                 server ended the connection: detected excessive load generating behavior",
+                account().as_str()
+            )
+        );
     }
 
     #[test]

@@ -468,6 +468,13 @@
           "run": ["elasticsearch-rollover", "--nodes", "3"]
         },
         {
+          "id": "bigquery-renewal",
+          "shard": 18,
+          "budget_minutes": 15,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["bigquery-renewal"]
+        },
+        {
           "id": "moved-timers",
           "shard": 5,
           "budget_minutes": 12,

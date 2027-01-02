@@ -3742,8 +3742,12 @@ call.
 
 The stand-ins issue two kinds of token, as Google does. A machine token is good for the IAM service
 only, and an account token for BigQuery only. A metadata server gives its token out again while more
-than five minutes of it are left. A scenario sets how long each kind lasts, which account each
-machine may act as and which account may write, and revokes tokens.
+than five minutes of it are left. A scenario sets how long each kind lasts and which account each
+machine may act as, and revokes tokens.
+
+Google keeps the two table permissions of a writer apart, and so do the stand-ins: one to read what
+a table looks like and one to append rows to it. A scenario gives an account both, takes the second
+one back alone, or takes back both. The writer then reports which request was refused.
 
 A scenario can also break one service until it repairs it. The service then
 
@@ -4322,9 +4326,10 @@ certificate the harness gives its containerized dependencies names `localhost`, 
 its client dialled, and a name outside the zone does not match it.
 
 The authority answers from memory and holds nothing else: it counts questions for at most 1,024
-names, and a scenario can assert that its nodes asked nothing for their names. It answers until the
-cluster is dropped at the end of cleanup, after every node has stopped, so no node's lookup outlives
-it; dropping it aborts its answer loop, and its port goes back to the pool. How long a node waits
+names, and a scenario can assert that its nodes asked nothing for their names, or for no name but
+the ones it answers. It answers until the cluster is dropped at the end of cleanup, after every node
+has stopped, so no node's lookup outlives it; dropping it aborts its answer loop, and its port goes
+back to the pool. How long a node waits
 for an answer is product behavior, bounded by the budget of the path that asked and described in
 [Bounds, Deadlines And Cancellation](./name-resolution.md#bounds-deadlines-and-cancellation); the
 scenario's own waits are status waits.

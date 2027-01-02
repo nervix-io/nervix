@@ -86,6 +86,7 @@ mod tests {
 
     use futures::FutureExt as _;
     use nervix_connector::HostServiceError;
+    use nervix_models::{BatchMessageLimit, EmitterBatchPolicy};
     use nonzero_ext::nonzero;
 
     use super::*;

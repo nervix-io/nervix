@@ -18,6 +18,7 @@ use nervix_connector_fake::FakeEmitterHost;
 use nervix_models::{SignInOutcome, SignInStep};
 use nervix_primitives::{
     sync::{Arc, oneshot},
+    task::yield_now,
     time::timeout,
 };
 use nervix_test_environment::{
@@ -144,10 +145,14 @@ fn append_step(
 }
 
 fn confirmation() -> WriteReply {
-    WriteReply::Message(AppendRowsResponse {
+    WriteReply::Message(confirmed())
+}
+
+fn confirmed() -> AppendRowsResponse {
+    AppendRowsResponse {
         response: Some(AppendResponse::AppendResult(AppendResult { offset: None })),
         ..AppendRowsResponse::default()
-    })
+    }
 }
 
 /// An emitter on a node whose client signs in as the tests' account, with everything it talks to.
@@ -248,6 +253,16 @@ impl Writer {
             panic!("row {row} was not delivered: {error:?}");
         }
         assert!(matches!(parts.answers[0].answer, RowWriteAnswer::Delivered));
+    }
+
+    /// Waits until BigQuery has ended the stream that the last append left open.
+    async fn until_stream_ends(&self) {
+        timeout(
+            Duration::from_secs(30),
+            self.emitter.transport.until_stream_ends(),
+        )
+        .await
+        .expect("BigQuery ends the stream");
     }
 
     /// Ends the test: every request its scripts expect arrived.
@@ -388,6 +403,127 @@ async fn a_token_bigquery_refuses_at_an_append_is_replaced_for_the_next_attempt(
     }
 }
 
+/// BigQuery can refuse a token while no append is under way. It ends the stream then, and the next
+/// append is the first to find out.
+#[nervix_primitives::test]
+async fn a_token_bigquery_refuses_between_two_appends_is_replaced_after_the_next_one() {
+    let readings = Readings::new();
+    let mut writer = Writer::open(
+        sign_in(1, FULL_HOUR)
+            .into_iter()
+            .chain(sign_in(2, FULL_HOUR)),
+        vec![table_check(FIRST, StatusCode::OK)],
+        vec![
+            append_step(
+                FIRST,
+                readings.append(0, true),
+                WriteReply::MessageThenFailure(
+                    confirmed(),
+                    Status::unauthenticated("the token was revoked"),
+                ),
+            ),
+            append_step(SECOND, readings.append(1, true), confirmation()),
+        ],
+        5_000,
+    )
+    .await;
+    writer.verify().await.expect("the table fits");
+    writer.deliver(0).await;
+    writer.until_stream_ends().await;
+
+    let key = EmitterRowWriteKey::issue();
+    let refused = writer.publish(&[(key, 1)]).await;
+    assert!(matches!(
+        refused.answers[0].answer,
+        RowWriteAnswer::NotWritten
+    ));
+    let reason = reason(&refused);
+    assert!(reason.contains("UNAUTHENTICATED"), "{reason}");
+    let retried = writer.publish(&[(key, 1)]).await;
+    assert!(retried.infrastructure_error.is_none());
+    assert!(matches!(
+        retried.answers[0].answer,
+        RowWriteAnswer::Delivered
+    ));
+    writer.close().await;
+}
+
+/// A stream that ends without a reason says nothing about its token, so the next one opens with it.
+#[nervix_primitives::test]
+async fn a_stream_that_ends_without_a_reason_keeps_its_token() {
+    let readings = Readings::new();
+    let mut writer = Writer::open(
+        sign_in(1, FULL_HOUR),
+        vec![table_check(FIRST, StatusCode::OK)],
+        vec![
+            append_step(
+                FIRST,
+                readings.append(0, true),
+                WriteReply::MessageThenFailure(confirmed(), Status::ok("")),
+            ),
+            append_step(FIRST, readings.append(1, true), confirmation()),
+        ],
+        5_000,
+    )
+    .await;
+    writer.verify().await.expect("the table fits");
+    writer.deliver(0).await;
+    writer.until_stream_ends().await;
+
+    let key = EmitterRowWriteKey::issue();
+    let unsent = writer.publish(&[(key, 1)]).await;
+    assert!(matches!(
+        unsent.answers[0].answer,
+        RowWriteAnswer::NotWritten
+    ));
+    let reason = reason(&unsent);
+    assert!(reason.contains("closed before send"), "{reason}");
+    let retried = writer.publish(&[(key, 1)]).await;
+    assert!(retried.infrastructure_error.is_none());
+    assert!(matches!(
+        retried.answers[0].answer,
+        RowWriteAnswer::Delivered
+    ));
+    writer.close().await;
+}
+
+/// What BigQuery writes can hold anything, so no error repeats it.
+#[nervix_primitives::test]
+async fn a_table_check_that_fails_repeats_nothing_bigquery_wrote() {
+    const WRITTEN: &str = "secret text";
+    for (response, expected) in [
+        (
+            RestBody::Json(json!({ "schema": WRITTEN })),
+            "could not be parsed as table metadata",
+        ),
+        (
+            RestBody::EndsConnection(WRITTEN),
+            "REST tables.get failed to reach endpoint",
+        ),
+    ] {
+        let mut check = table_check(FIRST, StatusCode::OK);
+        check.response = response;
+        let mut writer = Writer::open(sign_in(1, FULL_HOUR), vec![check], vec![], 5_000).await;
+        let failed = writer
+            .verify()
+            .await
+            .expect_err("BigQuery described no table");
+        assert_eq!(
+            failed.current_context().outcome(),
+            ConnectorOutcome::Transient
+        );
+        for rendered in [
+            EntityVerificationError::description(&failed).expect("the error names the table"),
+            format!("{failed:#}"),
+            format!("{failed:?}"),
+        ] {
+            assert!(rendered.contains(expected), "{rendered}");
+            assert!(!rendered.contains(WRITTEN), "{rendered}");
+        }
+        writer.close().await;
+    }
+}
+
 #[nervix_primitives::test]
 async fn a_failed_sign_in_sends_nothing_and_keeps_what_is_known_of_each_write() {
     let readings = Readings::new();
@@ -503,6 +639,39 @@ async fn an_append_that_is_cut_off_ends_its_stream() {
     assert!(writer.emitter.has_unsettled_delivery());
     // The answer to the append that was cut off can only arrive on its own stream.
     writer.deliver(2).await;
+    writer.close().await;
+}
+
+#[nervix_primitives::test]
+async fn a_write_that_is_cut_off_during_its_sign_in_was_never_sent() {
+    let readings = Readings::new();
+    let [machine, account] = sign_in(1, FULL_HOUR);
+    let mut writer = Writer::open(
+        [
+            Expected::stall(SignInStep::MachineIdentity),
+            machine,
+            account,
+        ],
+        vec![table_check(FIRST, StatusCode::OK)],
+        vec![append_step(FIRST, readings.append(0, true), confirmation())],
+        60_000,
+    )
+    .await;
+
+    let services = StdArc::clone(&writer.services);
+    let google_was_asked = async {
+        while services.outstanding() == 3 {
+            yield_now().await;
+        }
+    };
+    let cut_off = [(EmitterRowWriteKey::issue(), 0)];
+    nervix_primitives::select! {
+        _ = writer.publish(&cut_off) => panic!("Google never answers this sign-in"),
+        () = google_was_asked => {}
+    }
+    assert!(!writer.emitter.has_unsettled_delivery());
+    // The next write signs in anew. Nothing of the sign-in that was cut off holds it up.
+    writer.deliver(0).await;
     writer.close().await;
 }
 

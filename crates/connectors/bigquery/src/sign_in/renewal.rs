@@ -185,12 +185,10 @@ impl TokenRenewal {
                     return Ok(token.clone());
                 }
             }
-            Some(ExchangeEnding::Failed(failure)) => {
-                if ended_meanwhile {
-                    return Err(failure.clone());
-                }
+            Some(ExchangeEnding::Failed(failure)) if ended_meanwhile => {
+                return Err(failure.clone());
             }
-            None => {}
+            Some(ExchangeEnding::Failed(_)) | None => {}
         }
 
         let outcome = exchange(deadline).await;

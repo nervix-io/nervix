@@ -518,7 +518,7 @@ impl SignInExchange {
     nervix::layer(harness, reason = "checks the exchange over every kind of answer")
 )]
 mod properties;
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "tests the exchange over scripted services")

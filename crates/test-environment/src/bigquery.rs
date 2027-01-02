@@ -4,6 +4,7 @@
 //! - **Depends on.** Testcontainers, the shared fixture lifecycle and the public BigQuery APIs.
 //! - **Must not know.** Nervix connector plans, graph construction or runtime behavior.
 
+pub mod ended_connection;
 pub mod google_front;
 pub mod peer;
 

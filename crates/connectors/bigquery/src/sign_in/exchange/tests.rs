@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use nervix_connector_fake::FakeEmitterHost;
 use nervix_execution::Executor;
+#[cfg(not(feature = "shuttle"))]
 use nervix_primitives::time::sleep;
 use serde_json::{Value, json};
 
@@ -286,6 +287,7 @@ async fn a_refusal_of_either_request_is_what_google_says_and_not_a_broken_answer
     assert_eq!(recorded, [(MACHINE, SignInOutcome::Misconfigured)]);
 }
 
+#[cfg(not(feature = "shuttle"))]
 #[nervix_primitives::test(start_paused = true)]
 async fn both_requests_end_within_the_clients_one_timeout() {
     for (expected, text) in [

@@ -5,7 +5,8 @@
 //! - **Owns.** Mapping HTTP status codes, Google REST error reasons, `Retry-After` headers, gRPC
 //!   status codes, `google.rpc.RetryInfo` / `ErrorInfo` details, and `AppendRowsResponse`
 //!   `row_errors` into Nervix connector outcomes, safe `error.external_code` values and
-//!   [`BackoffHint`] delays without ever quoting raw response messages that could echo row data.
+//!   [`BackoffHint`] delays without ever quoting raw response messages that could echo row data,
+//!   and showing why a request got no whole answer without what the server wrote.
 //! - **Depends on.** `googleapis-tonic-google-cloud-bigquery-storage-v1`, `tonic`, `tonic-types`,
 //!   `reqwest`, `nervix-connector`, and `nervix-models`.
 //! - **Must not know.** Encoding buffers, connection pools, retries or graph state.
@@ -18,6 +19,8 @@
     )
 )]
 
+use std::{error::Error as StdError, fmt};
+
 use googleapis_tonic_google_cloud_bigquery_storage_v1::google::cloud::bigquery::storage::v1::{
     RowError, row_error::RowErrorCode,
 };
@@ -28,6 +31,7 @@ use nervix_models::{
     BIGQUERY_ERROR_CODES, ConnectorKind, ConnectorOutcome, ExternalErrorCode, ExternalResponseCode,
     Timestamp,
 };
+use nervix_primitives::sync::Arc;
 use reqwest::{StatusCode, header::HeaderMap};
 use serde::Deserialize;
 use thiserror::Error;
@@ -145,6 +149,63 @@ impl RestStatusError {
             }
             Self::Redirect { .. } => false,
         }
+    }
+}
+
+/// Why the HTTP client got no whole answer from one of Google's services, safe to show.
+///
+/// The client names what it met by a chain of causes: an unknown name, a refused connection, a
+/// certificate nobody vouches for. One of them can repeat what the server wrote, because an HTTP/2
+/// server may end a connection with a text of its choice. This shows that server's reason code in
+/// its place, and no address. The chain is its own text rather than its `source`, so no report can
+/// show it in the client's words.
+#[derive(Clone)]
+pub(crate) struct RequestFailure(Arc<reqwest::Error>);
+
+impl From<reqwest::Error> for RequestFailure {
+    fn from(error: reqwest::Error) -> Self {
+        Self(Arc::new(error.without_url()))
+    }
+}
+
+impl fmt::Display for RequestFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = self.0.to_string();
+        let mut next = self.0.source();
+        while let Some(cause) = next {
+            if let Some(reason) = Self::reason_of_ending(cause) {
+                shown.push_str(": the server ended the connection: ");
+                shown.push_str(reason.description());
+                break;
+            }
+            let text = cause.to_string();
+            // A library's error can print its own cause, which comes next here.
+            if !shown.ends_with(&text) {
+                shown.push_str(": ");
+                shown.push_str(&text);
+            }
+            next = cause.source();
+        }
+        formatter.write_str(&shown)
+    }
+}
+
+impl fmt::Debug for RequestFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl StdError for RequestFailure {}
+
+impl RequestFailure {
+    /// The reason code of an HTTP/2 connection the server ended, when that is what `cause` is.
+    fn reason_of_ending(cause: &(dyn StdError + 'static)) -> Option<h2::Reason> {
+        let ended = cause.downcast_ref::<h2::Error>()?;
+        if !ended.is_go_away() || !ended.is_remote() {
+            return None;
+        }
+        ended.reason()
     }
 }
 

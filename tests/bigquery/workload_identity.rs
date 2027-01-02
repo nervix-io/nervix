@@ -296,6 +296,7 @@ fn google_answer(answer: &str) -> Fault {
     match answer {
         "a handshake that never ends" => Fault::HandshakeHeld,
         "a certificate nobody vouches for" => Fault::Untrusted,
+        "a connection that ends with a text" => Fault::EndsConnection,
         "nothing" => Fault::Held,
         "a redirect to another address" => Fault::SentElsewhere,
         "unavailable" => Fault::Unavailable,

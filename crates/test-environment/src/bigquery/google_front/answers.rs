@@ -155,18 +155,18 @@ impl FrontState {
 
     /// The fault a new connection to `service` meets now. A held handshake waits here until the
     /// repair.
-    pub(super) async fn handshake_fault(&self, service: Service) -> Option<Fault> {
+    pub(super) async fn connection_fault(&self, service: Service) -> Option<Fault> {
         self.fault_other_than(service, Fault::HandshakeHeld).await
     }
 
-    /// Waits until `service` fails its handshakes, which no request on an open connection would
-    /// notice.
-    pub(super) async fn until_handshakes_break(&self, service: Service) {
+    /// Waits until a new connection to `service` meets a fault, which no request on an open one
+    /// would notice.
+    pub(super) async fn until_connections_break(&self, service: Service) {
         let mut faults = self.faults.subscribe();
         loop {
             consume_budget().await;
             let fault = faults.borrow_and_update().get(&service).copied();
-            if fault.is_some_and(Fault::breaks_handshakes) || faults.changed().await.is_err() {
+            if fault.is_some_and(Fault::breaks_connections) || faults.changed().await.is_err() {
                 return;
             }
         }
@@ -358,6 +358,7 @@ impl FrontState {
                 | Fault::Held
                 | Fault::HandshakeHeld
                 | Fault::Untrusted
+                | Fault::EndsConnection
                 | Fault::NoSuchAccount,
             )
             | None => {
@@ -515,6 +516,7 @@ impl FrontState {
             Some(
                 Fault::HandshakeHeld
                 | Fault::Untrusted
+                | Fault::EndsConnection
                 | Fault::Held
                 | Fault::Truncated
                 | Fault::Expired
@@ -624,8 +626,8 @@ impl FrontState {
                 .assured("a scenario describes far fewer than 2^64 tables");
         }
         match self.fault(Service::BigQuery).await {
-            // A handshake breaks only new connections, and this one is open.
-            None | Some(Fault::HandshakeHeld | Fault::Untrusted) => {}
+            // These meet only new connections, and this one is open.
+            None | Some(Fault::HandshakeHeld | Fault::Untrusted | Fault::EndsConnection) => {}
             Some(Fault::Throttled { retry_after }) => {
                 return asking_to_wait(
                     google_error(

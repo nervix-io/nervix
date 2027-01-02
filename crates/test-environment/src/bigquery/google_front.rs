@@ -63,7 +63,7 @@ pub use self::{
     record::{AccountRequest, AppendEnd, AppendRecord, IssuedToken, Record, TokenKind},
     service::{Fault, Service},
 };
-use super::{Fixture, IMAGE_PINS, ImagePins, RestClient};
+use super::{Fixture, IMAGE_PINS, ImagePins, RestClient, ended_connection::end_with_text};
 use crate::{
     ContainerMode, ContainerReadiness, DependencyEnvironment, RunningContainer, STARTUP_TIMEOUT,
     TeardownFailures,
@@ -457,17 +457,25 @@ async fn serve_secured(
         state.violation("a client opened a TLS connection to a name that is none of Google's");
         return;
     };
-    let configuration = match state.handshake_fault(service).await {
+    let fault = state.connection_fault(service).await;
+    let configuration = match fault {
         Some(Fault::Untrusted) => untrusted,
         _ => trusted,
     };
     let Ok(stream) = handshake.into_stream(configuration).await else {
         return;
     };
+    if fault == Some(Fault::EndsConnection) {
+        let text = state.answer_text("Too many requests came over this connection.");
+        end_with_text(stream, &text)
+            .await
+            .discarded("a client may leave before its connection ends");
+        return;
+    }
     nervix_primitives::select! {
         () = serve_connection(stream, Entry::Https, state.clone()) => {}
         // The client has to open another connection, and meets the fault there.
-        () = state.until_handshakes_break(service) => {}
+        () = state.until_connections_break(service) => {}
     }
 }
 
