@@ -975,7 +975,7 @@ A running domain's state of the same kinds can be read without an archive: the `
 statements return a materialized relay's rows with their watermarks, a deduplicator's keys with
 `seen_at`, a window's retained inputs with their argument columns, an inferencer's tensors and a
 WASM processor's guest-state facts, each from the owner of its unit, while an archive holds the
-durable copy. See [State Inspection](state-inspection.md). Kafka domain offsets and the branch
+durable copy. See [State Tables](state-inspection.md). Kafka domain offsets and the branch
 lifecycle are archived but not inspected.
 
 Inferencer `state.bin` concatenates the state fields in the state schema's field order and each

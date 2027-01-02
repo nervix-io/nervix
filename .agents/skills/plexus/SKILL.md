@@ -274,11 +274,11 @@ order, sensitivity and continuations. Use `DESCRIBE RELAY <relay>` for per-unit 
 and resident memory counts.
 Before explaining a refusal (including `unknown_table`, `unknown_column`, `invalid_condition`), a
 count or a continuation of any `SHOW ... STATE` read, read
-[State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A
+[State Tables](../../../docs/src/state-inspection.md) for how the read is answered. A
 continuation is sealed: pass it back verbatim, never decode or build one. To read a whole table, go
 on with `AFTER` until a reply carries no continuation, also after a reply with few rows or none. A
 change of the state does not end a read; a change of the schema or of the partition count and
-`ROTATE CONTINUATION SECRET;` do, with `stale_continuation`, as [State Inspection →
+`ROTATE CONTINUATION SECRET;` do, with `stale_continuation`, as [State Tables →
 Continuations](../../../docs/src/state-inspection.md#continuations) describes. For a cheap question
 about part of a branch key, fix the key's first fields, as [Filtering with WHERE and
 seeks](../../../docs/src/state-inspection.md#filtering-with-where-and-seeks) explains.
@@ -312,7 +312,7 @@ outside a transaction. Read
 [Processors → Delete And Update Carried Inference State](../../../docs/src/processors.md#delete-and-update-carried-inference-state),
 [Relay → Delete Materialized Records](../../../docs/src/relay.md#delete-materialized-records),
 [Relay → Correct A Materialized Record](../../../docs/src/relay.md#correct-a-materialized-record)
-and [State Inspection → Changing State](../../../docs/src/state-inspection.md#changing-state) for
+and [State Tables → Changing State](../../../docs/src/state-inspection.md#changing-state) for
 what a `SET` list reads and sets, partial results, lost owners, alterations during the statement
 and what consumers do without a record. Programs read `CommandOutcome.state_change`, which is present
 on a failed command too.

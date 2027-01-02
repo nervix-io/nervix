@@ -3605,7 +3605,7 @@ Large reports use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 ## State Inspection Envelope
 
 `CommandOutcome.state` carries `StateInspection`, independently of the display message. [State
-Inspection](./state-inspection.md) owns what a read means: how it is answered, its tables, counts,
+Tables](./state-inspection.md) owns what a read means: how it is answered, its tables, counts,
 origins, continuations, refusals and bounds; this section owns its wire form. Its result
 is exactly one `Page` (`StateInspectionPage`), `Table` (`StateTablePage`), or `Rejected`
 (`StateInspectionRefused`) value.
@@ -3626,8 +3626,7 @@ the fields of the key each held row is ordered by, in the key schema's order. On
 `left` and `right` tables carry `CorrelationKey` columns: the fields of the key each waiting record
 waits under, in the key schema's order. A table carries the columns of at most one key scope.
 
-`StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
-STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.
+`StateInspectionPage` answers `DESCRIBE LICENSE` and `SHOW OPERATIONS`. It contains complete counts, unit count, ordered unit entries and an optional continuation.
 Unit entries preserve execution identity, owner, replicas, process-bound read origin, complete
 counts and named sections. A section carries the shared `RowSchema`, bounded `NXRB` RowBatch
 frames, omitted-row count and optional positional watermark indices. Watermarks are distinct,
@@ -3664,8 +3663,9 @@ preserves every section through the generic inspection contract.
 
 Stateful processor reads use `StateTablePage` on the same envelope. Deduplicators offer `keys`;
 reorderers offer `pending`; correlators offer `left` and `right`; windows offer `rows`, `header`
-and `accumulators`; inferencers offer `header` and `state`. Each statement names one table and
-optional `WHERE` condition. An inferencer's `state` table has one row per branch with one column
+and `accumulators`; inferencers offer `header` and `state`; WASM processors offer `header` plus the
+tables declared by `nervix_state_tables` (with optional `branch_failures` reporting per-branch
+guest scan failures). Each statement names one table and optional `WHERE` condition. An inferencer's `state` table has one row per branch with one column
 per state schema field, typed as the schema declares it, with bit-exact `F32` values. A field
 declared sensitive is a redacted cell, and any sensitive input or key redacts every field's
 cell. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
@@ -3731,12 +3731,11 @@ single-terminal reply gate still govern that outcome. Other typed reasons are `U
 and `InvalidCondition`.
 
 The JSON projection preserves cell types: integer values, float bits, datetime nanoseconds, duration
-nanoseconds, base64 bytes, nested typed lists, null and redacted cells. Counts and origin fields
-remain structural metadata; WASM phases, reasons, readiness, rejections, outcomes and render
-stages render as snake-case strings and reset scopes as `{"kind": ..., "branch": ...}`, and a
-guest-state description's fields carry their Plexus type text. See [Inspect Materialized
-State](./relay.md#inspect-materialized-state) and [WASM State And
-Recovery](./wasm-state.md#observability) for token fencing and query semantics. This operator page
+nanoseconds, base64 bytes, nested typed lists, null and redacted cells. Counts, `branch_failures`,
+and origin fields remain structural metadata; WASM phases, reasons, readiness, rejections, and
+outcomes render as snake-case strings and reset scopes as `{"kind": ..., "branch": ...}`. See
+[Inspect Materialized State](./relay.md#inspect-materialized-state) and [WASM State And
+Recovery](./wasm-state.md#observability) for continuation and query semantics. This operator page
 protocol does not change subscription batches or the internal dependency/generator full-snapshot
 protocol.
 
