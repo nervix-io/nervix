@@ -678,13 +678,16 @@ own contract.
 - Transaction operation and step impact, affected topology, preview identity and freshness, actual
   engagement, report persistence and inspection presentation.
   [Transaction Quiescence And Impact Inspection](docs/src/transaction-quiescence.md)
-- `SHOW ... STATE` and every other `StateInspection` read, including `DESCRIBE LICENSE`. Covers
-  per-kind sources and reads, owner routing and origins, counts, sections and metadata sections,
-  continuations and fences, typed refusals, bounds and memory admission, sensitivity, withheld
-  guest state, guest state descriptions and adding readable states, sections, counts or bounds.
-  [State Inspection](docs/src/state-inspection.md) The
+- State tables (`SHOW`, `DELETE` and `UPDATE ... STATE <table>`) and every other `StateInspection`
+  read (`DESCRIBE LICENSE`, `SHOW OPERATIONS`). Covers per-kind table declarations and accepted
+  changes, `WHERE` scopes and ordered seeks, owner routing and origins, sealed value-based
+  continuations, typed refusals, bounds and memory admission, sensitivity, WASM guest tables and
+  their trust boundary, state changes beside data, cancellation and transactions, `DESCRIBE`
+  summaries, and adding readable or changeable state tables.
+  [State Tables](docs/src/state-inspection.md) The
   [Client Session Protocol](docs/src/client-session-protocol.md#state-inspection-envelope)
-  owns the wire envelope and [Cluster Interconnect](docs/src/interconnect.md) the page operations.
+  owns the wire envelopes and [Cluster Interconnect](docs/src/interconnect.md) the page and change
+  operations.
 - Domain-clock architecture, how domains establish, propagate and consume time, client session
   attachment and following, and receiver node attachment to its authority.
   [Domain Clock](docs/src/domain-clock.md)
@@ -923,11 +926,7 @@ own contract.
   Equality](docs/src/filter-map-functions.md#comparison-and-equality)
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
-  written headers. A WASM guest's declared state-table schema is a trusted sensitivity boundary:
-  Nervix passes each input field's sensitivity to the guest at initialization and redacts the state
-  columns the guest declares as sensitive when answering `SHOW WASM PROCESSOR ... STATE`, while
-  preventing a guest from copying sensitive input into a column it declares as non-sensitive is the
-  guest author's responsibility.
+  written headers. For WASM guest state-table sensitivity, see [State tables](#state-tables).
 - Multiple ordinary inputs to one processor reference the same declared schema Model, and they
   share the exact parametrizer or are all unparametrized. Correlators apply the same rule
   independently to the left and right sides.
@@ -1358,22 +1357,39 @@ apply throughout the transition.
   carrier. A WASM guest saves after every callback, and its newest save is such a generation, so no
   message waits for a copy of it. [WASM State And Recovery](docs/src/wasm-state.md) owns the save.
 
-### State inspection
+### State tables
 
-- A relay's materialized rows and the state each stateful processor keeps for its branches are
-  readable through the one typed `StateInspection` envelope by the entity's
-  `SHOW <kind> <name> [MATERIALIZED] STATE` statement. Each unit's owner answers from its published
-  generation or a copy of what its branch task held at the end of its last batch, selects and
-  bounds the page before it crosses the interconnect, redacts it exactly as a subscription would
-  (and for a WASM guest's declared tables, redacts every column the guest declares as sensitive),
-  and fences its continuation to the cut it read. A read never changes the state it reads,
-  refreshes an expiry, emits, or holds up the work that changes the state, and never waits for that
-  work.
-- A new kind of runtime state, and a new section, count or bound of an inspected kind, joins the
-  envelope, its entity's `DESCRIBE` counts and every client in the change that adds it, by
-  [Adding A Readable State](docs/src/state-inspection.md#adding-a-readable-state). [State
-  Inspection](docs/src/state-inspection.md#guarantees-and-limits) names the state no statement reads
-  yet and the state that stays outside inspection by decision.
+- Every runtime state a graph node keeps is a named table of its kind, declared once with its
+  origin (built by work vs. waiting to be sent) and the changes it accepts, and readable through
+  the typed `StateInspection` envelope (`StateTablePage`) by `SHOW <kind> <name> [MATERIALIZED]
+  STATE <table>`. [State Tables](docs/src/state-inspection.md#guarantees-and-limits) names the
+  state no statement reads yet and the state that stays outside inspection by decision.
+- Branches are selected only by `WHERE` (over `partition`, `branch.<field>`, `state.<column>`, and
+  table-specific key scopes); no statement gets a branch selection clause of its own.
+- A change of runtime state (`DELETE` or `UPDATE ... STATE <table>`) is never a transaction step,
+  never refuses input, never waits for a disk or a replica, and yields to every transaction: a
+  transaction touching the target cancels the running state statement with a typed error while
+  keeping what was already applied.
+- Messages a graph node holds until it sends them on are read-only, and so are derived columns
+  (such as `seen_at` and watermarks).
+- No structure (no secondary index, cursor cache, or extra branch map) is added to a graph node for
+  inspection or manipulation; every walk goes through the partition's ordered branch table,
+  answers from published or batch-boundary state, bounds the page before it crosses the
+  interconnect, and never changes the state it reads or holds up data-plane work.
+- A continuation is a sealed position by values (partition, branch key, row value or opaque guest
+  position), never a count of rows to skip and never readable or modifiable by a client; it
+  outlives state changes and becomes stale only on another statement, state identity, partition
+  count, bound WASM module or rotated continuation secret.
+- WASM guest state is read and changed only through the guest's own exports (`nervix_state_tables`,
+  `nervix_scan_state_table` on a scratch instance of the newest save, and `nervix_delete_state_rows`
+  / `nervix_update_state_rows` on the live instance between callbacks). The guest's declared
+  sensitivity is a trusted boundary: Nervix passes input-field sensitivity at initialization and
+  redacts every column the guest declares as sensitive, while preventing a guest from copying
+  sensitive input into a non-sensitive column is the guest author's responsibility.
+- A change that adds a kind of runtime state or a table (or a new section, count or bound of an
+  inspected kind) delivers its table declaration, its `SHOW` read, its `DESCRIBE` counts and every
+  client surface in the same change, following [Adding A Readable
+  State](docs/src/state-inspection.md#adding-a-readable-state).
 
 ### Inference
 

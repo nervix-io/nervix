@@ -3687,11 +3687,12 @@ before accepting state, then synchronize only the new placement. A reset does no
 through an unbounded cluster sweep; generation-addressed reads make them unreachable immediately,
 and the existing bounded state-store retention removes them locally.
 
-The leader forwards coordinated reset requests with a typed reason, so a guest request, operator
-request, transaction effect, and rejected-snapshot recovery keep their provenance across nodes.
-[WASM State Page Operation](#wasm-state-page-operation) lists a unit's lifetimes and copies branch by
-branch, and [WASM Processor Description Operation](#wasm-processor-description-operation) counts
-them. Neither makes a save, has one offered or written, or takes ownership.
+The leader forwards coordinated reset requests with a typed reason, so a guest request and
+rejected-snapshot recovery keep their provenance across nodes.
+[WASM State Page Operation](#wasm-state-page-operation) serves
+`SHOW WASM PROCESSOR ... STATE <table>` across units, and [WASM Processor Description
+Operation](#wasm-processor-description-operation) counts them. Neither makes a save, has one
+offered or written, or takes ownership.
 
 A replica acknowledges a checkpoint of what a processor keeps for its branches, of the branch
 lifecycle that names the branches, of a relay's materialized rows and of a graph node's metric
@@ -5205,7 +5206,7 @@ partition over the real transport, without claiming whole-node Raft or Fjall cra
 
 ## State Table Page Operation
 
-[State Inspection](./state-inspection.md) describes the read this operation serves: the order of its
+[State Tables](./state-inspection.md) describes the read this operation serves: the order of its
 rows, the coordinator that asks one unit after another, the reply it assembles and its refusals.
 
 `read_state_table_page` is a process-targeted Bulk stream request on the `transfer` subquota. It asks

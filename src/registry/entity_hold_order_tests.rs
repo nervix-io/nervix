@@ -620,6 +620,58 @@ fn a_relay_closes_only_once_the_held_relay_a_staying_node_carries_into_it_has_em
     );
 }
 
+#[test]
+fn a_hold_waits_for_the_server_of_a_relay_it_leaves_open() {
+    let placed = |model, on: &str| {
+        let cluster_node = named::<ClusterNodeName>(on);
+        NodeSchedule::new(model, SchemaFingerprint::from_digest([0; 32]))
+            .placed_on(Some(cluster_node.clone()), vec![cluster_node])
+    };
+    let running = ScheduledDomain::new(
+        named("open_relay"),
+        vec![
+            placed(relay("input", "rec"), "node-1"),
+            placed(relay("middle", "rec"), "node-2"),
+            placed(relay("aside", "rec"), "node-1"),
+            placed(relay("result", "rec"), "node-1"),
+            placed(junction("writer", &["input"], "middle"), "node-1"),
+            placed(junction("reader", &["middle"], "result"), "node-1"),
+            placed(junction("staying", &["input"], "aside"), "node-1"),
+            placed(junction("downstream", &["aside"], "result"), "node-1"),
+        ],
+        Vec::new(),
+    );
+    let affected = [
+        node(ModelKind::Junction, "writer"),
+        node(ModelKind::Junction, "reader"),
+        node(ModelKind::Junction, "downstream"),
+    ];
+    let plan =
+        EntityGatePlan::for_model_change(Some(&running.schedule), affected.clone(), affected);
+
+    assert_eq!(plan.relays(), relays(&["aside", "input"]));
+
+    let local_only = EntityHoldOrder::plan(
+        &running.schedule,
+        &plan.affected_entities(),
+        plan.relays(),
+        HeldRows::OnOneClusterNode,
+    );
+    assert_eq!(
+        local_only.phases(),
+        [phase(&["input"], &[])],
+        "counting only node-1 would let the phase finish while middle still holds rows"
+    );
+    assert_eq!(
+        plan.hold_order(Some(&running)).phases(),
+        [EntityHoldPhase {
+            drain: EntityHoldDrain::EmptiedOnceHandedOn,
+            ..phase(&["input"], &[])
+        }],
+        "the open relay middle can still hold rows on node-2"
+    );
+}
+
 /// Only the moved `changed` writes into `middle`, which the moved `second` reads. `staying` reads it
 /// too and carries its rows on into `aside`. With `aside` closed, a busy `staying` would keep what
 /// `middle` still has for `second`. So the move holds `middle`, which would stay open otherwise, and
@@ -1242,15 +1294,19 @@ impl GeneratedAlteration {
     }
 
     /// Where the rows are that a hold of the affected nodes, an alteration's or a planned move's,
-    /// waits for when it holds `held`: in those nodes, in the relays it holds and in every node that
-    /// writes into one of them.
+    /// waits for when it holds `held`: in those nodes, in the relays it holds or those nodes read,
+    /// and in every node that writes into a held relay.
     fn rows_a_hold_waits_for(&self, held: &BTreeSet<RelayName>) -> HeldRows {
         let mut cluster_nodes = BTreeSet::new();
+        let mut drained_relays = held.clone();
         for node in &self.affected {
             cluster_nodes.insert(self.runs_on(node));
+            drained_relays.extend(self.intake(node));
+        }
+        for relay in drained_relays {
+            cluster_nodes.insert(self.runs_on(&NodeRef::new(ModelKind::Relay, &relay)));
         }
         for relay in held {
-            cluster_nodes.insert(self.runs_on(&NodeRef::new(ModelKind::Relay, relay)));
             for writer in self.writers_of(relay) {
                 cluster_nodes.insert(self.runs_on(&writer));
             }

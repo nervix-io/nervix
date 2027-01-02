@@ -4,10 +4,11 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the unit's supervisor loop with a checkpoint or a claimant's release held
-//!   by a branch whose batch waits for a place on a full data class, with a release, a handoff or a
-//!   drop that comes while a new branch's build waits for memory, with a planned move that ends
-//!   while the unit's branches hand over to it, and with a WASM reset's preparation held for longer
-//!   than the unit's lifecycle snapshot interval.
+//!   by a branch whose batch waits for a place on a full data class, with a claimant's release
+//!   answered while another branch's input is full and a batch waits for room there, with a release,
+//!   a handoff or a drop that comes while a new branch's build waits for memory, with a planned
+//!   move that ends while the unit's branches hand over to it, and with a WASM reset's preparation
+//!   held for longer than the unit's lifecycle snapshot interval.
 //! - **Depends on.** The window fixture of the processor restore tests, the production supervisor
 //!   loop, the runtime's executor fixtures and the reset preparation's scenario barrier.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -17,6 +18,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use futures_util::FutureExt as _;
 use nervix_interconnect::{PartitionClaimOutcome, PartitionReleaseTime};
 use nervix_models::DiscardedWorkKind;
 
@@ -366,16 +368,22 @@ impl GrowingUnit {
         }
     }
 
-    /// The unit's input relay. It still divides its input as before the count changed, so a batch of
-    /// `beta` reaches the unit that holds the key.
-    fn feed(&self) -> ProcessorFeed {
+    /// The unit's input relay with `places` places per branch. It still divides its input as before
+    /// the count changed, so a batch of `beta` reaches the unit that holds the key.
+    fn feed_with_places(&self, places: usize) -> ProcessorFeed {
         ProcessorFeed::divided(
             &self.runtime,
             &self.domain,
             &self.fixture.input_relay,
-            4,
+            places,
             self.transition.previous,
         )
+    }
+
+    /// The unit's input relay. It still divides its input as before the count changed, so a batch of
+    /// `beta` reaches the unit that holds the key.
+    fn feed(&self) -> ProcessorFeed {
+        self.feed_with_places(4)
     }
 
     fn start(&self, input: &ProcessorFeed) -> RunningProcessor {
@@ -522,6 +530,121 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         vec![gamma.clone()],
         "a released key is read where it is claimed, not here"
     );
+    processor.stop().await;
+}
+
+/// One branch (`gamma`) is busy on a held data-path permit, its one-place input part holds the next
+/// batch, and a third batch for `gamma` actively waits for room in that full branch. Because each
+/// branch reads its own relay part on its own task, the unit's supervisor loop answers a lifecycle
+/// command (releasing `beta` for a partition move) without waiting for `gamma`, and once the permit
+/// is released every `gamma` batch settles cleanly.
+#[nervix_primitives::test]
+async fn a_full_branch_leaves_its_unit_answering_lifecycle_commands() {
+    let unit = GrowingUnit::of(OpenWindowFixture::offloaded());
+    let GrowingUnit {
+        fixture,
+        executor,
+        runtime,
+        domain,
+        ..
+    } = &unit;
+    let beta = string_branch_key("tenant", "beta");
+    let gamma = string_branch_key("tenant", "gamma");
+    fixture
+        .store_checkpoints(
+            runtime,
+            domain,
+            5,
+            &[
+                OpenBranch {
+                    key: beta.clone(),
+                    incarnation: 3,
+                    latency: 10,
+                },
+                OpenBranch {
+                    key: gamma.clone(),
+                    incarnation: 4,
+                    latency: 100,
+                },
+            ],
+        )
+        .await;
+    let input = unit.feed_with_places(1);
+    let processor = unit.start(&input);
+    until_inspected(&processor, &[beta.clone(), gamma.clone()]).await;
+
+    let filled = FilledCpuPlace::fill(executor, nervix_execution::CpuSemaphore::DataPath).await;
+    // Batch 1 enters gamma's branch task and waits on the held data-path permit.
+    let (acks_first, first_done) = AckSet::root();
+    input
+        .publish(fixture.input_batch(&gamma, 20, acks_first))
+        .await;
+    until_a_batch_waits_for_the_data_class(executor).await;
+    // Batch 2 fills the single place of gamma's input part while batch 1 stays held.
+    let (acks_second, second_done) = AckSet::root();
+    input
+        .publish(fixture.input_batch(&gamma, 30, acks_second))
+        .await;
+    assert_eq!(
+        input.unread(),
+        1,
+        "gamma's one-place input part holds the unread batch"
+    );
+    // Batch 3 for gamma now waits for room in gamma's full branch.
+    let (acks_third, third_done) = AckSet::root();
+    let mut waiting_publish =
+        std::pin::pin!(input.publish(fixture.input_batch(&gamma, 40, acks_third,)));
+    assert!(
+        waiting_publish.as_mut().now_or_never().is_none(),
+        "gamma's next batch waits for room while gamma's input part is full"
+    );
+
+    // While gamma's next batch waits for room, the unit answers a partition-move release for beta.
+    let released = unit
+        .ask_release(&processor, &beta, PartitionReleaseTime::WorkFinished)
+        .await;
+    let outcome = released.answer().await;
+    assert!(
+        matches!(outcome, PartitionClaimOutcome::Released { .. }),
+        "the unit releases beta while gamma's next batch waits for room, found {outcome:?}"
+    );
+    assert_eq!(
+        processor
+            .inspected_branches()
+            .await
+            .expect("the processor names its remaining branch"),
+        vec![gamma.clone()],
+        "the unit removed beta while gamma's branch remained full"
+    );
+    assert!(
+        waiting_publish.as_mut().now_or_never().is_none(),
+        "gamma's next batch still waits for room after beta was released"
+    );
+    assert_eq!(
+        input.unread(),
+        1,
+        "gamma's unread batch still occupies gamma's one-place input part"
+    );
+    assert!(
+        a_batch_waits_for_the_data_class(executor),
+        "gamma's running batch still waits for the data class while its unit answered"
+    );
+
+    filled.release().await;
+    timeout(WAIT, waiting_publish)
+        .await
+        .expect("gamma's waiting batch enters once gamma frees room");
+    for (label, completion) in [
+        ("first", first_done),
+        ("second", second_done),
+        ("third", third_done),
+    ] {
+        assert_eq!(
+            ack_outcome(completion).await,
+            AckOutcome::Ack,
+            "gamma's {label} batch settles cleanly once unblocked"
+        );
+    }
     processor.stop().await;
 }
 
