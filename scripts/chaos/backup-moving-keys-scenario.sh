@@ -291,6 +291,22 @@ moving_keys_archived_in_time() {
         ' "${description}" >/dev/null
 }
 
+# The archive holds every branch and materialized row once, and one keyspace per watched customer.
+# The delivery verdict after restore separately checks that it kept each customer's actual state.
+moving_keys_archive_has_one_copy() {
+    local description="$1"
+    jq -e --argjson customers "${moving_keys_customers}" --argjson watched "$(moving_keys_watched)" '
+        .domains[0].runtime_state as $state
+        | [$state[] | select(.kind == "deduplicator" and .entity == "moving_dedup")] as $keyspaces
+        | ([$state[] | select(.kind == "branch_lifecycle" and .owner_kind == "parametrizer"
+             and .entity == "by_moving_key") | .branches] | add) == $customers
+          and ([$state[] | select(.kind == "materialized_relay" and .entity == "moving_first_orders")
+             | .record_count] | add) == $customers
+          and ($keyspaces | length) == $watched
+          and ([$keyspaces[].branch_fingerprint] | unique | length) == $watched
+        ' "${description}" >/dev/null
+}
+
 # Restores the backup as a running copy of the domain, and keeps what the archive says of itself.
 moving_keys_restore_copy() {
     local case_dir="$1"
@@ -301,6 +317,8 @@ moving_keys_restore_copy() {
         || moving_keys_fail product 'the archive could not be described; see backup-moving-keys/backup/description.stderr'
     moving_keys_archived_in_time "${archive_dir}/description.json" \
         || moving_keys_fail observation 'the backup copied the new partitions after they took keys over; see backup-moving-keys/backup/description.json'
+    moving_keys_archive_has_one_copy "${archive_dir}/description.json" \
+        || moving_keys_fail product 'the backup archive lacks or repeats state of a moving customer; see backup-moving-keys/backup/description.json'
     compose run --rm --no-deps --user "$(id -u):$(id -g)" -v "${archive_dir}:/chaos-backup:ro" admin \
         nervix-cli --server "http://${cli_host}:47391" \
         --domain "${moving_keys_domain}" --password "${CHAOS_PASSWORD}" \

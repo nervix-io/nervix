@@ -226,8 +226,8 @@ impl Runtime {
     /// catalogs name. An owner outside a transition has nothing to take over.
     ///
     /// While this node's capture holds the domain of `clock`, no pass begins, and one under way
-    /// ends with the key in hand: the capture waits for the turn, and the domain's pause for the
-    /// capture.
+    /// takes over at most the key in hand. The capture can read the registry while the pass waits
+    /// for another partition.
     #[cfg_attr(
         nervix_lint,
         nervix::context(

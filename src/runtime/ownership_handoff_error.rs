@@ -12,7 +12,7 @@
 
 use error_stack::Report;
 use nervix_interconnect::OwnershipHandoffFailure;
-use nervix_models::{ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef};
+use nervix_models::{ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef, NodeUnitRef};
 use thiserror::Error;
 
 pub(crate) type OwnershipHandoffResult<T> = Result<T, Report<OwnershipHandoffError>>;
@@ -21,6 +21,15 @@ pub(crate) type OwnershipHandoffResult<T> = Result<T, Report<OwnershipHandoffErr
 pub(crate) enum OwnershipHandoffError {
     #[error("ownership handoff checkpoint failed: {0}")]
     Checkpoint(String),
+    #[error(
+        "backup checkpoint failed for {} '{}'{} in domain '{}'",
+        .member.node.kind.as_str(), .member.node.identifier.as_str(),
+        .member.unit.label_suffix(), .domain.as_str()
+    )]
+    BackupCheckpoint {
+        domain: DomainName,
+        member: NodeUnitRef,
+    },
     #[error("ownership handoff participant validation failed: {0}")]
     Participant(String),
     /// The destination's own process incarnation advertised that it is terminating, so it is not a

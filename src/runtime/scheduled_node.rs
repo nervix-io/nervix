@@ -275,6 +275,25 @@ impl ScheduledNodeTask {
             OwnershipHandoffError::checkpoint("scheduled node task dropped its checkpoint response")
         })?
     }
+
+    /// A paused cut that needs only the unit's installed branch list reads it beside the
+    /// commands that can be waiting for a move.
+    pub(super) async fn backup_lifecycle_via(
+        reads: &mpsc::Sender<ProcessorUnitRead>,
+    ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+        let (response, receiver) = oneshot::channel();
+        reads
+            .send(ProcessorUnitRead::BackupLifecycle { response })
+            .await
+            .map_err(|_| {
+                OwnershipHandoffError::checkpoint(
+                    "scheduled node task is unavailable for a paused backup",
+                )
+            })?;
+        receiver.await.map_err(|_| {
+            OwnershipHandoffError::checkpoint("scheduled node task dropped its lifecycle response")
+        })?
+    }
 }
 
 #[cfg(test)]

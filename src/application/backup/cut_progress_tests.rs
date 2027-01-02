@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
-use nervix_models::{CommandExecutionReference, DomainName};
+use nervix_models::{CommandExecutionReference, DomainName, ModelKind, ModelName, NodeRef, Unit};
 use nervix_primitives::time::Instant;
 
 use super::*;
@@ -55,6 +55,38 @@ fn another_attempt_names_its_own_phases_and_the_age_of_the_whole_cut() {
         .map(|measurement| measurement.phase)
         .collect();
     assert_eq!(named, [CutPhase::ConfigurationRead]);
+}
+
+#[test]
+fn a_timed_out_paused_backup_names_the_unit_that_has_yet_to_answer() {
+    let mut progress = progress_at(Instant::now());
+    progress.enter(CutPhase::OwnerCapture);
+    let waits = CheckpointWaits::default();
+    let owner = ClusterNodeName::parse("node-2").assured("the node name is valid");
+    let deduplicator = NodeUnitRef::new(
+        NodeRef::new(
+            ModelKind::Deduplicator,
+            ModelName::parse("recent").assured("the entity name is valid"),
+        ),
+        Unit::partition(4),
+    );
+    waits.update(&owner, Some(deduplicator.clone()));
+
+    let timed_out = waits.timeout(&progress);
+    assert!(matches!(
+        timed_out.current_context(),
+        BackupError::CaptureTimeout {
+            phase: CutPhase::OwnerCapture,
+            ..
+        }
+    ));
+    assert!(format!("{timed_out:#}").contains(
+        "the checkpoint of deduplicator 'recent' partition 4 on node 'node-2' did not answer"
+    ));
+
+    waits.update(&owner, None);
+    let timed_out_after_checkpoint = waits.timeout(&progress);
+    assert!(!format!("{timed_out_after_checkpoint:#}").contains("partition 4"));
 }
 
 #[test]
