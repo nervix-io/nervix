@@ -135,6 +135,17 @@ pub struct DataflowStatistics {
     pub relay_buffer_len_p90: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_buffer_len_p99: Option<f64>,
+    /// How many senders wait for their place in the relay now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_waiting_senders: Option<u64>,
+    /// How many seconds the relay's latest sends waited for their place, those that found it free
+    /// included as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_wait_seconds_p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_wait_seconds_p90: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_wait_seconds_p99: Option<f64>,
 }
 
 impl DataflowStatistics {

@@ -2426,6 +2426,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/relay_waits__tests__bolero_relay_waits_round_trip/corpus"
+domain_version = 1
+features = []
+id = "relay-waits-wire"
+invariant = "A node's question how senders wait for a relay on another node, and the answer with each unit's waiting senders and the percentiles of its latest waits, survive the production typed-request payload encoder and decoder unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-interconnect"
+random_iterations = 128
+source = "crates/interconnect/src/relay_waits.rs"
+test = "relay_waits::tests::bolero_relay_waits_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/dataflow-graph/tests/__fuzz__/bolero_a_graph_keeps_everything_it_describes_through_json/corpus"
+domain_version = 1
+features = []
+id = "dataflow-graph-json"
+invariant = "A described graph with every role, edge kind, schema, parametrization, branch and optional figure, a relay's waiting senders and waits among them, survives the JSON form that the console, the CLI and the API read, unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-dataflow-graph"
+random_iterations = 256
+source = "crates/dataflow-graph/tests/representations.rs"
+test = "bolero_a_graph_keeps_everything_it_describes_through_json"
+test_target = "test:representations"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/domain_memory__tests__bolero_domain_memory_messages_round_trip/corpus"
 domain_version = 6
 features = []

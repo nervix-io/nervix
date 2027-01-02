@@ -41,6 +41,7 @@ use super::{
     relay_unit::{GatePermits, OwnerRoute},
     *,
 };
+use crate::metrics::SenderWait;
 
 /// Tells the producer of a batch that the batch waits for nothing of its relay on this node any
 /// more: the relay holds it here, or it is on its way to the relay's owner on another node.
@@ -189,11 +190,22 @@ pub(super) struct Entered {
 pub(super) struct Entry<'part> {
     place: Reserved,
     _permits: GatePermits<'part>,
-    /// Counts the batch among what waits for room, from its first wait until the relay counts it.
-    _waiting: Option<nervix_execution::HeldBytes>,
+    /// Counts the batch among what waits for room, from its first wait until the relay counts it. A
+    /// batch that waited for nothing has none.
+    waiting: Option<nervix_execution::HeldBytes>,
     /// An active consumer of this unit is unplaced while the domain is stopping on this node, so
     /// this batch is parked in the part's unplaced queue rather than fanned out immediately.
     hold_unplaced_while_stopping: bool,
+}
+
+/// What counts a batch on its way into a part, from its first wait on.
+#[derive(Default)]
+struct EntranceWait {
+    /// The batch, among what waits for room.
+    room: Option<nervix_execution::HeldBytes>,
+    /// Its sender, among those that wait for the relay, until the batch has its turn and every gate
+    /// lets it in. A batch that entered the relay at its owner on another node has none.
+    sender: Option<SenderWait>,
 }
 
 /// A routed batch that has taken its FIFO turn and been admitted before pausing at the
@@ -255,12 +267,11 @@ impl<'part> Entrance<'part, '_> {
         unplaced_keepalive: Option<&SharedRemoteAckTiming>,
     ) -> Result<Entry<'part>, NotEntered> {
         let unit = self.part.unit();
-        let held_messages = unit.relay().held_messages();
-        let mut waiting = None;
+        let mut waiting = EntranceWait::default();
         let place = match self.part.try_take_turn() {
             TryTake::Reserved(place) => place,
             TryTake::Taken => {
-                waiting = Some(held_messages.wait_for_room(self.batch));
+                self.begin_to_wait(&mut waiting);
                 match self.while_wanted(self.part.take_turn()).await? {
                     Ok(place) => place,
                     Err(PlacesClosed) => return Err(self.relay_ended()),
@@ -311,7 +322,7 @@ impl<'part> Entrance<'part, '_> {
                                 return Ok(Entry {
                                     place,
                                     _permits: permits,
-                                    _waiting: waiting,
+                                    waiting: waiting.room,
                                     hold_unplaced_while_stopping: true,
                                 });
                             }
@@ -322,9 +333,7 @@ impl<'part> Entrance<'part, '_> {
                             let mut unplaced_changes = unit.subscribe_unplaced_changed();
                             unplaced_changes.mark_unchanged();
                             drop(permits);
-                            if waiting.is_none() {
-                                waiting = Some(held_messages.wait_for_room(self.batch));
-                            }
+                            self.begin_to_wait(&mut waiting);
                             self.while_wanted(wait_for_unplaced_or_stopping(
                                 &mut unplaced_changes,
                                 domain_stopping.as_mut(),
@@ -337,16 +346,27 @@ impl<'part> Entrance<'part, '_> {
                     return Ok(Entry {
                         place,
                         _permits: permits,
-                        _waiting: waiting,
+                        waiting: waiting.room,
                         hold_unplaced_while_stopping: false,
                     });
                 }
                 Err(closed) => closed,
             };
-            if waiting.is_none() {
-                waiting = Some(held_messages.wait_for_room(self.batch));
-            }
+            self.begin_to_wait(&mut waiting);
             self.while_wanted(closed.wait_open()).await?;
+        }
+    }
+
+    /// Counts the batch and its sender in `waiting` from now on, unless they wait already.
+    fn begin_to_wait(&self, waiting: &mut EntranceWait) {
+        if waiting.room.is_some() {
+            return;
+        }
+        let unit = self.part.unit();
+        waiting.room = Some(unit.relay().held_messages().wait_for_room(self.batch));
+        if let Entering::Relay { .. } = self.entering {
+            let sender = self.runtime.begin_relay_wait(self.domain, self.relay, unit);
+            waiting.sender = Some(sender);
         }
     }
 
@@ -375,7 +395,7 @@ impl<'part> Entrance<'part, '_> {
         let Entry {
             place,
             _permits,
-            _waiting,
+            waiting,
             ..
         } = entry;
         drop(_permits);
@@ -384,7 +404,7 @@ impl<'part> Entrance<'part, '_> {
             hold,
             transit,
             reached,
-            _waiting,
+            _waiting: waiting,
         })
     }
 
@@ -462,6 +482,7 @@ impl<'part> Entrance<'part, '_> {
         entry: Entry<'part>,
     ) -> Result<Entered, NotEntered> {
         let unit = self.part.unit();
+        let waited = entry.waiting.is_some();
         let held_messages = unit.relay().held_messages();
         held_messages.claim_borrowed(self.batch);
         let bytes = self.batch.held_bytes();
@@ -532,7 +553,7 @@ impl<'part> Entrance<'part, '_> {
         };
         services.start_forwards(self.domain, self.relay, self.part, runs);
         if let Entering::Relay { .. } = self.entering {
-            self.observe();
+            self.observe(waited);
             self.runtime
                 .inner
                 .fault_injection
@@ -585,15 +606,23 @@ impl<'part> Entrance<'part, '_> {
         }
     }
 
-    /// Records the batch in the metric series of its branch and of the relay's unit.
-    fn observe(&self) {
+    /// Records the batch in the metric series of its branch and of the relay's unit, at one reading
+    /// of the clock. A batch that `waited` is among the unit's waits already. A unit that this node
+    /// does not own records nothing.
+    fn observe(&self, waited: bool) {
         let Some(metrics) = self.part.metrics(&self.runtime.inner.metrics) else {
             return;
         };
+        let now = Instant::now();
+        if !waited {
+            self.runtime
+                .count_free_relay_send(self.domain, self.relay, self.part.unit(), now);
+        }
         metrics.observe_batch(
             self.batch.message_count(),
             self.batch.estimated_bytes(),
             self.batch.domain_timestamp(),
+            now,
         );
         let usage = self.part.usage();
         metrics.observe_buffer(usage.taken, usage.capacity.get());
@@ -619,7 +648,14 @@ impl RelayBoundaryServices {
             let unit = sending.part.unit();
             // Keep post-swap batches strictly behind any deferred batches of the same branch
             // still draining onto the replacement owner.
-            if self.deferred_owner_deliveries.is_active() {
+            if self
+                .deferred_owner_deliveries
+                .holds_back(unit.unit(), &batch.key)
+            {
+                let _waiting =
+                    sending
+                        .runtime
+                        .begin_relay_wait(sending.domain, sending.relay, unit);
                 let wait = self
                     .deferred_owner_deliveries
                     .wait_until_drained_or_handoff(unit.unit(), &batch.key);

@@ -709,6 +709,8 @@ checks = [
   "runtime::relay_boundary::swap_handoff::shuttle_tests::shuttle_deferred_handoff_survives_failed_swap_rollback_and_drains_on_retry",
   "runtime::relay_boundary::swap_handoff::shuttle_tests::shuttle_planned_move_handoff_survives_rollback_without_touching_stale_owner_until_retry",
   "runtime::relay_boundary::swap_handoff::shuttle_tests::shuttle_planned_move_handoff_waits_for_publication_and_hold_release_in_fifo_order",
+  "runtime::relay_boundary::waits_shuttle_tests::shuttle_a_late_sender_gives_no_series_back_to_a_relay_that_ended",
+  "runtime::relay_boundary::waits_shuttle_tests::shuttle_a_sender_stops_waiting_exactly_once_whatever_ends_its_wait",
   "runtime::relay_channel::shuttle_tests::shuttle_a_hold_of_a_relay_and_one_of_its_state_each_free_only_their_own_waiters",
   "runtime::relay_channel::shuttle_tests::shuttle_canceled_dispatch_returns_its_permit_to_the_gate_fence",
   "runtime::relay_channel::shuttle_tests::shuttle_dispatch_permits_never_overlap_a_quiescent_lease_and_release_frees_every_waiter",

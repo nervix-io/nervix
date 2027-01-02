@@ -718,6 +718,18 @@ pub(in crate::application) fn append_metrics_lines(
     output
 }
 
+/// `metrics`, the figures of a relay's owners, followed by how senders wait for the relay.
+pub(in crate::application) fn with_relay_waits(
+    mut metrics: Vec<String>,
+    waits: Vec<String>,
+) -> Vec<String> {
+    if metrics.is_empty() && !waits.is_empty() {
+        metrics.push("metrics:".to_string());
+    }
+    metrics.extend(waits);
+    metrics
+}
+
 pub(in crate::application) fn format_relay_describe_output(
     relay: &nervix_models::CreateRelay,
     parametrization: &nervix_models::ResolvedParametrization,

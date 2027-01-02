@@ -46,7 +46,7 @@ use crate::{
     application::{
         AppError,
         command_result::{CommandRecordOutput, CommandResult},
-        describe_output::format_relay_describe_output,
+        describe_output::{format_relay_describe_output, with_relay_waits},
         model_mutation::{command_error, command_ok},
         session_service::SessionServiceImpl,
     },
@@ -157,24 +157,27 @@ impl SessionServiceImpl {
             }
         };
         let metrics = async move {
-            let metrics = self
-                .describe_metrics_for_scheduled_node(
+            let (metrics, waits) = futures_util::future::join(
+                self.describe_metrics_for_scheduled_node(
                     domain,
                     ModelKind::Relay,
                     &relay.name,
                     scheduled,
-                )
-                .await;
-            match metrics {
-                Ok(lines) => SummaryPart::Metrics(Ok(lines)),
+                ),
+                self.describe_relay_waits(domain, &relay.name),
+            )
+            .await;
+            let metrics = match metrics {
+                Ok(lines) => lines,
                 Err(failure) => {
                     tracing::debug!(
                         failure = %format_args!("{failure:#}"),
                         "materialized relay buffer metrics unavailable"
                     );
-                    SummaryPart::Metrics(Ok(vec!["buffer metrics: unavailable".to_string()]))
+                    vec!["buffer metrics: unavailable".to_string()]
                 }
-            }
+            };
+            SummaryPart::Metrics(Ok(with_relay_waits(metrics, waits)))
         };
         let read = futures_util::stream::once(read).filter_map(|()| std::future::ready(None));
         let parts = futures_util::stream::select(

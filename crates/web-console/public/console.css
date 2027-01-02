@@ -2207,6 +2207,24 @@ button {
   background: rgba(239, 68, 68, 0.9);
 }
 
+.relay-waiting {
+  position: absolute;
+  top: -7px;
+  right: 9px;
+  min-width: 14px;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.94);
+  color: rgba(3, 7, 18, 0.96);
+  font-size: 8px;
+  line-height: 1.25;
+}
+
+.relay-hit[data-waiting-senders=""] .relay-waiting,
+.relay-hit[data-waiting-senders="0"] .relay-waiting {
+  display: none;
+}
+
 .relay-port {
   flex: 0 0 auto;
   width: 5px;

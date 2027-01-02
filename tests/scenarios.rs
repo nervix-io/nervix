@@ -30806,17 +30806,55 @@ async fn then_graph_relay_item_has_buffer_statistics(
     relay: String,
     #[step] step: &Step,
 ) {
+    let attributes = [
+        ("capacity", "bufferCapacity"),
+        ("p50", "bufferP50"),
+        ("p90", "bufferP90"),
+        ("p99", "bufferP99"),
+    ];
+    graph_relay_item_shows(world, &relay, &attributes, step).await;
+}
+
+#[then(expr = "graph relay item {string} has sender wait statistics")]
+async fn then_graph_relay_item_has_sender_wait_statistics(
+    world: &mut ScenarioWorld,
+    relay: String,
+    #[step] step: &Step,
+) {
+    let attributes = [
+        ("waiting_senders", "waitingSenders"),
+        ("p50", "waitP50"),
+        ("p90", "waitP90"),
+        ("p99", "waitP99"),
+    ];
+    graph_relay_item_shows(world, &relay, &attributes, step).await;
+}
+
+/// Waits until the card of `relay` in the graph satisfies the step's numeric assertions, each of
+/// which names a field of `attributes` and so the data attribute the card shows it in.
+async fn graph_relay_item_shows(
+    world: &ScenarioWorld,
+    relay: &str,
+    attributes: &[(&str, &str)],
+    step: &Step,
+) {
     let page = world
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let relay = expand_placeholders(world, &relay);
+    let relay = expand_placeholders(world, relay);
     let assertions = expand_placeholders(world, docstring(step))
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(parse_numeric_metric_assertion)
         .collect::<Vec<_>>();
+    let mut fields = String::new();
+    for (field, attribute) in attributes {
+        fields.push_str(&format!(
+            "{field}: item.dataset.{attribute} || \"\",\n                "
+        ));
+    }
     let script = format!(
         r#"
         () => {{
@@ -30827,10 +30865,7 @@ async fn then_graph_relay_item_has_buffer_statistics(
                 return null;
             }}
             return {{
-                capacity: item.dataset.bufferCapacity || "",
-                p50: item.dataset.bufferP50 || "",
-                p90: item.dataset.bufferP90 || "",
-                p99: item.dataset.bufferP99 || ""
+                {fields}
             }};
         }}
         "#
@@ -30841,7 +30876,7 @@ async fn then_graph_relay_item_has_buffer_statistics(
         let statistics = page
             .evaluate::<Option<BTreeMap<String, String>>>(&script, ())
             .await
-            .expect("graph relay buffer statistics must be readable");
+            .expect("graph relay statistics must be readable");
         if let Some(statistics) = &statistics {
             let matches = assertions.iter().all(|assertion| {
                 statistics
@@ -30855,7 +30890,7 @@ async fn then_graph_relay_item_has_buffer_statistics(
         }
         assert!(
             Instant::now() < deadline,
-            "expected relay '{relay}' buffer statistics to satisfy {:?}, got {:?}",
+            "expected the graph's relay '{relay}' to satisfy {:?}, got {:?}",
             assertions,
             statistics
         );
