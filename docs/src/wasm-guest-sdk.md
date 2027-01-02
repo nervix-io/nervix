@@ -384,7 +384,7 @@ every state column the guest marks `sensitive: true` in `SHOW WASM PROCESSOR ...
 trusted sensitivity boundary: a guest that copies sensitive input into a state column it declares
 as `sensitive: false` discloses that value, and preventing that is the guest author's
 responsibility. See [WASM Processor Guests](./wasm-processor-guests.md#state-tables) and
-[State Inspection](./state-inspection.md).
+[State Tables](./state-inspection.md).
 
 ## Requesting A New State Lifetime
 

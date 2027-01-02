@@ -1204,7 +1204,7 @@ SHOW REORDERER <name> STATE <table> [<state table clauses>];
 SHOW CORRELATOR <name> STATE <table> [<state table clauses>];
 SHOW WINDOW PROCESSOR <name> STATE <table> [<state table clauses>];
 SHOW INFERENCER <name> STATE <table> [<state table clauses>];
-SHOW WASM PROCESSOR <name> STATE [<wasm state clauses>];
+SHOW WASM PROCESSOR <name> STATE <table> [<state table clauses>];
 SHOW CLUSTER STATUS;
 SHOW NODES [WHERE <expression>] [FORMAT TEXT | JSON];
 DESCRIBE CLUSTER;
@@ -1223,11 +1223,11 @@ RELOCATE <selection> ONTO NODE <node_id>
 `branch.<field>`, `state.<column>` and the key a table's rows carry (`ordering_key.<field>` on a
 reorderer's `pending` table, `correlation_key.<field>` on a correlator's `left` and `right` tables),
 an optional `LIMIT <n> [AFTER '<continuation>']` and an
-optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL BRANCHES`,
-`FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
-`FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see
+optional `FORMAT TEXT | JSON`. Every state read (including `SHOW WASM PROCESSOR <name> STATE <table>`,
+for `header` and guest-declared tables) uses `<state table clauses>` and returns one typed
+`StateTablePage` envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
-[State Inspection](state-inspection.md) for how a read is answered. The rows of a table come in one
+[State Tables](state-inspection.md) for how a read is answered. The rows of a table come in one
 [fixed order](state-inspection.md#the-order-of-a-read), so a read goes on where its last reply
 ended, whatever changed in the state since. The continuation a read returns
 is sealed with a secret only the cluster keeps, so a client passes it back without reading or
@@ -1244,7 +1244,13 @@ State statements, which change rows a running graph keeps:
 ```plexus,ignore
 DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];
 DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];
+DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];
+DELETE WASM PROCESSOR <name> STATE <table> [WHERE <condition>] [CANCEL AFTER <duration>];
 UPDATE RELAY <name> MATERIALIZED STATE record SET <field> = <expression>[, ...]
+  [WHERE <condition>] [CANCEL AFTER <duration>];
+UPDATE INFERENCER <name> STATE state SET <field> = <expression>[, ...]
+  [WHERE <condition>] [CANCEL AFTER <duration>];
+UPDATE WASM PROCESSOR <name> STATE <table> SET <field> = <expression>[, ...]
   [WHERE <condition>] [CANCEL AFTER <duration>];
 ```
 
@@ -1253,10 +1259,12 @@ the rows a statement will change, and without `WHERE` it changes every row of ev
 expression of a `SET` list reads `state.<field>`, `branch.<field>` and constants, and an updated record
 keeps its timestamp. The graph keeps running, and the reply reports each partition by itself. `CANCEL
 AFTER <duration>` ends the statement early and leaves the work it did in place. The statement runs on
-any node and outside a transaction, and a state table refuses a statement it is not listed with here.
-See [Delete Remembered Keys](processors.md#delete-remembered-keys), [Delete Materialized
+any node and outside a transaction, and a state table refuses a statement it does not accept.
+See [Delete Remembered Keys](processors.md#delete-remembered-keys), [Delete And Update Carried
+Inference State](processors.md#delete-and-update-carried-inference-state), [Delete Materialized
 Records](relay.md#delete-materialized-records), [Correct A Materialized
-Record](relay.md#correct-a-materialized-record) and [Changing
+Record](relay.md#correct-a-materialized-record), [WASM Processor
+Guests](wasm-processor-guests.md#state-tables) and [Changing
 State](state-inspection.md#changing-state).
 
 For a wire schema, `<kind>` is the exact multi-word kind: `WIRE JSON SCHEMA`, `WIRE CBOR SCHEMA`,

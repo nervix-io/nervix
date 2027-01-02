@@ -582,7 +582,7 @@ continuation, also when it holds few rows or none, so a client goes on until a r
 The state may change between two replies. See
 [Inspect Materialized State](./relay.md#inspect-materialized-state) for clause order,
 [Continuations](./state-inspection.md#continuations) for what ends one,
-[State Inspection](./state-inspection.md) for how a read is answered and
+[State Tables](./state-inspection.md) for how a read is answered and
 [the protocol](./client-session-protocol.md#state-inspection-envelope) for wire ownership and reply
 bounds. A WASM processor state read returns the same envelope with typed guest-state facts per
 unit; see [WASM State And Recovery](./wasm-state.md#observability).
