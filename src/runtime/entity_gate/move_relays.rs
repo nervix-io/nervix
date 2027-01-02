@@ -34,6 +34,8 @@
     )
 )]
 
+use nervix_primitives::sync::atomic::AtomicBool;
+
 use super::*;
 
 /// The relays the units of one planned move read on this node, or are themselves.
@@ -238,6 +240,9 @@ impl Default for QuiesceInputs {
 #[derive(Debug)]
 struct ReaderQueues {
     queues: Vec<ReaderQueue>,
+    /// This task has stopped assigning the unit's waiting batches to branches. A local
+    /// replacement reads them through the same registrations.
+    retains_waiting_input: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -270,13 +275,29 @@ impl NodeQuiesceInputs {
             .into_iter()
             .map(|(relay, backlog)| ReaderQueue { relay, backlog })
             .collect();
-        let reader = Arc::new(ReaderQueues { queues });
+        let reader = Arc::new(ReaderQueues {
+            queues,
+            retains_waiting_input: AtomicBool::new(false),
+        });
         counters.inputs.readers.rcu(|readers| {
             let mut next = Vec::clone(readers);
             next.push(reader.clone());
             next
         });
         Self { counters, reader }
+    }
+
+    pub(in crate::runtime) fn retain_waiting_input(&self, retain: bool) {
+        // The task changes this only between visits to its waiting queue. Announce the change to
+        // the drain even if no count of the unit's actual work changed.
+        let _changed = NodeQuiesceWorkGuard::begin(self.counters.clone());
+        self.reader
+            .retains_waiting_input
+            .store(retain, Ordering::Release);
+    }
+
+    pub(in crate::runtime) fn retains_waiting_input(&self) -> bool {
+        self.reader.retains_waiting_input.load(Ordering::Acquire)
     }
 }
 
@@ -331,12 +352,27 @@ impl NodeQuiesceCounters {
     /// The batches every relay this unit reads has queued for it and it has not taken. A reading of
     /// this count and then of the unit's work misses none, as with a planned move's.
     pub(in crate::runtime) fn queued(&self) -> usize {
-        let mut queued = Vec::new();
+        self.queued_for_drain(false)
+    }
+
+    /// The batches a swap still needs the unit to take. A compatible replacement can read the
+    /// waiting queue once its predecessor confirmed that it leaves that queue alone.
+    pub(in crate::runtime) fn queued_for_handoff(&self) -> usize {
+        self.queued_for_drain(true)
+    }
+
+    fn queued_for_drain(&self, allow_retention: bool) -> usize {
+        let mut queued = 0;
         for reader in self.inputs.readers.load().iter() {
+            let retained = allow_retention && reader.retains_waiting_input.load(Ordering::Acquire);
             for queue in &reader.queues {
-                queued.push(queue.backlog.len());
+                queued += if retained {
+                    queue.backlog.len_for_branch_tasks()
+                } else {
+                    queue.backlog.len()
+                };
             }
         }
-        queued.iter().sum()
+        queued
     }
 }
