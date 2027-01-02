@@ -1377,10 +1377,14 @@ whoever leads ends it, which leaves the domain on its previous schedule, or fini
 write did switch it. The leader that resumes the relocation, or a repetition under the same execution
 reference, first waits until no move the relocation asked for is still recorded. It then answers
 with the units those moves switched, `relocated N of M`, whichever leader ended them, and plans the
-unit again only when none of them switched. Any other refusal of the write fails the relocation: the
-Models, one of the units it moves, or a node those units leave or take changed since planning, or a
-node its hold holds something on restarted. A cordon, a join, a restart or a new record of any other
-node refuses no relocation.
+unit again only when none of them switched. When the move's begin or schedule write is refused
+because a node it counted on left, restarted, changed eligibility or membership, or a unit's record
+changed since planning, `RELOCATE` plans again from the updated cluster state instead of ending the
+command; it fails only when the new plan says the move is no longer possible (for example, because
+the destination left). Any other refusal of the write — such as a change to the domain's Models,
+configuration, resources or parameters — fails the relocation immediately with the consensus
+refusal's reason. A cordon, a join, a restart or a new record of any other node refuses no
+relocation.
 
 `RELOCATE` is immediate, non-transaction content, like `CORDON`, `UNCORDON`, `DRAIN`, and
 `DROP NODE`, because its plan depends on live cluster state that a queued transaction cannot pin.

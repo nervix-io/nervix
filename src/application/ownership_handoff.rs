@@ -160,6 +160,11 @@ impl PlannedOwnershipHandoff {
         change
     }
 
+    /// The non-required gate participants skipped as lost while engaging this handoff's hold.
+    pub(in crate::application) fn skipped_lost_participants(&self) -> &BTreeSet<ClusterNodeName> {
+        self.gate.skipped_lost_participants()
+    }
+
     /// The nodes the move places its units on.
     pub(in crate::application) fn destination_nodes(&self) -> BTreeSet<ClusterNodeName> {
         let mut nodes = BTreeSet::new();
