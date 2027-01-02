@@ -57,16 +57,17 @@ impl PartitionCopies<'_> {
                 else {
                     continue;
                 };
+                let bytes = section
+                    .entry
+                    .length
+                    .checked_add(largest_peer)
+                    .ok_or_else(|| Report::new(BackupError::Encoding))?;
+                let working_bytes = bytes
+                    .checked_mul(5)
+                    .ok_or_else(|| Report::new(BackupError::Encoding))?;
                 let working = self
                     .executor()
-                    .reserve_allowance(
-                        DataKind::Source,
-                        section
-                            .entry
-                            .length
-                            .saturating_add(largest_peer)
-                            .saturating_mul(5),
-                    )
+                    .reserve_allowance(DataKind::Source, working_bytes)
                     .await
                     .change_context(BackupError::Staging)?;
                 let (mut record, mut charge): (BranchLifecycleRecord, _) =

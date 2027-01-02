@@ -54,9 +54,12 @@ impl PartitionCopies<'_> {
                 if !self.sections.contains_key(&path) {
                     continue;
                 }
-                let length = self.length(&path)?;
+                let working_bytes = self
+                    .length(&path)?
+                    .checked_mul(5)
+                    .ok_or_else(|| Report::new(BackupError::Encoding))?;
                 let working = executor
-                    .reserve_allowance(DataKind::Source, length.saturating_mul(5))
+                    .reserve_allowance(DataKind::Source, working_bytes)
                     .await
                     .change_context(BackupError::Staging)?;
                 let (descriptor, _charge): (MaterializedRelayDescriptor, _) = self
@@ -103,8 +106,12 @@ impl PartitionCopies<'_> {
                     }
                 }
                 if record_count != source.record_count {
+                    let descriptor_bytes = self
+                        .length(path)?
+                        .checked_mul(4)
+                        .ok_or_else(|| Report::new(BackupError::Encoding))?;
                     let working = executor
-                        .reserve(DataKind::Source, self.length(path)?.saturating_mul(4))
+                        .reserve(DataKind::Source, descriptor_bytes)
                         .await
                         .change_context(BackupError::Staging)?;
                     let mut descriptor = source.clone();
@@ -138,23 +145,27 @@ impl PartitionCopies<'_> {
         let executor = self.executor().clone();
         // Two bounded identity groups may overlap. A projected Arrow group also needs room for
         // its input, the decoded batch, the selected rows and their IPC encoding.
-        let identity_working = self
+        let invalid_size = || Report::new(BackupError::Encoding);
+        let identity_bytes = self
             .length(&identity_path)?
-            .saturating_add(MATERIALIZED_IDENTITIES_BYTES)
-            .saturating_mul(5);
-        let columns_working = self
+            .checked_add(MATERIALIZED_IDENTITIES_BYTES)
+            .ok_or_else(invalid_size)?;
+        let identity_working = identity_bytes.checked_mul(5).ok_or_else(invalid_size)?;
+        let column_buffers = self
             .length(&columns_path)?
-            .saturating_mul(5)
-            .saturating_add(
-                RuntimeRecordBatch::snapshot_section_decoding(schema, 0)
-                    .and_then(|decoding| decoding.total())
-                    .ok_or_else(|| Report::new(BackupError::Encoding))?,
-            );
+            .checked_mul(5)
+            .ok_or_else(invalid_size)?;
+        let decoding =
+            RuntimeRecordBatch::snapshot_section_decoding(schema, 0).ok_or_else(invalid_size)?;
+        let decoding_bytes = decoding.total().ok_or_else(invalid_size)?;
+        let columns_working = column_buffers
+            .checked_add(decoding_bytes)
+            .ok_or_else(invalid_size)?;
+        let working_bytes = identity_working
+            .checked_add(columns_working)
+            .ok_or_else(invalid_size)?;
         let working = executor
-            .reserve_allowance(
-                DataKind::Source,
-                identity_working.saturating_add(columns_working),
-            )
+            .reserve_allowance(DataKind::Source, working_bytes)
             .await
             .change_context(BackupError::Staging)?;
         let (mut record, record_charge): (MaterializedIdentitiesRecord, _) = self

@@ -16,6 +16,7 @@ mod materialized;
 use std::collections::BTreeMap;
 
 use error_stack::{Report, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_backup::{
     ArchiveRecord, DeduplicatorStateDescriptor, InferencerStateDescriptor, MAX_RECORD_BYTES,
     RecordKind, SectionContent, SectionDigest, SectionPath, StateField, WasmStateDescriptor,
@@ -142,24 +143,28 @@ impl<'a> PartitionCopies<'a> {
                     executor,
                     DataKind::Source,
                 );
-                let bytes = reader
+                let Some(bytes) = reader
                     .next_chunk(length)
                     .await
-                    .change_context(BackupError::Staging)?;
+                    .change_context(BackupError::Staging)?
+                else {
+                    return Err(Report::new(BackupError::Staging));
+                };
+                if u64::try_from(bytes.len()).change_context(BackupError::Staging)? != length {
+                    return Err(Report::new(BackupError::Staging));
+                }
                 bytes
-                    .filter(|bytes| Some(length) == u64::try_from(bytes.len()).ok())
-                    .ok_or_else(|| Report::new(BackupError::Staging))
             }
             SectionSource::Received(part) => self
                 .volume
                 .read_part(*part, executor)
                 .await
-                .change_context(BackupError::Staging),
-            _ => Err(Report::new(BackupError::Encoding)),
-        }?;
+                .change_context(BackupError::Staging)?,
+            _ => return Err(Report::new(BackupError::Encoding)),
+        };
         let (bytes, charge) = bytes
             .try_into_parts()
-            .map_err(|_| Report::new(BackupError::Staging))?;
+            .verified("a staged part read returns its newly owned bytes and charge");
         executor
             .run(
                 CpuForm::BySize(CpuSemaphore::Control),
@@ -195,8 +200,11 @@ impl<'a> PartitionCopies<'a> {
             return Err(Report::new(BackupError::Encoding));
         }
         let kind = executor.working_data_kind(DataKind::Source);
+        let decoded_bytes = length
+            .checked_mul(4)
+            .ok_or_else(|| Report::new(BackupError::Encoding))?;
         let charge = executor
-            .reserve(kind, length.saturating_mul(4))
+            .reserve(kind, decoded_bytes)
             .await
             .change_context(BackupError::Staging)?;
         let bytes = self.read(path, limit, executor).await?;
@@ -391,8 +399,12 @@ impl PartitionCopies<'_> {
     ) -> Result<Option<BranchCopy>> {
         macro_rules! descriptor {
             ($record:ty, $payload:expr) => {{
+                let working_bytes = self
+                    .length(path)?
+                    .checked_mul(5)
+                    .ok_or_else(|| Report::new(BackupError::Encoding))?;
                 let working = executor
-                    .reserve_allowance(DataKind::Source, self.length(path)?.saturating_mul(5))
+                    .reserve_allowance(DataKind::Source, working_bytes)
                     .await
                     .change_context(BackupError::Staging)?;
                 let (record, _charge): ($record, _) =
