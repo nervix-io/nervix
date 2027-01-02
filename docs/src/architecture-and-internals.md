@@ -36,6 +36,9 @@ Use it for:
 - [cryptography: the AWS-LC boundary, the algorithm policy, the register of non-security hashes,
   the inventory of cryptography outside AWS-LC and the count that holds it
   down](./cryptography.md)
+- [cluster user management: directory authority, canonical names versus immutable account
+  identities, single-decision bootstrap, password profile and admission, atomic local session
+  cutoff, redaction boundaries, restore safety, and FIPS claim limits](./cluster-user-management.md)
 - [client-to-node communication: the FlatBuffers session protocol, request correlation and
   dispositions, exact recovery, redirect and reconnection, Row subscriptions and
   uploads](./client-session-protocol.md)

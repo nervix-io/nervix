@@ -1026,7 +1026,8 @@ The top bar's **Users** button opens the cluster-level **Users** panel inline ab
 you can manage cluster logins before selecting a domain while keeping both the selected domain and
 the Plexus command editor available. The panel uses only the Plexus user commands and their typed
 results — it introduces no separate administration API or authorization service — so every change
-appears identically in `nervix-cli` and in other connected console sessions.
+appears identically in `nervix-cli` and in other connected console sessions. See
+[Cluster Users](./cluster-users.md) and [Cluster User Management](./cluster-user-management.md).
 
 ### Directory, Identity, And Inspection
 
