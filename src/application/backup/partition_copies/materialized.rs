@@ -23,6 +23,11 @@ use crate::{
     runtime_schema::{RuntimeRecordBatch, compile_schema},
 };
 
+struct MaterializedGroup<'a> {
+    relay: &'a MaterializedRelayDescriptor,
+    ordinal: u32,
+}
+
 impl PartitionCopies<'_> {
     pub(super) async fn materialized(&mut self, edits: &mut SectionEdits) -> Result<()> {
         let scheduled = self.scheduled;
@@ -83,8 +88,12 @@ impl PartitionCopies<'_> {
                 let mut record_count = 0_u64;
                 for group in 0..source.groups {
                     nervix_primitives::task::consume_budget().await;
+                    let source_group = MaterializedGroup {
+                        relay: source,
+                        ordinal: group,
+                    };
                     let kept = self
-                        .materialized_group(node, source, group, groups, &peers, &schema, edits)
+                        .materialized_group(node, source_group, groups, &peers, &schema, edits)
                         .await?;
                     if kept > 0 {
                         groups += 1;
@@ -114,13 +123,16 @@ impl PartitionCopies<'_> {
     async fn materialized_group(
         &mut self,
         node: PlacedNode<'_>,
-        source: &MaterializedRelayDescriptor,
-        group: u32,
+        source: MaterializedGroup<'_>,
         destination: u32,
         peers: &[&MaterializedRelayDescriptor],
         schema: &StdArc<arrow_schema::Schema>,
         edits: &mut SectionEdits,
     ) -> Result<u64> {
+        let MaterializedGroup {
+            relay: source,
+            ordinal: group,
+        } = source;
         let identity_path = identities(source, group);
         let columns_path = columns(source, group);
         let executor = self.executor().clone();
