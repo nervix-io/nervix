@@ -47,7 +47,7 @@ struct RelayInput {
 }
 
 /// What one unit of a graph node reads on this node.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UnitInputs {
     reader: NodeRef,
     inputs: BTreeSet<RelayInput>,

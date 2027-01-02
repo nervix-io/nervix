@@ -272,9 +272,16 @@ transition() {
     local disagreements="${result%.json}.disagreements.txt"
     grep -h -F 'observes different external partition counts' "${log_files[@]}" \
         | grep -F "in domain '${domain}'" >"${disagreements}" || true
+    local takeover_stalls="${result%.json}.takeover-stalls.txt"
+    grep -h -F \
+        -e 'relay dispatch gate fence did not complete before the local node swap deadline' \
+        -e 'a processor this change ends still holds work and has made no progress' \
+        -e 'further down let nothing through for as long as one batch may take, so the rows still held here have nowhere to go' \
+        "${log_files[@]}" >"${takeover_stalls}" || true
     jq -n -L "${script_dir}" --slurpfile layout "${layout}" --rawfile opened "${opened}" --rawfile at_fault "${at_fault}" \
         --rawfile retired "${retired}" --rawfile samples "${samples}" --rawfile retirements "${retirements}" \
         --rawfile publication_failures "${publication_failures}" --rawfile disagreements "${disagreements}" \
+        --rawfile takeover_stalls "${takeover_stalls}" \
         --rawfile before_close "${before_close:-/dev/null}" \
         --rawfile readers_at_fault "${readers_at_fault:-/dev/null}" \
         --rawfile readers_before_close "${readers_before_close:-/dev/null}" \
@@ -315,6 +322,9 @@ transition() {
         | logged($publication_failures) as $failed_publications
         | [$failed_publications[] | select($sequential and (.at == null or .at > $l.window_closed_at))]
           as $failed_after_close
+        | [logged($takeover_stalls)[]
+           | select($l.fault == "holder-crash" and (.at == null or .at >= $l.fault_started_at))]
+          as $stalled_takeovers
         | [$l.branches[] as $branch
            | {branch_name: $branch,
               versions: [$profiles[0][] | select(.key.branch_name == $branch and .payload.branch_name == $branch)
@@ -367,6 +377,8 @@ transition() {
             (if ([$claimed[].value] | add // 0) < 1 then "no node counted a claimed key" else empty end),
             (if ($retired_after_fault | length) == 0
              then "no node logged the retirement of the epoch after the fault began" else empty end),
+            (if ($stalled_takeovers | length) > 0
+             then "a takeover stalled while the holder was lost and waited for an entity gate deadline" else empty end),
             (if any($rows_after[]; .kept | not)
              then "a branch'"'"'s materialized row did not survive the transition" else empty end)
           ] as $failures
@@ -387,6 +399,7 @@ transition() {
             metrics: {epoch: $epochs, keys_pending: $pending, keys_claimed_total: $claimed},
             retirement_logs: $retired_lines,
             failed_publications: $failed_publications,
+            stalled_takeovers: $stalled_takeovers,
             materialized_rows_after: $rows_after,
             failures: $failures
           }' >"${result}"

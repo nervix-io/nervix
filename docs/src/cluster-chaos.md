@@ -3081,6 +3081,8 @@ then waits up to 180 seconds for the transition to retire, and judges:
   The sum of `nervix_parametrizer_partition_keys_claimed_total` is positive, a node logs
   `retired a partition transition` for epoch 2 after the fault begins, and
   `SHOW RELAY chaos_profiles MATERIALIZED STATE` returns profile version 4 for both branches.
+  After a `holder-crash`, the verdict also fails if a relay fence or a processor waits until the
+  entity gate deadline. It records those log lines even when the transition eventually retires.
 
 `repartition/verdict-*.json` keeps each verdict. A failing verdict is a product finding, and the run
 continues to the baseline ledger before it exits nonzero. `results/repartition-progress.json`
