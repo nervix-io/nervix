@@ -97,9 +97,10 @@ pub(super) struct FrontInner {
 
 impl FrontInner {
     pub(super) fn machine(&mut self, name: &str) -> &mut Machine {
-        self.machines
-            .get_mut(name)
-            .unwrap_or_else(|| panic!("the front was started without a machine '{name}'"))
+        let Some(machine) = self.machines.get_mut(name) else {
+            panic!("the front was started without a machine '{name}'");
+        };
+        machine
     }
 
     /// The token the metadata server of `machine` gives out again, when enough of it is left.
@@ -651,10 +652,13 @@ impl FrontState {
         if let Err(refusal) = self.admit(Service::BigQuery, bearer(request.headers()).as_deref()) {
             return self.rest_refusal(Service::BigQuery, &refusal);
         }
-        self.rest.relay_lookup(path).await.unwrap_or_else(|error| {
-            self.violation(format!("the local BigQuery service failed: {error:?}"));
-            empty(StatusCode::BAD_GATEWAY)
-        })
+        match self.rest.relay_lookup(path).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                self.violation(format!("the local BigQuery service failed: {error:?}"));
+                empty(StatusCode::BAD_GATEWAY)
+            }
+        }
     }
 }
 

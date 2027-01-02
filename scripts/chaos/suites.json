@@ -470,7 +470,7 @@
         {
           "id": "bigquery-renewal",
           "shard": 18,
-          "budget_minutes": 15,
+          "budget_minutes": 8,
           "note": "budget estimated before the first CI measurement",
           "run": ["bigquery-renewal"]
         },
