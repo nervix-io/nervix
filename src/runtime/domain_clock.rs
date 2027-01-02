@@ -592,6 +592,9 @@ struct DomainClockInner {
     stopping: watch::Sender<DomainStopping>,
     /// Whether retrying emitters of this domain rest on this node as the newest publication reads.
     emitters_rest: watch::Sender<bool>,
+    /// Whether the domain's work comes to rest on this node (paused, stopping, stopped, or saving)
+    /// as the newest publication reads.
+    comes_to_rest: watch::Sender<bool>,
     /// Wakes whoever waits for the end of this node's capture of the paused domain, after the
     /// replacement that ended it.
     capture_ends: watch::Sender<()>,
@@ -612,6 +615,7 @@ impl DomainClockLifecycle {
         let (changes, _) = watch::channel(());
         let (stopping, _) = watch::channel(DomainStopping::Nowhere);
         let (emitters_rest, _) = watch::channel(false);
+        let (comes_to_rest, _) = watch::channel(false);
         let (capture_ends, _) = watch::channel(());
         let published = ArcSwap::from_pointee(DomainClockPublication::new(
             DomainClockInstallation::Missing,
@@ -623,6 +627,7 @@ impl DomainClockLifecycle {
                 changes,
                 stopping,
                 emitters_rest,
+                comes_to_rest,
                 capture_ends,
             }),
         }
@@ -807,6 +812,14 @@ impl DomainClockLifecycle {
         });
         self.inner.emitters_rest.send_if_modified(|announced| {
             let resting = self.inner.published.load().emitters_rest();
+            if *announced == resting {
+                return false;
+            }
+            *announced = resting;
+            true
+        });
+        self.inner.comes_to_rest.send_if_modified(|announced| {
+            let resting = self.inner.published.load().comes_to_rest();
             if *announced == resting {
                 return false;
             }

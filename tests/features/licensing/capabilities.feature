@@ -3,10 +3,12 @@ Feature: License capabilities
   nothing: it shows that a verified license reached the cluster. storage.encryption lets Nervix
   protect the state it stores, and storage.encryption.vault, storage.encryption.aws_kms,
   storage.encryption.google_kms and storage.encryption.azure_key_vault each let it keep the wrapping
-  keys in one external key provider. DESCRIBE LICENSE lists every catalog capability as enabled,
-  disabled or permitted until the end of a removal grace. A capability a decision does not list is
-  disabled, and a capability the cluster does not know is ignored and counted as not understood, so
-  a cluster and a licensing service built from different catalogs keep working together.
+  keys in one external key provider. audit.log lets Nervix collect audit events and read retained
+  audit history directly, and audit.log.streaming lets it send audit copies externally beside
+  audit.log. DESCRIBE LICENSE lists every catalog capability as enabled, disabled or permitted until
+  the end of a removal grace. A capability a decision does not list is disabled, and a capability
+  the cluster does not know is ignored and counted as not understood, so a cluster and a licensing
+  service built from different catalogs keep working together.
 
   Scenario Outline: A free cluster shows every capability disabled on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
@@ -19,6 +21,8 @@ Feature: License capabilities
       capability storage.encryption.aws_kms: disabled
       capability storage.encryption.google_kms: disabled
       capability storage.encryption.azure_key_vault: disabled
+      capability audit.log: disabled
+      capability audit.log.streaming: disabled
       """
     And the last license inspection has typed cluster scope
 
@@ -82,6 +86,10 @@ Feature: License capabilities
       | storage.encryption                 | 3            |
       | storage.encryption.azure_key_vault | 1            |
       | storage.encryption.azure_key_vault | 3            |
+      | audit.log                          | 1            |
+      | audit.log                          | 3            |
+      | audit.log.streaming                | 1            |
+      | audit.log.streaming                | 3            |
 
   Scenario Outline: A decision with a capability the cluster does not know applies, and the capability counts as not understood on <cluster_size> nodes
     Given an HTTPS licensing test service is available

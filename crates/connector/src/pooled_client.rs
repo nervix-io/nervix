@@ -2,9 +2,9 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** What makes a connector's client poolable by the host, the lease one emitter holds on
-//!   the node's instance of its client, and the publication of the wait an emitter sits in while
-//!   its pool has no connection for it.
+//! - **Owns.** What makes a connector's client poolable by the host, what its statement bounds of
+//!   the one instance, the lease one emitter holds on the node's instance of its client, and the
+//!   publication of the wait an emitter sits in while its pool has no connection for it.
 //! - **Depends on.** The vocabulary's connector kinds, client configuration entries and pool
 //!   bounds, the node's resolver, bounded executor and committed outward TLS policy a pool opens
 //!   through, typed reports, and the primitive boundary's monotonic clock and shared ownership.
@@ -17,6 +17,10 @@
 //! keeps it for as long as an emitter leases it, and hands each emitter its
 //! [`PooledClientLease`] through `EmitterHost::pool`. No connector defines an interface for the
 //! host to implement.
+//!
+//! What the emitters of a client share need not be connections. A client whose emitters share one
+//! sign-in opens, is leased and closes in the same way, with [`WithoutPool`] in place of a pool's
+//! bounds, and no emitter of it waits for a connection.
 
 #![cfg_attr(
     nervix_lint,
@@ -108,6 +112,37 @@ impl PooledClientHost {
     }
 }
 
+/// What a client's statement bounds of the one instance its emitters share on a node.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "the host reads the bounds when the first local emitter attaches"
+    )
+)]
+pub trait PooledClientBounds: Copy + Send + Sync + 'static {
+    /// The connections the instance keeps and may hold, or `None` for an instance whose emitters
+    /// share something other than connections.
+    fn pool(self) -> Option<ClientPoolBounds>;
+}
+
+impl PooledClientBounds for ClientPoolBounds {
+    fn pool(self) -> Option<ClientPoolBounds> {
+        Some(self)
+    }
+}
+
+/// The bounds of a shared client that holds no pool of connections, such as the one sign-in every
+/// emitter of its client uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WithoutPool;
+
+impl PooledClientBounds for WithoutPool {
+    fn pool(self) -> Option<ClientPoolBounds> {
+        None
+    }
+}
+
 /// A connector's client that the host opens once per named client and shares among its emitters.
 #[async_trait]
 #[cfg_attr(
@@ -124,13 +159,16 @@ pub trait PooledClient:
     /// service and names the pool in the host's diagnostics.
     const CONNECTOR: ConnectorKind;
 
+    /// What the client's statement bounds of the instance: a pool of connections, or nothing.
+    type Bounds: PooledClientBounds;
+
     /// How this connector's open failure reads beneath the client the host could not open.
     type OpenError: error_stack::Context;
 
     /// Opens the node's one instance from a client's resolved entries and declared bounds.
     async fn open(
         config: &[ClientConfigEntry],
-        bounds: ClientPoolBounds,
+        bounds: Self::Bounds,
         host: &PooledClientHost,
     ) -> Result<Self, Report<Self::OpenError>>;
 
@@ -170,13 +208,17 @@ pub struct PooledClientWait<K> {
 
 impl<K> Drop for PooledClientWait<K> {
     fn drop(&mut self) {
-        self.lease.waits.end(self.since);
+        if let Some(waits) = &self.lease.waits {
+            waits.end(self.since);
+        }
     }
 }
 
 struct PooledClientLeaseInner<K> {
     client: Arc<K>,
-    waits: Box<dyn PooledClientWaits>,
+    /// Where the emitter's waits for a connection are published, or `None` for a client without
+    /// connections to wait for.
+    waits: Option<Box<dyn PooledClientWaits>>,
     /// The host's interest in the shared instance and in the wait publication, both given back
     /// when the last clone of this lease is dropped.
     _interest: Box<dyn Send + Sync>,
@@ -216,7 +258,28 @@ impl<K: Send + Sync + 'static> PooledClientLease<K> {
         Self {
             inner: Arc::new(PooledClientLeaseInner {
                 client,
-                waits: Box::new(waits),
+                waits: Some(Box::new(waits)),
+                _interest: Box::new(interest),
+            }),
+        }
+    }
+
+    /// Leases `client`, which holds no pool, to one emitter. Nothing it shares is borrowed, so the
+    /// lease publishes no wait for a connection. `interest` is whatever the host gives back when
+    /// the emitter lets the lease go.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the host installs one retained lease when it composes an emitter that \
+                      shares its client"
+        )
+    )]
+    pub fn without_pool(client: Arc<K>, interest: impl Send + Sync + 'static) -> Self {
+        Self {
+            inner: Arc::new(PooledClientLeaseInner {
+                client,
+                waits: None,
                 _interest: Box::new(interest),
             }),
         }
@@ -230,7 +293,9 @@ impl<K: Send + Sync + 'static> PooledClientLease<K> {
     /// Publishes this emitter's wait for a connection until the returned record is dropped.
     pub fn begin_wait(&self) -> PooledClientWait<K> {
         let since = Instant::now();
-        self.inner.waits.begin(since);
+        if let Some(waits) = &self.inner.waits {
+            waits.begin(since);
+        }
         PooledClientWait {
             lease: self.inner.clone(),
             since,

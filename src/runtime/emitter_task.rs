@@ -27,8 +27,7 @@
 use error_stack::{AttachmentKind, FrameKind, ResultExt as _};
 use nervix_connector::{
     ClientConfigError, EmitterFinish, EmitterFinishError, EmitterHost, EntityVerificationError,
-    HostServiceError, MissingExternalEntity, PooledClient, PooledClientLease,
-    measure_client_capacity_wait,
+    HostServiceError, MissingExternalEntity, measure_client_capacity_wait,
     physical_time::{PhysicalDeadline, actual_utc_now},
 };
 use nervix_models::{DiscardedWorkKind, ExternalErrorCode};
@@ -254,15 +253,6 @@ impl EmitterConnectorContext {
     /// The handle through which this emitter's connector reaches its node.
     pub(super) fn emitter_host(&self) -> EmitterHost {
         EmitterHost::new(self.clone())
-    }
-
-    /// The handle of a pooled emitter, which also carries the lease this host took for it on its
-    /// client's pooled client.
-    pub(super) fn emitter_host_leasing<K: PooledClient>(
-        &self,
-        lease: PooledClientLease<K>,
-    ) -> EmitterHost {
-        EmitterHost::leasing(self.clone(), lease)
     }
 
     pub(super) fn report_init_error(&self, connector: &str, error: &str) {

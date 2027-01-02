@@ -5,11 +5,13 @@
 //! - **Owns.** Building the REST HTTP client and gRPC channel through the node's DNS resolver and
 //!   outward TLS policy with explicit connect and attempt deadlines, routing headers
 //!   (`x-goog-request-params`), sensitive bearer authorization, reusable bidirectional
-//!   `AppendRows` stream lifecycle, and distinguishing pre-send connection failures from uncertain
-//!   lost replies after send.
+//!   `AppendRows` stream lifecycle with the token each stream was opened with, and distinguishing
+//!   pre-send connection failures from uncertain lost replies after send.
 //! - **Depends on.** `reqwest`, `tonic`, `hyper-util`, `hyper-rustls`, `googleapis-tonic-google-cloud-bigquery-storage-v1`,
-//!   `nervix-connector`, `nervix-dns`, and [`crate::config`], [`crate::errors`], [`crate::schema`].
-//! - **Must not know.** Arrow batches, emitter batch packing, client places or graph state.
+//!   `nervix-connector`, `nervix-dns`, and [`crate::authorization`], [`crate::config`],
+//!   [`crate::errors`], [`crate::schema`].
+//! - **Must not know.** Arrow batches, emitter batch packing, client places, how a token is
+//!   obtained or graph state.
 
 #![cfg_attr(
     nervix_lint,
@@ -31,8 +33,9 @@ use googleapis_tonic_google_cloud_bigquery_storage_v1::google::cloud::bigquery::
 use hyper_util::client::legacy::connect::HttpConnector;
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    ClientConfigReader, EmitterStartResult, EntityVerificationError, OutwardTlsPolicy,
-    RustlsClientConfigProvider,
+    AnchoredClientConfig, ClientConfigReader, EmitterHost, EmitterStartResult,
+    EntityVerificationError, Http2Windows, OutwardTlsPolicy, RustlsClientConfigProvider,
+    physical_time::actual_utc_now,
 };
 use nervix_connector_bigquery_declarations::BigQueryDeclarations;
 use nervix_dns::DnsResolver;
@@ -52,14 +55,16 @@ use thiserror::Error;
 use tonic::{
     Request as GrpcRequest, Status as GrpcStatus, Streaming,
     metadata::MetadataValue,
-    transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
+    transport::{Channel, ClientTlsConfig, Endpoint},
 };
 
 use crate::{
+    authorization::{Authorization, RequestToken},
     config::{AccessToken, BigQuerySettings, invalid_configuration},
     encode::FirstRequestSizer,
-    errors::{GrpcFailureClassification, classify_rest_error},
+    errors::{GrpcFailureClassification, RequestFailure, classify_rest_error},
     schema::TableMetadata,
+    sign_in::TokenMark,
 };
 
 const BIGQUERY: ConnectorKind = ConnectorKind::BigQuery;
@@ -101,6 +106,16 @@ const _: () = assert!(
     "gRPC response decoding limit must match DeclaredBounds"
 );
 
+/// The HTTP/2 receive windows of every connection a BigQuery client opens.
+pub(crate) fn http2_windows() -> Http2Windows {
+    Http2Windows {
+        stream: u32::try_from(BIGQUERY_HTTP2_STREAM_WINDOW_BYTES)
+            .assured("the BigQuery HTTP/2 stream window fits u32"),
+        connection: u32::try_from(BIGQUERY_HTTP2_CONNECTION_WINDOW_BYTES)
+            .assured("the BigQuery HTTP/2 connection window fits u32"),
+    }
+}
+
 /// Why a REST `tables.get` call failed before receiving a valid JSON table schema.
 #[derive(Debug, Error)]
 #[cfg_attr(
@@ -119,8 +134,13 @@ pub(crate) enum RestTransportError {
     Request,
     #[error("{BIGQUERY} REST tables.get response exceeded {limit} bytes")]
     ResponseTooLarge { limit: usize },
-    #[error("{BIGQUERY} REST tables.get response could not be parsed as table metadata")]
-    InvalidJson,
+    /// Where the answer stops being table metadata. What stands there is BigQuery's text and is not
+    /// repeated.
+    #[error(
+        "{BIGQUERY} REST tables.get response could not be parsed as table metadata at line {line} \
+         column {column}"
+    )]
+    InvalidJson { line: usize, column: usize },
 }
 
 /// Why per-RPC gRPC metadata could not be formatted for an `AppendRows` call.
@@ -161,14 +181,99 @@ pub(crate) enum AppendOutcome {
         uncertain: bool,
         message: String,
     },
-    /// Reply was lost after the request was sent (stream EOF without reply, timeout waiting for
-    /// reply, or transport reset). Whether BigQuery stored the batch is unknown.
+    /// Reply was lost after the request was handed to a stream (stream EOF without reply, timeout
+    /// waiting for the stream to open or for the reply, or transport reset). Whether BigQuery
+    /// stored the batch is unknown.
     UncertainLostReply { message: String },
 }
 
-struct ActiveStream {
+impl AppendOutcome {
+    /// Whether BigQuery no longer accepts the token the append was authorized by.
+    pub(crate) fn refuses_token(&self) -> bool {
+        match self {
+            Self::FailedBeforeSend { classification, .. }
+            | Self::StreamStatusAfterSend { classification, .. } => classification.refuses_token,
+            Self::RejectedResponse(AppendRowsResponse {
+                response: Some(AppendResponseKind::Error(status)),
+                ..
+            }) => GrpcFailureClassification::from_rpc_status(status.code).refuses_token,
+            Self::RejectedResponse(_)
+            | Self::Confirmed { .. }
+            | Self::UncertainLostReply { .. } => false,
+        }
+    }
+}
+
+/// An open `AppendRows` stream on which BigQuery has answered every append it was given.
+pub(crate) struct ActiveStream {
     sender: mpsc::Sender<AppendRowsRequest>,
     responses: Streaming<AppendRowsResponse>,
+    /// The service account's token the stream was opened with.
+    opened_with: Option<TokenMark>,
+}
+
+impl ActiveStream {
+    /// Why BigQuery ended the stream after its last answer. The append that found out was never
+    /// sent, and a refused token is known by this status alone.
+    async fn ended_before_append(mut self) -> AppendOutcome {
+        match self.responses.message().await {
+            Err(status) => {
+                let classification = GrpcFailureClassification::from_tonic_status(&status);
+                let message = format!(
+                    "{BIGQUERY} AppendRows stream ended with {} before the append was sent",
+                    classification.code_name
+                );
+                AppendOutcome::FailedBeforeSend {
+                    classification,
+                    message,
+                }
+            }
+            // BigQuery ended the stream without saying why.
+            Ok(_) => AppendOutcome::FailedBeforeSend {
+                classification: GrpcFailureClassification::from_tonic_status(
+                    &GrpcStatus::unavailable("AppendRows stream closed before send"),
+                ),
+                message: format!("{BIGQUERY} AppendRows stream closed before send"),
+            },
+        }
+    }
+}
+
+/// What the next append travels on.
+///
+/// It owns the open stream while the append runs. An append that is cut off or runs out of time
+/// takes the stream with it, so no later append can read the answer it left behind.
+pub(crate) enum AppendPath {
+    /// The open stream, which the token it was opened with still authorizes.
+    Open(ActiveStream),
+    /// A new stream, which this token opens.
+    New(RequestToken),
+}
+
+impl AppendPath {
+    /// The service account's token that authorizes the append.
+    pub(crate) fn mark(&self) -> Option<TokenMark> {
+        match self {
+            Self::Open(stream) => stream.opened_with,
+            Self::New(token) => token.mark(),
+        }
+    }
+}
+
+/// How one append ended, and the stream it leaves open for the next one.
+struct AppendExchange {
+    outcome: AppendOutcome,
+    stream: Option<ActiveStream>,
+}
+
+impl AppendExchange {
+    /// An append whose stream ended with it.
+    fn ended(outcome: AppendOutcome) -> Self {
+        Self {
+            outcome,
+            stream: None,
+        }
+    }
 }
 
 /// Owns the REST HTTP client, lazy gRPC channel, and reusable bidirectional `AppendRows` stream.
@@ -176,7 +281,6 @@ pub(crate) struct BigQueryTransport {
     settings: BigQuerySettings,
     rest_client: HttpClient,
     grpc_channel: Channel,
-    token: AccessToken,
     stream: Option<ActiveStream>,
 }
 
@@ -187,62 +291,58 @@ impl BigQueryTransport {
         config: &[ClientConfigEntry],
         dns: DnsResolver,
         tls_policy: &OutwardTlsPolicy,
-        token: AccessToken,
-        ca_pem: Option<Vec<u8>>,
     ) -> EmitterStartResult<Self> {
         let reader = ClientConfigReader::for_connector::<BigQueryDeclarations>(config);
-        let base_tls = RustlsClientConfigProvider::new(reader, tls_policy)
-            .build_with_default_roots()
+        let AnchoredClientConfig {
+            config: base_tls,
+            anchors,
+        } = RustlsClientConfigProvider::new(reader, tls_policy)
+            .build_with_anchors()
             .map_err(invalid_configuration)?;
-        let stream_window = u32::try_from(BIGQUERY_HTTP2_STREAM_WINDOW_BYTES)
-            .assured("the BigQuery HTTP/2 stream window fits u32");
-        let connection_window = u32::try_from(BIGQUERY_HTTP2_CONNECTION_WINDOW_BYTES)
-            .assured("the BigQuery HTTP/2 connection window fits u32");
+        let windows = http2_windows();
+        let connect_timeout = settings.connect_timeout.bound();
 
         // REST HTTP client: explicit HTTPS, no proxy, no redirects, no driver retry, node DNS,
         // connect_timeout_ms + timeout_ms.
         let rest_tls = (*base_tls).clone();
         let rest_client = HttpClient::builder()
             .dns_resolver(dns.clone())
-            .connect_timeout(settings.connect_timeout)
-            .timeout(settings.request_timeout)
+            .connect_timeout(connect_timeout)
+            .timeout(settings.request_timeout.bound())
             .no_proxy()
             .redirect(redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .http2_initial_stream_window_size(stream_window)
-            .http2_initial_connection_window_size(connection_window)
+            .http2_initial_stream_window_size(windows.stream)
+            .http2_initial_connection_window_size(windows.connection)
             .tls_backend_preconfigured(rest_tls)
             .build()
             .map_err(|err| invalid_configuration(Report::new(err.without_url())))?;
 
-        // Storage Write gRPC channel: explicit HTTPS/HTTP2 over node DNS + OutwardTlsPolicy.
-        let mut grpc_tls = ClientTlsConfig::new()
+        // Storage Write gRPC channel: explicit HTTPS/HTTP2 over node DNS + OutwardTlsPolicy. It
+        // trusts exactly the servers the REST client trusts.
+        let grpc_tls = ClientTlsConfig::new()
             .crypto_provider(tls_policy.provider())
-            .with_webpki_roots()
+            .trust_anchors(anchors.roots.iter().cloned())
             .assume_http2(true);
-        if let Some(ca_pem) = ca_pem {
-            grpc_tls = grpc_tls.ca_certificate(Certificate::from_pem(ca_pem));
-        }
 
         let endpoint = Endpoint::from_shared(settings.write_endpoint.as_str().to_owned())
             .map_err(|err| invalid_configuration(Report::new(err)))?
             .tls_config(grpc_tls)
             .map_err(|err| invalid_configuration(Report::new(err)))?
-            .connect_timeout(settings.connect_timeout)
+            .connect_timeout(connect_timeout)
             .tcp_nodelay(true)
-            .initial_stream_window_size(stream_window)
-            .initial_connection_window_size(connection_window);
+            .initial_stream_window_size(windows.stream)
+            .initial_connection_window_size(windows.connection);
         let mut http_connector = HttpConnector::new_with_resolver(dns);
         http_connector.enforce_http(false);
         http_connector.set_nodelay(true);
-        http_connector.set_connect_timeout(Some(settings.connect_timeout));
+        http_connector.set_connect_timeout(Some(connect_timeout));
         let grpc_channel = endpoint.connect_with_connector_lazy(http_connector);
 
         Ok(Self {
             settings,
             rest_client,
             grpc_channel,
-            token,
             stream: None,
         })
     }
@@ -261,11 +361,24 @@ impl BigQueryTransport {
         self.stream = None;
     }
 
-    /// Performs a read-only REST `tables.get` verification request for `table`.
+    /// Waits until BigQuery has ended the stream that is open between two appends.
+    #[cfg(test)]
+    pub(crate) async fn until_stream_ends(&self) {
+        let stream = self
+            .stream
+            .as_ref()
+            .expect("the last append left a stream open");
+        stream.sender.closed().await;
+    }
+
+    /// Performs a read-only REST `tables.get` verification request for `table`, authorized by
+    /// `token`.
     pub(crate) async fn get_table_metadata(
         &self,
+        token: &AccessToken,
         table: &str,
     ) -> Result<TableMetadata, Report<EntityVerificationError>> {
+        let request_timeout = self.settings.request_timeout.bound();
         let mut url = self.settings.endpoint.clone();
         url.path_segments_mut()
             .map_err(|()| {
@@ -288,7 +401,7 @@ impl BigQueryTransport {
                 table,
             ]);
 
-        let mut bearer = HeaderValue::from_str(&self.token.bearer_header()).map_err(|_| {
+        let mut bearer = HeaderValue::from_str(&token.bearer_header()).map_err(|_| {
             Report::new(RestTransportError::Request).change_context(
                 EntityVerificationError::Refused {
                     kind: "table",
@@ -307,7 +420,7 @@ impl BigQueryTransport {
             )
         )]
         let timed = timeout(
-            self.settings.request_timeout,
+            request_timeout,
             self.rest_client
                 .get(url)
                 .header(AUTHORIZATION, bearer)
@@ -318,7 +431,7 @@ impl BigQueryTransport {
             Ok(result) => result,
             Err(_) => {
                 return Err(Report::new(RestTransportError::TimedOut {
-                    timeout: self.settings.request_timeout,
+                    timeout: request_timeout,
                 })
                 .change_context(EntityVerificationError::Unavailable {
                     kind: "table",
@@ -338,16 +451,16 @@ impl BigQueryTransport {
                 let is_connect_timeout = sanitized.is_connect() && has_timeout;
                 let context = if is_connect_timeout {
                     RestTransportError::ConnectTimedOut {
-                        timeout: self.settings.connect_timeout,
+                        timeout: self.settings.connect_timeout.bound(),
                     }
                 } else if has_timeout {
                     RestTransportError::TimedOut {
-                        timeout: self.settings.request_timeout,
+                        timeout: request_timeout,
                     }
                 } else {
                     RestTransportError::Request
                 };
-                return Err(Report::new(sanitized)
+                return Err(Report::new(RequestFailure::from(sanitized))
                     .change_context(context)
                     .change_context(EntityVerificationError::Unavailable {
                         kind: "table",
@@ -359,7 +472,7 @@ impl BigQueryTransport {
 
         let status = response.status();
         let headers = response.headers().clone();
-        let received_at = nervix_connector::physical_time::actual_utc_now();
+        let received_at = actual_utc_now();
 
         let body = read_bounded_http_body(response, MAX_TABLES_GET_BODY_BYTES, table).await?;
         if !status.is_success() {
@@ -368,24 +481,46 @@ impl BigQueryTransport {
             return Err(report);
         }
 
-        serde_json::from_slice::<TableMetadata>(&body)
-            .change_context(RestTransportError::InvalidJson)
+        serde_json::from_slice::<TableMetadata>(&body).map_err(|error| {
+            Report::new(RestTransportError::InvalidJson {
+                line: error.line(),
+                column: error.column(),
+            })
             .change_context(EntityVerificationError::Unavailable {
                 kind: "table",
                 name: table.to_owned(),
             })
+        })
     }
 
-    /// Sends one `AppendRows` batch over the reusable `_default` stream, opening a fresh stream
-    /// with `write_stream` + `writer_schema` whenever none is currently open.
+    /// What the next append travels on: the open stream while `authorization` still admits it, and
+    /// otherwise a new one, whose token can take a sign-in first. BigQuery has answered every
+    /// append of the open stream by now, so nothing is lost when it ends here.
+    pub(crate) async fn append_path(
+        &mut self,
+        authorization: &Authorization,
+        host: &EmitterHost,
+    ) -> Result<AppendPath, Report<EntityVerificationError>> {
+        if let Some(stream) = self.stream.take()
+            && authorization.admits(stream.opened_with, actual_utc_now())
+        {
+            return Ok(AppendPath::Open(stream));
+        }
+        let token = authorization.token(host).await?;
+        Ok(AppendPath::New(token))
+    }
+
+    /// Sends one `AppendRows` batch on `path` and waits for its answer, both within the client's
+    /// `timeout_ms`. A new stream starts with `write_stream` and `writer_schema`.
     pub(crate) async fn append_rows(
         &mut self,
+        path: AppendPath,
         write_stream: &str,
         descriptor: &DescriptorProto,
         serialized_rows: Vec<Vec<u8>>,
         measured_first_request_bytes: u64,
     ) -> AppendOutcome {
-        let timeout_budget = self.settings.request_timeout;
+        let timeout_budget = self.settings.request_timeout.bound();
         #[cfg_attr(
             nervix_lint,
             nervix::timer(
@@ -396,7 +531,8 @@ impl BigQueryTransport {
         )]
         let result = timeout(
             timeout_budget,
-            self.append_rows_inner(
+            self.exchange(
+                path,
                 write_stream,
                 descriptor,
                 serialized_rows,
@@ -406,151 +542,127 @@ impl BigQueryTransport {
         .await;
 
         match result {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                // Deadline elapsed: drop the stream because any in-flight append cannot be
-                // distinguished from a lost reply.
-                let was_open = self.stream.is_some();
-                self.close_stream();
-                if was_open {
-                    AppendOutcome::UncertainLostReply {
-                        message: format!(
-                            "{BIGQUERY} AppendRows did not finish within timeout_ms \
-                             {timeout_budget:?}"
-                        ),
-                    }
-                } else {
-                    AppendOutcome::FailedBeforeSend {
-                        classification: GrpcFailureClassification::from_tonic_status(
-                            &GrpcStatus::deadline_exceeded("AppendRows stream open timed out"),
-                        ),
-                        message: format!(
-                            "{BIGQUERY} AppendRows stream open did not finish within timeout_ms \
-                             {timeout_budget:?}"
-                        ),
-                    }
-                }
+            Ok(AppendExchange { outcome, stream }) => {
+                self.stream = stream;
+                outcome
             }
+            // The stream had the append before the deadline passed, a new one from the moment it
+            // began to open, so BigQuery may have stored the rows.
+            Err(_) => AppendOutcome::UncertainLostReply {
+                message: format!(
+                    "{BIGQUERY} AppendRows did not finish within timeout_ms {timeout_budget:?}"
+                ),
+            },
         }
     }
 
-    async fn append_rows_inner(
-        &mut self,
+    async fn exchange(
+        &self,
+        path: AppendPath,
         write_stream: &str,
         descriptor: &DescriptorProto,
         serialized_rows: Vec<Vec<u8>>,
         measured_first_request_bytes: u64,
-    ) -> AppendOutcome {
-        let opening_fresh = self.stream.is_none();
-        let request = if opening_fresh {
-            FirstRequestSizer::build_verified_first_request(
-                write_stream.to_owned(),
-                descriptor.clone(),
-                serialized_rows,
-                measured_first_request_bytes,
-            )
-        } else {
-            // Subsequent requests on the same healthy stream omit writer_schema while preserving
-            // write_stream compatibility with both real BigQuery and the pinned local emulator.
-            AppendRowsRequest {
-                write_stream: write_stream.to_owned(),
-                rows: Some(Rows::ProtoRows(ProtoData {
-                    writer_schema: None,
-                    rows: Some(ProtoRows { serialized_rows }),
-                })),
-                ..AppendRowsRequest::default()
+    ) -> AppendExchange {
+        let mut stream = match path {
+            AppendPath::Open(stream) => {
+                // Subsequent requests on the same healthy stream omit writer_schema while
+                // preserving write_stream compatibility with both real BigQuery and the pinned
+                // local emulator.
+                let request = AppendRowsRequest {
+                    write_stream: write_stream.to_owned(),
+                    rows: Some(Rows::ProtoRows(ProtoData {
+                        writer_schema: None,
+                        rows: Some(ProtoRows { serialized_rows }),
+                    })),
+                    ..AppendRowsRequest::default()
+                };
+                if stream.sender.send(request).await.is_err() {
+                    return AppendExchange::ended(stream.ended_before_append().await);
+                }
+                stream
+            }
+            AppendPath::New(token) => {
+                let request = FirstRequestSizer::build_verified_first_request(
+                    write_stream.to_owned(),
+                    descriptor.clone(),
+                    serialized_rows,
+                    measured_first_request_bytes,
+                );
+                let queue_capacity = usize::try_from(BIGQUERY_APPEND_STREAM_REQUESTS)
+                    .assured("the two-request AppendRows queue fits usize");
+                let (sender, rx) = mpsc::channel::<AppendRowsRequest>(queue_capacity);
+                // Queue the first request before initiating the bidi RPC so tonic writes headers +
+                // first message promptly and a connection failure is clearly observed.
+                sender
+                    .send(request)
+                    .await
+                    .assured("fresh channel receiver is alive");
+                let outbound = tokio_stream_from_mpsc(rx);
+                let mut grpc_req = GrpcRequest::new(outbound);
+                if let Err(err) = attach_grpc_metadata(&mut grpc_req, token.value(), write_stream) {
+                    return AppendExchange::ended(AppendOutcome::FailedBeforeSend {
+                        classification: GrpcFailureClassification::from_tonic_status(
+                            &GrpcStatus::invalid_argument("invalid metadata"),
+                        ),
+                        message: err.to_string(),
+                    });
+                }
+                let mut client = BigQueryWriteClient::new(self.grpc_channel.clone())
+                    .max_decoding_message_size(MAX_GRPC_RESPONSE_BYTES);
+                let responses = match client.append_rows(grpc_req).await {
+                    Ok(resp) => resp.into_inner(),
+                    Err(status) => {
+                        let classification = GrpcFailureClassification::from_tonic_status(&status);
+                        let message = format!(
+                            "{BIGQUERY} AppendRows failed with {}",
+                            classification.code_name
+                        );
+                        // On a brand-new stream whose response headers never arrived:
+                        // if tonic returned a transport/connection error (source is Some) or an
+                        // auth / permission / not-found refusal, treat transport drop after headers
+                        // or unclear network reset carefully.
+                        let uncertain = is_uncertain_grpc_status(&status, false);
+                        if uncertain {
+                            return AppendExchange::ended(AppendOutcome::UncertainLostReply {
+                                message,
+                            });
+                        }
+                        return AppendExchange::ended(AppendOutcome::FailedBeforeSend {
+                            classification,
+                            message,
+                        });
+                    }
+                };
+                ActiveStream {
+                    sender,
+                    responses,
+                    opened_with: token.mark(),
+                }
             }
         };
-
-        if opening_fresh {
-            let queue_capacity = usize::try_from(BIGQUERY_APPEND_STREAM_REQUESTS)
-                .assured("the two-request AppendRows queue fits usize");
-            let (tx, rx) = mpsc::channel::<AppendRowsRequest>(queue_capacity);
-            // Queue the first request before initiating the bidi RPC so tonic writes headers +
-            // first message promptly and a connection failure is clearly observed.
-            tx.send(request)
-                .await
-                .assured("fresh channel receiver is alive");
-            let outbound = tokio_stream_from_mpsc(rx);
-            let mut grpc_req = GrpcRequest::new(outbound);
-            if let Err(err) = attach_grpc_metadata(&mut grpc_req, &self.token, write_stream) {
-                return AppendOutcome::FailedBeforeSend {
-                    classification: GrpcFailureClassification::from_tonic_status(
-                        &GrpcStatus::invalid_argument("invalid metadata"),
-                    ),
-                    message: err.to_string(),
-                };
-            }
-            let mut client = BigQueryWriteClient::new(self.grpc_channel.clone())
-                .max_decoding_message_size(MAX_GRPC_RESPONSE_BYTES);
-            let responses = match client.append_rows(grpc_req).await {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    let classification = GrpcFailureClassification::from_tonic_status(&status);
-                    let message = format!(
-                        "{BIGQUERY} AppendRows failed with {}",
-                        classification.code_name
-                    );
-                    // On a brand-new stream whose response headers never arrived:
-                    // if tonic returned a transport/connection error (source is Some) or an auth /
-                    // permission / not-found refusal, treat transport drop after headers or
-                    // unclear network reset carefully.
-                    let uncertain = is_uncertain_grpc_status(&status, false);
-                    if uncertain {
-                        return AppendOutcome::UncertainLostReply { message };
-                    }
-                    return AppendOutcome::FailedBeforeSend {
-                        classification,
-                        message,
-                    };
-                }
-            };
-            self.stream = Some(ActiveStream {
-                sender: tx,
-                responses,
-            });
-        } else if let Some(active) = self.stream.as_mut()
-            && active.sender.send(request).await.is_err()
-        {
-            self.close_stream();
-            return AppendOutcome::FailedBeforeSend {
-                classification: GrpcFailureClassification::from_tonic_status(
-                    &GrpcStatus::unavailable("AppendRows stream closed before send"),
-                ),
-                message: format!("{BIGQUERY} AppendRows stream closed before send"),
-            };
-        }
 
         // Wait for the single corresponding AppendRowsResponse in exact FIFO order on this stream.
-        let Some(active) = self.stream.as_mut() else {
-            return AppendOutcome::FailedBeforeSend {
-                classification: GrpcFailureClassification::from_tonic_status(
-                    &GrpcStatus::unavailable("AppendRows stream closed before receive"),
-                ),
-                message: format!("{BIGQUERY} AppendRows stream closed before receive"),
-            };
-        };
-        match active.responses.message().await {
-            Ok(Some(response)) => classify_append_response(response),
-            Ok(None) => {
-                self.close_stream();
-                AppendOutcome::UncertainLostReply {
-                    message: format!("{BIGQUERY} AppendRows stream ended without a reply"),
-                }
-            }
+        match stream.responses.message().await {
+            Ok(Some(response)) => AppendExchange {
+                outcome: classify_append_response(response),
+                stream: Some(stream),
+            },
+            Ok(None) => AppendExchange::ended(AppendOutcome::UncertainLostReply {
+                message: format!("{BIGQUERY} AppendRows stream ended without a reply"),
+            }),
             Err(status) => {
-                self.close_stream();
                 let classification = GrpcFailureClassification::from_tonic_status(&status);
                 let uncertain = is_uncertain_grpc_status(&status, true);
                 let message = format!(
                     "{BIGQUERY} AppendRows failed with {}",
                     classification.code_name
                 );
-                AppendOutcome::StreamStatusAfterSend {
+                AppendExchange::ended(AppendOutcome::StreamStatusAfterSend {
                     classification,
                     uncertain,
                     message,
-                }
+                })
             }
         }
     }
@@ -639,8 +751,7 @@ async fn read_bounded_http_body(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(err) => {
-                let sanitized = err.without_url();
-                return Err(Report::new(sanitized)
+                return Err(Report::new(RequestFailure::from(err))
                     .change_context(RestTransportError::Request)
                     .change_context(EntityVerificationError::Unavailable {
                         kind: "table",

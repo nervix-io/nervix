@@ -71,12 +71,23 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
       {"id":"paused"}
       """
     Then endpoint request "paused" has not answered within "3s"
+    # The relay is empty, and its one sender waits for the emitter to get a node.
+    And node "{{leader}}" observability metric "nervix_relay_waiting_senders" with labels eventually equals 1
+      """
+      domain="{{domain}}"
+      relay="events"
+      """
     When these Plexus statements are executed through the client on node "{{leader}}"
       """
       UNCORDON NODE {{leader}};
       """
     Then within "60s" node "{{leader}}" eventually reports status containing "- domain={{domain}} kind=emitter name=published owner={{leader}}"
     And endpoint request "paused" answers HTTP 200
+    And node "{{leader}}" observability metric "nervix_relay_waiting_senders" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      relay="events"
+      """
     And HTTP receiver "sink" request 2 carries this JSON value
       """
       {"id":"paused"}

@@ -59,7 +59,7 @@ port and a time budget, and receives addresses or a typed failure.
 | `nervix-dns` | The resolver, its policy and bounds, its failures, its client-library hooks, and the connection budget and ordered address attempts |
 | The server, as composition root | Loading the node's resolver once, in its startup preflight, from the node's DNS options, and handing clones to the runtime, the interconnect, and the node's own trace exporter |
 | `nervix-interconnect` | When and where a peer endpoint is resolved, the TLS and HTTP/2 identity of the connection, and peer failure classification |
-| `nervix-connector` | The shared HTTP client configuration that installs the resolver on the Reqwest clients of HTTP polling, Prometheus, Sentry, OTEL HTTP, Elasticsearch and Snowflake |
+| `nervix-connector` | The shared HTTP client configuration that installs the resolver on the Reqwest clients of HTTP polling, Prometheus, Sentry, OTEL HTTP, Elasticsearch, Snowflake and BigQuery's sign-in |
 | Each connector crate | Installing the resolver it takes from its host handle at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
 | The host data plane | Retry, acknowledgement, intake, quiesce and shutdown decisions around a connection that could not be opened |
 | `nervix-client-core` | The native session client's resolver and the Tonic connector that dials through it |
@@ -335,6 +335,7 @@ name again for every new connection it opens.
 | WebSocket `ws` and `wss` client ingestors | The connector resolves and dials each connection and resume | The client's `connect_timeout_ms`, 30 seconds by default, shared with the attempts, TLS and the upgrade | [Integration-specific boundaries](./connector-contract.md#integration-specific-boundaries) |
 | ClickHouse emitters, using HTTP without TLS files or HTTPS with mounted CA trust | Hyper's resolver service on `hyper-util`'s `HttpConnector`; new connections resolve again after the client's `pool_idle_timeout_ms` ends reuse | The insert's required positive `timeout_ms`, including its lookup and connection; the node resolver still caps an individual hook lookup at thirty seconds. `tcp_keepalive_ms` controls TCP probing and does not extend that budget | [DNS for ClickHouse and SQS](./connector-contract.md#dns-for-clickhouse-and-sqs) |
 | BigQuery emitters, using HTTPS REST `tables.get` and HTTP/2 TLS Storage Write gRPC | Reqwest 0.13's `dns_resolver` for REST `tables.get`, and Hyper's resolver service on `hyper-util`'s `HttpConnector` beneath Tonic 0.14 for Storage Write `AppendRows` | `connect_timeout_ms` bounds resolution, TCP connect and TLS handshake; `timeout_ms` bounds each full `tables.get` or `AppendRows` attempt (both outside `MAX REQUESTS` place waits) | [BigQuery](./emitters.md#bigquery) |
+| The sign-in of a BigQuery client with `workload_service_account`: `metadata.google.internal` over plain HTTP and `iamcredentials.googleapis.com` over HTTPS | Reqwest 0.13's `dns_resolver`, installed by the shared `HttpClientConfig`. Both names are fixed: no setting changes them, and every other address is refused before a request is sent | `connect_timeout_ms` bounds each new connection, its lookup included, and one `timeout_ms` both requests together | [Signing in to BigQuery](./emitters.md#signing-in-to-bigquery) |
 | SQS ingestors and emitters, with and without a custom CA | Smithy's `ResolveDns`, installed with `build_with_resolver` | The SDK's 3.1-second connect timeout, which encloses the lookup, and `timeout_ms` as the attempt and operation timeouts of every request of both directions, a receive's counted after its one-second long poll | [DNS for ClickHouse and SQS](./connector-contract.md#dns-for-clickhouse-and-sqs) |
 | The node's own OTLP trace export | Tonic 0.14's lazy custom connector, which waits for the node resolver installed during startup | The OTLP export timeout, ten seconds by default, enclosing DNS and TCP attempts after resolver installation; the same timeout bounds the request | [Node Trace Export](#node-trace-export) |
 | OTEL gRPC emitters | Tonic 0.14's lazy channel over `hyper-util`'s `HttpConnector` with Hyper's resolver service | Required `timeout_ms`, as the connection and request timeout enclosing DNS | [DNS for OTEL gRPC](./connector-contract.md#dns-for-otel-grpc) |
@@ -411,21 +412,21 @@ the identity of the connection, whichever address accepted it:
   [Peer Identity And Authentication](./interconnect.md#peer-identity-and-authentication) describes.
   HTTP polling and emission use the same trust configuration: bundled Mozilla roots plus native
   roots and any `tls_ca_file`, with the same optional client identity. The shared Reqwest builder
-  gives Prometheus, Sentry, OTEL HTTP, Elasticsearch and Snowflake that trust policy too. Installing
-  this TLS configuration leaves the node's DNS hook, the configured host and HTTP authority intact.
+  gives Prometheus, Sentry, OTEL HTTP, Elasticsearch, Snowflake and BigQuery's sign-in that trust
+  policy too, and BigQuery's Storage Write gRPC client trusts the same roots. Installing this TLS
+  configuration leaves the node's DNS hook, the configured host and HTTP authority intact.
 - **HTTP authority.** The `Host` header, the HTTP/2 `:authority`, the WebSocket upgrade's URL, and
   the request path and query stay as configured. A literal IPv6 host is written in brackets there.
-- **Proxies.** An HTTP client sends every request, of HTTP polling and of the HTTP request
-  emitter alike, through its explicit `proxy` URL when it declares one and through no proxy
-  otherwise; neither reads a proxy environment variable. The Reqwest clients for Prometheus, Sentry,
-  OTEL HTTP, Elasticsearch and Snowflake, which the same shared `HttpClientConfig` builds, read no
-  proxy variable either,
-  and those clients declare no `proxy`. Both Iceberg clients keep Reqwest's default of honoring
-  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. When a request goes through a proxy, the
-  node's resolver resolves only the proxy's host; the proxy resolves the service, an HTTP request
-  is sent to it in absolute form, an HTTPS request tunnels through it with `CONNECT`, and TLS still
-  verifies the configured host. An SQS client uses no proxy, with or without a custom CA, and
-  ignores those variables. No other path uses a proxy.
+- **Proxies.** An HTTP client sends every request, of HTTP polling and of the HTTP request emitter
+  alike, through its explicit `proxy` URL when it declares one and through no proxy otherwise;
+  neither reads a proxy environment variable. The Reqwest clients for Prometheus, Sentry, OTEL HTTP,
+  Elasticsearch, Snowflake and BigQuery's sign-in, which the same shared `HttpClientConfig` builds,
+  read no proxy variable either, and those clients declare no `proxy`. Both Iceberg clients keep
+  Reqwest's default of honoring `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. When a
+  request goes through a proxy, the node's resolver resolves only the proxy's host; the proxy
+  resolves the service, an HTTP request is sent to it in absolute form, an HTTPS request tunnels
+  through it with `CONNECT`, and TLS still verifies the configured host. An SQS client uses no
+  proxy, with or without a custom CA, and ignores those variables. No other path uses a proxy.
 - **Request signing.** An SQS request is signed with SigV4 for its configured endpoint before its
   host is resolved, so the signature, the `Host` header and the certificate check name the same
   host.
@@ -433,9 +434,9 @@ the identity of the connection, whichever address accepted it:
   emitter, unless it sets `follow_redirects = true`, and then only to its own origin, so a
   redirected request goes to the same configured host and resolves it again through the node's
   resolver, or through its proxy. The Reqwest clients for Prometheus, Sentry, OTEL HTTP,
-  Elasticsearch and Snowflake follow no redirect. The Iceberg clients that follow a redirect use the
-  node's resolver, and a native session that follows a leader redirect resolves the leader's
-  advertised host through the client's resolver.
+  Elasticsearch, Snowflake and BigQuery follow no redirect. The Iceberg clients that follow a
+  redirect use the node's resolver, and a native session that follows a leader redirect resolves the
+  leader's advertised host through the client's resolver.
 
 ## Failure Ownership
 
@@ -488,9 +489,9 @@ A feature selected anywhere in a workspace build is unified into every crate of 
 selection missing from one connector can be hidden by another. `just validate-dns-dependencies`
 therefore checks each affected crate's own dependency graph, and runs in `just validate` and in CI:
 
-- The HTTP, Prometheus, Sentry, OTEL, Iceberg, Elasticsearch and Snowflake connectors select Reqwest
-  0.13's `hickory-dns`, and
-  the Iceberg connector also selects Reqwest 0.12's without Reqwest 0.12's Ring provider.
+- The HTTP, Prometheus, Sentry, OTEL, Iceberg, Elasticsearch, Snowflake and BigQuery connectors
+  select Reqwest 0.13's `hickory-dns`, and the Iceberg connector also selects Reqwest 0.12's without
+  Reqwest 0.12's Ring provider.
 - The RabbitMQ, Syslog, WebSocket, Redis, MQTT, ClickHouse and SQS connectors, and for RabbitMQ also
   the server, depend on the node's resolver and Hickory's Tokio runtime.
 - Neither the RabbitMQ connector nor the server selects the Hickory feature of Lapin,
@@ -749,6 +750,7 @@ describes.
 | HTTP polling and Prometheus | `DESCRIBE INGESTOR` shows the failed request or query on its `transient error:` line, with the transport's causes beneath it and the lookup failure among them, such as `failed to read from HTTP ingestor: failed to send HTTP ingestor request: error sending request: client error (Connect): dns error: error resolving DNS: resolving 'api.example.internal' failed: the name does not exist` |
 | Iceberg | `DESCRIBE EMITTER` shows a lookup that prevented table verification or an object-store write, with the failing host and the reason. |
 | Snowflake | `DESCRIBE EMITTER` shows a lookup that prevented the check of the table or an insert, with the failing host and the reason, on its `transient error:` line. The emitter keeps its rows and tries again on its retry policy |
+| BigQuery's sign-in | `DESCRIBE EMITTER` shows a lookup that prevented a sign-in on its `transient error:` line, with Google's service that could not be reached, the host and the reason. The emitter keeps its rows and tries again on its retry policy |
 | Sentry and OTEL | `DESCRIBE EMITTER` reports the failed request or export, such as `OTEL gRPC export ended without an answer from the receiver` |
 | The interconnect | `nervix_interconnect_connection_failures_total{reason="resolution"}` counts failed pool connection attempts by pool class, and each attempt is logged at `debug` as `interconnect pool connection failed` with the peer's node, endpoint, pool class and slot and an error reading `resolving <endpoint> failed: <reason>`. A connection set up at the address the peer announced is logged at `info` as `reached a peer at the address announced for it, because its advertised name did not lead to it` |
 | Node startup | A recovered Raft member that does not resolve is logged at `warn` as `could not resolve a recovered Raft peer for gossip`; with recovered peer endpoints, an unresolved configured bootstrap host is logged at `warn` as `could not resolve the configured bootstrap host for gossip` and skipped. An own endpoint, or a bootstrap endpoint needed for first contact, fails startup as `failed to start cluster membership` |

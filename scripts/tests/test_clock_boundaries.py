@@ -4,7 +4,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.check_clock_boundaries import product_source
+from scripts.check_clock_boundaries import (
+    ROOT,
+    SELECTED_WALL_TIME_READ,
+    product_source,
+    reject,
+)
 
 
 class ProductClockSourceTests(unittest.TestCase):
@@ -39,3 +44,21 @@ mod owner { fn product() { Timestamp::now(); } }
 mod injection { fn product() { Timestamp::now(); } }
 '''
         self.assertEqual(self.source(text), text)
+
+
+class SelectedWallTimeTests(unittest.TestCase):
+    def test_a_read_is_reported_and_a_conversion_into_the_standard_type_is_not(self) -> None:
+        source = '''let expires = Timestamp::try_from(token.as_system_time());
+let imported = system_time();
+let qualified = nervix_primitives::time::system_time().duration_since(UNIX_EPOCH);
+'''
+        violations: list[str] = []
+        reject(violations, ROOT / "src/owner.rs", source, SELECTED_WALL_TIME_READ, "a clock read")
+        self.assertEqual(
+            violations,
+            [
+                "src/owner.rs:2: a clock read: let imported = system_time();",
+                "src/owner.rs:3: a clock read: let qualified = "
+                "nervix_primitives::time::system_time().duration_since(UNIX_EPOCH);",
+            ],
+        )

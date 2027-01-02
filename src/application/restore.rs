@@ -35,7 +35,7 @@ mod installation;
 mod materialized;
 #[cfg(all(test, feature = "testing"))]
 mod memory_tests;
-mod partitions;
+pub(super) mod partitions;
 mod planned_memory;
 mod prepare;
 mod runner;

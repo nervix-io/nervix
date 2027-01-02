@@ -275,6 +275,11 @@ impl ServerProcessCluster {
         self.member(node_id)?.log()
     }
 
+    /// What one member exposes to Prometheus now.
+    pub(crate) async fn metrics(&self, node_id: &str) -> io::Result<String> {
+        self.member(node_id)?.metrics().await
+    }
+
     pub(crate) fn trigger_fatal_service_exit(&self, node: &str, service: &str) -> io::Result<()> {
         self.member(node)?.trigger_fatal_service_exit(service)
     }

@@ -233,6 +233,9 @@ which `DESCRIBE LICENSE` shows on every node; a lost connection to the service n
 The external key providers `storage.encryption.vault`, `storage.encryption.aws_kms`,
 `storage.encryption.google_kms` and `storage.encryption.azure_key_vault` are separate add-ons to
 `storage.encryption`, each with its own row, grant and grace.
+Audit logging likewise uses `audit.log` (collection and direct administrative reads of retained
+audit history) and `audit.log.streaming` (external delivery, requiring both grants), each with its
+own row, grant and grace in `DESCRIBE LICENSE`.
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
@@ -1091,13 +1094,23 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   inspect the answering node's use. See [Limiting active
   requests](../../../docs/src/database-client-pools.md#limiting-active-requests).
 - A `BIGQUERY` client requires `MAX REQUESTS <positive count>`, an `EMITTER` block with
-  `write_endpoint` and `timeout_ms`, and common `CONFIG` keys `endpoint`, `project`, `dataset`,
-  `connect_timeout_ms`, and a confidential mounted `token_file` (plus optional `tls_ca_file`). Both
-  endpoints must be HTTPS origins with no path, query, fragment, or userinfo. A `BIGQUERY TABLE`
-  emitter appends mapped `VALUES` through the Storage Write API `_default` stream with required
-  `BATCH` and `MODE ACK RETRY POLICY ...` (no `ON LOST IN FLIGHT`, no `ON CONFLICT`). Map optional
-  top-level lists and nested lists to `STRUCT<items ARRAY<...>>` columns; renew tokens with
-  `UPLOAD RESOURCE` and `REBIND RESOURCE`. See [BigQuery emitters](../../../docs/src/emitters.md#bigquery).
+  `write_endpoint` and `timeout_ms`, the common `CONFIG` keys `endpoint`, `project`, `dataset` and
+  `connect_timeout_ms`, and exactly one way to sign in. Both endpoints must be HTTPS origins with no
+  path, query, fragment, or userinfo.
+  - On nodes that run on Google Cloud, prefer `workload_service_account = '<account address>'`. It
+    needs no `MOUNT`, and each node renews the access by itself. Both endpoints must then be
+    Google's own addresses, and the client can't name a `tls_ca_file`. Tell the operator that every
+    node that can run the emitter needs a Google identity that may act as that account.
+  - Anywhere else, name a confidential mounted `token_file` (plus optional `tls_ca_file`), and renew
+    the token with `UPLOAD RESOURCE` and `REBIND RESOURCE` before it expires, usually every hour.
+  - `ALTER` can change the account but can't switch a client between the two ways. Create a second
+    client and emitter for that.
+
+  A `BIGQUERY TABLE` emitter appends mapped `VALUES` through the Storage Write API `_default` stream
+  with required `BATCH` and `MODE ACK RETRY POLICY ...` (no `ON LOST IN FLIGHT`, no `ON CONFLICT`).
+  Map optional top-level lists and nested lists to `STRUCT<items ARRAY<...>>` columns. See [BigQuery
+  emitters](../../../docs/src/emitters.md#bigquery) and [Signing in to
+  BigQuery](../../../docs/src/emitters.md#signing-in-to-bigquery).
 - Request/response emitters do not take `ACK TIMEOUT`. ClickHouse, OTEL and Sentry clients require a
   positive `timeout_ms`; SQS or Iceberg object-store clients use it when a request
   needs an explicit bound, which for SQS bounds every request of both directions. A ClickHouse HTTPS address also requires `tls_ca_file` from a mounted

@@ -283,7 +283,16 @@ its [`TTL`](relay.md#ttl), however long the state takes. Eviction by `MAX BRANCH
 and suspended work.
 
 A normal processor runs each branch independently, so a `REQUIRED WAIT` in one branch does not
-hold up another branch. An emitter or a reingestor combines all branches from its relays in one
+hold up another branch. Once a branch parks a batch on `REQUIRED WAIT`, it stops reading further
+input from its input relays until its state arrives, keeping its parked batch first in line and
+applying backpressure through its own part of each relay while other branches keep flowing. When
+one ingestor reads a single source that carries all customers, the ingestor works one message at a
+time, so once the waiting customer's part of the relay is full it stops at that customer's next
+order until the missing state arrives. While waiting, the branch still answers commands,
+force-flushes, timers, drops and the wake-up itself. Drains, stops, moves, repartitions and backup
+cuts drain any queued relay batches into the branch's parked queue so none waits longer for missing
+state; if the operation ends without stopping the branch, backpressure returns and arrival order is
+preserved. An emitter or a reingestor combines all branches from its relays in one
 arrival order: while its domain runs, a batch parked on `REQUIRED WAIT` stops further relay reads
 so later batches stay behind it in that exact order, while the task keeps answering force-flushes,
 keepalives, drops and retries. Once its domain [stops](domains-and-time.md#stopping-a-domain) on

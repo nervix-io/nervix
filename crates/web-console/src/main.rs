@@ -7738,11 +7738,16 @@ fn GraphPanel(
                             <For each={move || current_graph().relays.clone()} key=GraphViewRelayKey::of children={move |relay| {
                             let click_relay = relay.clone();
                             let relay_label = relay.label.clone();
-                            let relay_title = relay.buffer_summary();
+                            let relay_title = relay.title();
                             let buffer_capacity = relay.buffer_capacity_data();
                             let buffer_p50 = relay.buffer_p50_data();
                             let buffer_p90 = relay.buffer_p90_data();
                             let buffer_p99 = relay.buffer_p99_data();
+                            let waiting_senders = relay.waiting_senders_data();
+                            let waiting_badge = waiting_senders.clone();
+                            let wait_p50 = graph_optional_number(relay.statistics.relay_wait_seconds_p50);
+                            let wait_p90 = graph_optional_number(relay.statistics.relay_wait_seconds_p90);
+                            let wait_p99 = graph_optional_number(relay.statistics.relay_wait_seconds_p99);
                             let relay_search_class = relay.clone();
                             let relay_search_data = relay.clone();
                             let relay_dimmed = relay.clone();
@@ -7783,6 +7788,10 @@ fn GraphPanel(
                                     data-buffer-p50=buffer_p50
                                     data-buffer-p90=buffer_p90
                                     data-buffer-p99=buffer_p99
+                                    data-waiting-senders=waiting_senders
+                                    data-wait-p50=wait_p50
+                                    data-wait-p90=wait_p90
+                                    data-wait-p99=wait_p99
                                     on:mouseenter=move |_| graph_hover.set(Some(GraphHover::Item(hover_id.clone())))
                                     on:mouseleave=move |_| graph_hover.set(None)
                                     on:click=move |_| {
@@ -7798,6 +7807,7 @@ fn GraphPanel(
                                         <span class="relay-buffer-quantile p90"></span>
                                         <span class="relay-buffer-quantile p99"></span>
                                     </span>
+                                    <span class="relay-waiting" aria-hidden="true">{waiting_badge}</span>
                                     <i class="relay-port right"></i>
                                 </button>
                             }
@@ -9369,6 +9379,10 @@ struct GraphStatistics {
     relay_buffer_len_p50: Option<f64>,
     relay_buffer_len_p90: Option<f64>,
     relay_buffer_len_p99: Option<f64>,
+    relay_waiting_senders: Option<u64>,
+    relay_wait_seconds_p50: Option<f64>,
+    relay_wait_seconds_p90: Option<f64>,
+    relay_wait_seconds_p99: Option<f64>,
 }
 
 impl GraphStatistics {
@@ -9408,6 +9422,10 @@ impl From<DataflowStatistics> for GraphStatistics {
             relay_buffer_len_p50: value.relay_buffer_len_p50,
             relay_buffer_len_p90: value.relay_buffer_len_p90,
             relay_buffer_len_p99: value.relay_buffer_len_p99,
+            relay_waiting_senders: value.relay_waiting_senders,
+            relay_wait_seconds_p50: value.relay_wait_seconds_p50,
+            relay_wait_seconds_p90: value.relay_wait_seconds_p90,
+            relay_wait_seconds_p99: value.relay_wait_seconds_p99,
         }
     }
 }
@@ -9443,8 +9461,9 @@ impl From<DataflowSchemaField> for GraphSchemaField {
     }
 }
 
-/// Everything a drawn relay card shows, including the buffer percentages its meter renders. The
-/// float percentiles are keyed by their bit pattern because they are compared, never ordered.
+/// Everything a drawn relay card shows, including the buffer percentages its meter renders and how
+/// its senders wait. The float percentiles are keyed by their bit pattern because they are compared,
+/// never ordered.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct GraphViewRelayKey {
     id: String,
@@ -9454,6 +9473,10 @@ struct GraphViewRelayKey {
     buffer_len_p50: Option<u64>,
     buffer_len_p90: Option<u64>,
     buffer_len_p99: Option<u64>,
+    waiting_senders: Option<u64>,
+    wait_seconds_p50: Option<u64>,
+    wait_seconds_p90: Option<u64>,
+    wait_seconds_p99: Option<u64>,
 }
 
 impl GraphViewRelayKey {
@@ -9466,6 +9489,10 @@ impl GraphViewRelayKey {
             buffer_len_p50: relay.statistics.relay_buffer_len_p50.map(f64::to_bits),
             buffer_len_p90: relay.statistics.relay_buffer_len_p90.map(f64::to_bits),
             buffer_len_p99: relay.statistics.relay_buffer_len_p99.map(f64::to_bits),
+            waiting_senders: relay.statistics.relay_waiting_senders,
+            wait_seconds_p50: relay.statistics.relay_wait_seconds_p50.map(f64::to_bits),
+            wait_seconds_p90: relay.statistics.relay_wait_seconds_p90.map(f64::to_bits),
+            wait_seconds_p99: relay.statistics.relay_wait_seconds_p99.map(f64::to_bits),
         }
     }
 }
@@ -9505,6 +9532,39 @@ impl GraphViewRelay {
             graph_optional_number(self.statistics.relay_buffer_len_p99),
             capacity
         )
+    }
+
+    /// How many senders wait for the relay now, and how long its latest sends waited.
+    fn wait_summary(&self) -> String {
+        let waiting = match self.statistics.relay_waiting_senders {
+            None => return String::new(),
+            Some(0) => "no sender waits".to_string(),
+            Some(1) => "1 sender waits".to_string(),
+            Some(waiting) => format!("{waiting} senders wait"),
+        };
+        if self.statistics.relay_wait_seconds_p50.is_none() {
+            return waiting;
+        }
+        format!(
+            "{waiting}; waited p50 {} s; p90 {} s; p99 {} s",
+            graph_optional_number(self.statistics.relay_wait_seconds_p50),
+            graph_optional_number(self.statistics.relay_wait_seconds_p90),
+            graph_optional_number(self.statistics.relay_wait_seconds_p99)
+        )
+    }
+
+    /// What the relay's card says on hover.
+    fn title(&self) -> String {
+        let mut lines = vec![self.buffer_summary(), self.wait_summary()];
+        lines.retain(|line| !line.is_empty());
+        lines.join("\n")
+    }
+
+    fn waiting_senders_data(&self) -> String {
+        match self.statistics.relay_waiting_senders {
+            Some(value) => value.to_string(),
+            None => String::new(),
+        }
     }
 
     fn buffer_percent(&self, value: Option<f64>) -> f64 {
@@ -14486,10 +14546,7 @@ mod tests {
             messages_total: 42,
             bytes_total: 2048,
             batches_total: 3,
-            relay_buffer_capacity: None,
-            relay_buffer_len_p50: None,
-            relay_buffer_len_p90: None,
-            relay_buffer_len_p99: None,
+            ..GraphStatistics::default()
         };
 
         assert!(
@@ -14687,10 +14744,7 @@ mod tests {
                 messages_total: 1000,
                 bytes_total: 4096,
                 batches_total: 12,
-                relay_buffer_capacity: None,
-                relay_buffer_len_p50: None,
-                relay_buffer_len_p90: None,
-                relay_buffer_len_p99: None,
+                ..DataflowStatistics::default()
             },
             nodes: vec![
                 ingestor(
@@ -14723,6 +14777,10 @@ mod tests {
                     relay_buffer_len_p50: Some(1.0),
                     relay_buffer_len_p90: Some(2.0),
                     relay_buffer_len_p99: Some(3.0),
+                    relay_waiting_senders: Some(1),
+                    relay_wait_seconds_p50: Some(0.0),
+                    relay_wait_seconds_p90: Some(0.5),
+                    relay_wait_seconds_p99: Some(12.0),
                     ..DataflowStatistics::default()
                 })
                 .with_branches(vec![DataflowBranchStatistics {
@@ -14760,6 +14818,47 @@ mod tests {
             base.topology_key() == changed.topology_key(),
             "runtime statistics and active branches must not force topology rerendering"
         );
+    }
+
+    #[test]
+    fn a_relay_says_who_waits_for_it_and_how_long_senders_waited() {
+        let hover = |statistics: DataflowStatistics| {
+            let graph = GraphView::from_dataflow_graph(DataflowGraph {
+                domain: "waits_demo".to_string(),
+                statistics: DataflowStatistics::default(),
+                nodes: vec![relay("relay:orders", "orders", None).with_statistics(statistics)],
+                edges: Vec::new(),
+            });
+            graph.relays[0].title()
+        };
+
+        let stuck = DataflowStatistics {
+            relay_buffer_capacity: Some(1),
+            relay_buffer_len_p50: Some(1.0),
+            relay_buffer_len_p90: Some(1.0),
+            relay_buffer_len_p99: Some(1.0),
+            relay_waiting_senders: Some(1),
+            relay_wait_seconds_p50: Some(0.0),
+            relay_wait_seconds_p90: Some(0.25),
+            relay_wait_seconds_p99: Some(12.0),
+            ..DataflowStatistics::default()
+        };
+        let lines = [
+            "buffer p50 1/1; p90 1/1; p99 1/1",
+            "1 sender waits; waited p50 0 s; p90 0.25 s; p99 12 s",
+        ];
+        assert_eq!(hover(stuck), lines.join("\n"));
+        let sent_nothing = DataflowStatistics {
+            relay_waiting_senders: Some(0),
+            ..DataflowStatistics::default()
+        };
+        assert_eq!(hover(sent_nothing), "no sender waits");
+        let two_wait = DataflowStatistics {
+            relay_waiting_senders: Some(2),
+            ..DataflowStatistics::default()
+        };
+        assert_eq!(hover(two_wait), "2 senders wait");
+        assert_eq!(hover(DataflowStatistics::default()), "");
     }
 
     #[test]

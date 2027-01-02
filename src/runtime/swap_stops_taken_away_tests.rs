@@ -36,8 +36,8 @@ use crate::{
         test_fixtures::{
             SilentOwner, inherited_tenant_key,
             node_worker_stack::on_a_node_worker_stack,
-            running_domain::{node_running, relay_services, swap_running_domain, tenant_window},
-            scheduled_domains::scheduled_repartitioning,
+            running_domain::{node_running, relay_services, swap_running_domain},
+            scheduled_domains::{scheduled_repartitioning, tenant_window},
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},

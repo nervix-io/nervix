@@ -23,7 +23,7 @@ A cluster without a license runs under the free policy, which is built into Nerv
 
 A license enables optional capabilities. `DESCRIBE LICENSE` lists every capability the running
 Nervix knows, each `enabled`, `disabled`, or `permitted until` the end of a removal grace period.
-There are six today:
+There are eight today:
 
 - `storage.encryption` permits Nervix to protect the state it stores. No storage feature reads it
   yet, so today it changes only what `DESCRIBE LICENSE` shows. A license that enables it permits it
@@ -34,6 +34,14 @@ There are six today:
   are add-ons to `storage.encryption`, and a license grants each one on its own, so a plan can
   include Vault without Azure Key Vault. The node's own local keys need no add-on. No storage
   feature reads them yet either, and without a license they are disabled.
+- `audit.log` permits Nervix to collect audit events and read retained audit history directly. No
+  audit feature reads it yet, so today it changes only what `DESCRIBE LICENSE` shows; without a
+  license or when omitted it is disabled.
+- `audit.log.streaming` permits Nervix to send copies of audit events to external destinations
+  beside `audit.log`. Sending copies requires both `audit.log` and `audit.log.streaming` at once:
+  `audit.log.streaming` on its own authorizes no export, and withdrawing `audit.log.streaming`
+  alone leaves collection and direct history reads permitted. No audit feature reads it yet either,
+  and without a license or when omitted it is disabled.
 - `licensing.dummy` changes nothing: a license that enables it shows that the cluster received and
   verified a decision from the licensing service.
 
@@ -44,14 +52,18 @@ provider that protects the [metadata secret](storage-keys.md#the-metadata-author
 counts once however many of these it serves. The cluster judges such a use from one committed
 licensing policy, with no call to the licensing service: it is permitted while all of them are, and
 only until the earliest end of a removal grace among them. A grant permits a provider's use; it
-supplies no key.
+supplies no key. Audit logging follows the same rule from one committed policy cut: collection and
+direct history reads need `audit.log` alone, while external streaming needs both `audit.log` and
+`audit.log.streaming` and ends at the earliest effective deadline among them.
 
-When a later decision takes `storage.encryption` or one of the four providers away, because the
-plan changed or the license ended, was suspended, revoked, transferred or released, the cluster
-keeps that capability permitted for the capability removal grace the license states. The grace
-starts when the cluster receives that decision, and `DESCRIBE LICENSE` shows, for example,
-`capability storage.encryption.vault: permitted until` its end on every node. Each capability keeps
-its own grace: taking one provider away changes no other, and a later decision that takes another
+When a later decision takes `storage.encryption`, one of the four external key providers,
+`audit.log` or `audit.log.streaming` away, because the plan changed or the license ended, was
+suspended, revoked, transferred or released, the cluster keeps that capability permitted for the
+capability removal grace the license states. The grace starts when the cluster receives that
+decision, and `DESCRIBE LICENSE` shows, for example,
+`capability storage.encryption.vault: permitted until` or
+`capability audit.log.streaming: permitted until` its end on every node. Each capability keeps
+its own grace: taking one away changes no other, and a later decision that takes another
 capability away starts that capability's grace without moving one already running. A refresh, a
 restart or a leader change never moves an end; only the licensing service can extend it. A decision
 that enables the capability again ends its grace at once, and a grace of zero takes the capability

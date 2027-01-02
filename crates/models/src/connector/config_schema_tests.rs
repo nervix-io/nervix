@@ -1648,6 +1648,16 @@ fn bolero_schema_checked_client_entries_round_trip() {
                             "a declared required key group set names at least two groups",
                         ));
                 selected_group = Some(groups[index]);
+                // A key that belongs to both rules is written exactly when its group is, so the
+                // chosen group settles the exclusion.
+                if let Some(keys) = schema.mutually_exclusive_keys() {
+                    let grouped = |key: &str| groups.iter().any(|group| group.contains(&key));
+                    if let Some(key) = keys.iter().find(|key| groups[index].contains(key)) {
+                        selected_exclusive = Some(*key);
+                    } else if selected_exclusive.is_some_and(grouped) {
+                        selected_exclusive = None;
+                    }
+                }
             }
             let mut selected_use = None;
             if let Some(uses) = schema.single_use() {

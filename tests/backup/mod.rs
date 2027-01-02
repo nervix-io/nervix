@@ -882,6 +882,49 @@ fn then_described_backup_has_state_sections(
     assert_eq!(actual, expected, "the described backup: {description}");
 }
 
+#[then(
+    expr = "the described backup holds {int} {string} entries of {string} across all partitions"
+)]
+fn then_described_backup_counts_partitioned_entries(
+    world: &mut ScenarioWorld,
+    expected: u64,
+    kind: String,
+    entity: String,
+) {
+    let count_field = match kind.as_str() {
+        "branch_lifecycle" => "branches",
+        "materialized_relay" => "record_count",
+        _ => panic!("no entry count for backup state kind {kind}"),
+    };
+    let description = described_backup(world);
+    let domains = description["domains"]
+        .as_array()
+        .assured("the archive lists its domains");
+    let mut actual = 0_u64;
+    for domain in domains {
+        let states = domain["runtime_state"]
+            .as_array()
+            .assured("the domain lists its state");
+        for state in states {
+            if state["kind"].as_str() != Some(kind.as_str())
+                || state["entity"].as_str() != Some(entity.as_str())
+            {
+                continue;
+            }
+            let entries = state[count_field]
+                .as_u64()
+                .assured("the state reports its entry count");
+            actual = actual
+                .checked_add(entries)
+                .assured("the archive entry count fits");
+        }
+    }
+    assert_eq!(
+        actual, expected,
+        "backup {kind} entries for {entity}: {description}"
+    );
+}
+
 #[then(expr = "the described backup records Kafka domain offset {int} for ingestor {string}")]
 fn then_described_backup_records_kafka_domain_offset(
     world: &mut ScenarioWorld,

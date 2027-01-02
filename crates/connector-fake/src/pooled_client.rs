@@ -84,6 +84,7 @@ impl ConnectorDeclarations for FakePooledClient {
 impl PooledClient for FakePooledClient {
     const CONNECTOR: ConnectorKind = ConnectorKind::Postgres;
 
+    type Bounds = ClientPoolBounds;
     type OpenError = FakePooledClientError;
 
     async fn open(
@@ -111,6 +112,7 @@ impl ConnectorDeclarations for OtherFakePooledClient {
 impl PooledClient for OtherFakePooledClient {
     const CONNECTOR: ConnectorKind = ConnectorKind::MySql;
 
+    type Bounds = ClientPoolBounds;
     type OpenError = FakePooledClientError;
 
     async fn open(

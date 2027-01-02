@@ -979,6 +979,30 @@ timeout_seconds = 45
 witnesses = 4
 
 [[proof]]
+assumptions = "a duration's fraction stays below one second, which its constructor guarantees"
+bound = "every u64 token number, every refused token or none, and every Duration until the token expires or none once it has expired"
+harness = "sign_in::renewal::kani_proofs::a_token_serves_exactly_while_it_outlasts_the_margin_and_is_not_refused"
+id = "bigquery-sign-in-token-serves"
+invariant = "a request uses the client's token exactly when BigQuery has not refused that token and Google accepts it for more than 225 seconds"
+package = "nervix-connector-bigquery"
+solver = "cadical"
+source = "crates/connectors/bigquery/src/sign_in/renewal/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "the body holds at most its bound and its allocation, which every chunk it took leaves so, and neither an allocation nor a slice passes isize::MAX bytes"
+bound = "every usize bound, every size of the body, its allocation and the next chunk that can exist"
+harness = "bounded_body::kani_proofs::a_body_takes_exactly_the_chunks_that_fit_and_never_grows_past_its_bound"
+id = "bounded-body-room"
+invariant = "a body takes a chunk exactly when it stays within its bound with it, and grows to twice its allocation or to what it needs, never past the bound"
+package = "nervix-connector"
+solver = "cadical"
+source = "crates/connector/src/bounded_body/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
 assumptions = "the caller measures the UTF-8 byte length of an explicitly supplied string"
 bound = "every addressable string byte length"
 harness = "kani_proofs::only_nonempty_ids_through_the_exact_byte_limit_are_admitted"
@@ -1061,6 +1085,30 @@ solver = "cadical"
 source = "crates/models/src/run_admission.rs"
 timeout_seconds = 30
 witnesses = 4
+
+[[proof]]
+assumptions = "committed transition timestamps and committed licensing time lie in Timestamp, whose Ord is isomorphic to signed 64-bit Unix nanoseconds (i64); the proof instantiates the generic production effective_capability_grace over i64"
+bound = "every signed 64-bit Unix nanosecond i64 for transition start, deadline, current committed licensing time, optional ephemeral expiry, and both stop-gate boolean states"
+harness = "licensing::kani_proofs::effective_capability_grace_respects_stop_ephemeral_and_exact_deadline_boundaries"
+id = "licensing-capability-grace-boundaries"
+invariant = "a capability removal transition keeps its capability permitted if and only if the stop gate is open, committed licensing time is at or after transition start, and committed licensing time is strictly before the earlier of the transition deadline and any ephemeral expiry"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/licensing.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "both audit.log and audit.log.streaming verdicts come from one committed policy cut and carry Timestamp deadlines whose Ord is isomorphic to signed 64-bit Unix nanoseconds (i64); the proof instantiates the generic production AuditLogUse::verdict and CapabilityVerdict::and over i64"
+bound = "every pair of Enabled, Disabled, or full-width i64 PermittedUntil verdicts for audit.log and audit.log.streaming across both AuditLogUse::Collection and AuditLogUse::Streaming"
+harness = "licensing::kani_proofs::audit_log_verdict_enforces_streaming_conjunction_and_earliest_deadline"
+id = "licensing-audit-log-verdict"
+invariant = "AuditLogUse::Collection equals audit.log alone, while AuditLogUse::Streaming is Disabled whenever either capability is Disabled (including when audit.log.streaming is Enabled alone) and otherwise uses the exact earliest effective deadline"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/licensing.rs"
+timeout_seconds = 45
+witnesses = 5
 
 [[proof]]
 assumptions = "rows are in the table only once Snowflake may have taken a request for them, which the emitter notes before it sends one; Snowflake documents that it does not run a statement again under a request ID under which it succeeded, so a repeat gets the first outcome; an earlier request of the write has ended when the next one runs, since the emitter manual names a request overtaken by its repeat as a way to store a row twice"

@@ -45,6 +45,7 @@ mod live_cut;
 mod live_cut_tests;
 mod materialized_sections;
 mod native_metadata_sections;
+mod partition_copies;
 pub(in crate::application) mod restore_storage;
 pub(in crate::application) mod retained;
 mod staging_room;
@@ -74,8 +75,8 @@ use nervix_models::{
     ArchiveDigest, Backup, BackupArchiveSummary, BackupCapture, BackupCut, BackupDomainSummary,
     BackupQuiesceCounters, BackupResources, BackupScope, ClusterNodeName,
     CommandExecutionReference, CoordinationIdentity, DomainName, DomainStatus, IngestorName,
-    ModelKind, NodeRef, PLEXUS_LANGUAGE_VERSION, ResourceId, ResourceName, ScheduledDomain,
-    Timestamp,
+    ModelKind, ModelName, NodeRef, NodeUnitRef, PLEXUS_LANGUAGE_VERSION, ResourceId, ResourceName,
+    ScheduledDomain, Timestamp,
 };
 use thiserror::Error;
 use tracing::{debug, info};
@@ -83,7 +84,7 @@ use tracing::{debug, info};
 use self::{
     assembly::{PlannedContent, PlannedScope, PlannedSection, plan_sections},
     captured_sections::PlacedSection,
-    cut_progress::{CaptureContext, CompletedPhases, CutPhase, CutProgress},
+    cut_progress::{CaptureContext, CheckpointWaits, CompletedPhases, CutPhase, CutProgress},
     cut_reach::{CutReach, RequiredNode},
     cut_wait::CutWait,
     interconnect::{
@@ -168,6 +169,11 @@ pub(in crate::application) enum BackupError {
     MissingRequestDigest,
     #[error("the backup could not be given an identity its nodes keep their captures under")]
     Coordination,
+    #[error("copies of archived state for '{entity}' in domain '{domain}' have equal authority")]
+    AmbiguousPartitionCopy {
+        domain: DomainName,
+        entity: ModelName,
+    },
     #[error(
         "timed out waiting to capture domain '{domain}': phase={phase}, elapsed={elapsed:?}, \
          phase_elapsed={phase_elapsed:?}, completed={completed}"
@@ -178,6 +184,14 @@ pub(in crate::application) enum BackupError {
         elapsed: Duration,
         phase_elapsed: Duration,
         completed: CompletedPhases,
+    },
+    #[error(
+        "the checkpoint of {} '{}'{} on node '{node}' did not answer",
+        .member.node.kind.as_str(), .member.node.identifier.as_str(), .member.unit.label_suffix()
+    )]
+    CheckpointUnanswered {
+        node: ClusterNodeName,
+        member: NodeUnitRef,
     },
     #[error("failed to capture domain '{domain}': {reason}")]
     CaptureDomain { domain: DomainName, reason: String },
@@ -301,10 +315,10 @@ enum SectionSource {
 }
 
 /// What holds a domain still while its owners capture it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaptureHold {
+#[derive(Clone, Copy)]
+enum CaptureHold<'a> {
     /// The cut's lease and pause: each owner forces its publications and closes the capture fence.
-    Quiesced,
+    Quiesced(&'a CheckpointWaits),
     /// The cut's lease over a stopped domain: each owner reads its stored checkpoints.
     Stopped,
     /// Nothing: each owner reads its latest published checkpoints. The cut finds a change that
@@ -312,11 +326,11 @@ enum CaptureHold {
     Live,
 }
 
-impl CaptureHold {
+impl CaptureHold<'_> {
     /// Whether the owners capture a quiesced cut.
     fn is_quiesced(self) -> bool {
         match self {
-            Self::Quiesced => true,
+            Self::Quiesced(_) => true,
             Self::Stopped | Self::Live => false,
         }
     }
@@ -593,7 +607,15 @@ impl SessionServiceImpl {
             } else {
                 self.release_other_nodes(pass).await;
             }
-            sections.extend(gathered?);
+            let mut gathered = gathered?;
+            if matches!(captured.cut, BackupCut::Quiesced { .. })
+                && let Some(scheduled) = captured.capture.schedule.domain(domain)
+            {
+                gathered =
+                    partition_copies::keep_one_copy(self, scheduled, &mut archive_volume, gathered)
+                        .await?;
+            }
+            sections.extend(gathered);
             captures.push(domain_capture(&captured.capture, domain, captured.cut)?);
         }
         let entries = sections
@@ -1027,6 +1049,7 @@ impl SessionServiceImpl {
             )
             .await
             .map_err(|error| progress.drain_failure(error))?;
+            let checkpoint_waits = CheckpointWaits::default();
             let cut_result = nervix_primitives::declare_timer!(
                 deadline,
                 "Bounds the wait by the operation's deadline",
@@ -1060,7 +1083,7 @@ impl SessionServiceImpl {
                         .capture_owner_state(
                             domain,
                             &capture,
-                            CaptureHold::Quiesced,
+                            CaptureHold::Quiesced(&checkpoint_waits),
                             deadline,
                             pass,
                         )
@@ -1092,7 +1115,7 @@ impl SessionServiceImpl {
                 })
             )
             .await
-            .map_err(|_| Report::new(progress.timeout()));
+            .map_err(|_| checkpoint_waits.timeout(&progress));
             let resumed = self
                 .resume_domain_after_alter(domain, Some(&mutation))
                 .await
@@ -1258,7 +1281,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         capture: &ConfigurationCapture,
-        hold: CaptureHold,
+        hold: CaptureHold<'_>,
         deadline: nervix_primitives::time::Instant,
         pass: &mut CapturePass,
     ) -> OwnerCaptures {
@@ -1304,9 +1327,21 @@ impl SessionServiceImpl {
                     quiesced,
                     purpose,
                 };
-                let captured = if node == self.inner.consensus.local_node_id() {
-                    self.handle_backup_capture_request(node, capture_request)
-                        .await
+                let answer = if node == self.inner.consensus.local_node_id() {
+                    let answer = self
+                        .handle_backup_capture_request(node, capture_request, |member| {
+                            if let CaptureHold::Quiesced(waits) = hold {
+                                waits.update(node, member.cloned());
+                            }
+                        })
+                        .await;
+                    if let CaptureHold::Quiesced(waits) = hold {
+                        waits.update(node, None);
+                    }
+                    answer.change_context_lazy(|| failed("owner capture failed"))?
+                } else if let CaptureHold::Quiesced(waits) = hold {
+                    self.watch_backup_capture(node, capture_request, waits)
+                        .await?
                 } else {
                     self.inner
                         .interconnect
@@ -1317,8 +1352,8 @@ impl SessionServiceImpl {
                         )
                         .await
                         .change_context_lazy(|| failed("capture request failed"))?
+                        .change_context_lazy(|| failed("owner capture failed"))?
                 };
-                let answer = captured.change_context_lazy(|| failed("owner capture failed"))?;
                 if answer == DomainStateCapture::NoRoomNow {
                     progress.log_failed();
                     return Err(Report::new(BackupError::StagingRoomShort {

@@ -163,6 +163,7 @@ fn generated_committed_transitions(arbitrary: &mut Arbitrary<'_>) -> CommittedLi
     let mut committed = CommittedLicenseTransitions::default();
     for transition in generated_transitions(arbitrary) {
         if arbitrary.entropy().flag() {
+            committed.insert_pending(transition.clone(), None);
             committed = CommittedLicenseTransitions::acknowledge(
                 Some(committed),
                 &[transition],

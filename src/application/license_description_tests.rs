@@ -850,6 +850,8 @@ fn every_external_key_provider_reports_its_own_grant_in_catalog_order() {
             "storage.encryption.aws_kms",
             "storage.encryption.google_kms",
             "storage.encryption.azure_key_vault",
+            "audit.log",
+            "audit.log.streaming",
         ]
     );
     for (provider, state) in [
@@ -994,6 +996,127 @@ fn each_released_provider_keeps_its_own_deadline_and_a_use_ends_with_the_earlies
     let at_later = policy_of(&at_licensing_time(&released, later));
     assert_eq!(
         at_later.storage_encryption(vault_only),
+        CapabilityVerdict::Disabled
+    );
+    assert_eq!(at_later.active_transition_count(), 0);
+}
+
+#[test]
+fn audit_log_capabilities_report_listed_grants_deadlines_and_effective_verdicts_from_one_cut() {
+    use crate::licensing::AuditLogUse;
+
+    // Listed vs effective permission: audit.log.streaming enabled alone reports as enabled in
+    // DESCRIBE LICENSE while effective Streaming remains Disabled.
+    let (streaming_only_state, _) = activated_with(|decision| {
+        decision.conditions.usage.capabilities.insert(
+            CapabilityName::AuditLogStreaming.as_str().to_owned(),
+            nervix_licensing_protocol::conditions::ConditionValue::Known(
+                nervix_licensing_protocol::conditions::Capability::Enabled,
+            ),
+        );
+    });
+    let streaming_only_policy = policy_of(&streaming_only_state);
+    let streaming_only_caps = capabilities_batch(&streaming_only_policy);
+    assert_eq!(
+        capability_row(&streaming_only_caps, CapabilityName::AuditLog),
+        ("disabled".to_owned(), None)
+    );
+    assert_eq!(
+        capability_row(&streaming_only_caps, CapabilityName::AuditLogStreaming),
+        ("enabled".to_owned(), None)
+    );
+    assert_eq!(
+        streaming_only_policy.audit_log(AuditLogUse::Collection),
+        CapabilityVerdict::Disabled
+    );
+    assert_eq!(
+        streaming_only_policy.audit_log(AuditLogUse::Streaming),
+        CapabilityVerdict::Disabled
+    );
+
+    // Independent deadlines across release: audit.log.streaming has an earlier removal deadline
+    // while audit.log receives the later release deadline.
+    let (state, _) = activated();
+    let release = test_fixture::capability_transition(TransitionTrigger::Release {
+        request_id: test_fixture::id(19),
+    });
+    let removed = |names: &[CapabilityName]| {
+        nervix_licensing_protocol::documents::AffectedConditions::Capabilities(
+            names
+                .iter()
+                .map(
+                    |name| nervix_licensing_protocol::documents::AffectedCapability {
+                        condition: name.as_str().to_owned(),
+                    },
+                )
+                .collect(),
+        )
+    };
+    let at_release = nervix_licensing_protocol::documents::Transition {
+        affected: removed(&[CapabilityName::AuditLog]),
+        ..release.clone()
+    };
+    let earlier_streaming = nervix_licensing_protocol::documents::Transition {
+        transition_id: test_fixture::id(93),
+        deadline: test_fixture::at(40),
+        affected: removed(&[CapabilityName::AuditLogStreaming]),
+        ..release
+    };
+    let later = signed(at_release.deadline);
+    let earlier = signed(earlier_streaming.deadline);
+    assert!(earlier < later);
+
+    let released = released(&state, &[at_release, earlier_streaming]);
+    let policy = policy_of(&released);
+    let capabilities = capabilities_batch(&policy);
+    assert_eq!(
+        capability_row(&capabilities, CapabilityName::AuditLog),
+        ("permitted".to_owned(), Some(later))
+    );
+    assert_eq!(
+        capability_row(&capabilities, CapabilityName::AuditLogStreaming),
+        ("permitted".to_owned(), Some(earlier))
+    );
+    assert_eq!(
+        policy.audit_log(AuditLogUse::Collection),
+        CapabilityVerdict::PermittedUntil { deadline: later }
+    );
+    assert_eq!(
+        policy.audit_log(AuditLogUse::Streaming),
+        CapabilityVerdict::PermittedUntil { deadline: earlier }
+    );
+
+    let just_before = |deadline: Timestamp| {
+        deadline
+            .checked_sub(std::time::Duration::from_nanos(1))
+            .assured("fixture deadline is after epoch")
+    };
+    let before_earlier = policy_of(&at_licensing_time(&released, just_before(earlier)));
+    assert_eq!(
+        before_earlier.audit_log(AuditLogUse::Streaming),
+        CapabilityVerdict::PermittedUntil { deadline: earlier }
+    );
+    let at_earlier = policy_of(&at_licensing_time(&released, earlier));
+    assert_eq!(
+        at_earlier.audit_log(AuditLogUse::Streaming),
+        CapabilityVerdict::Disabled,
+        "streaming ends at the exact instant of its deadline"
+    );
+    assert_eq!(
+        at_earlier.audit_log(AuditLogUse::Collection),
+        CapabilityVerdict::PermittedUntil { deadline: later },
+        "collection stays permitted until its own later deadline"
+    );
+    assert_eq!(
+        capability_row(
+            &capabilities_batch(&at_earlier),
+            CapabilityName::AuditLogStreaming
+        ),
+        ("disabled".to_owned(), None)
+    );
+    let at_later = policy_of(&at_licensing_time(&released, later));
+    assert_eq!(
+        at_later.audit_log(AuditLogUse::Collection),
         CapabilityVerdict::Disabled
     );
     assert_eq!(at_later.active_transition_count(), 0);

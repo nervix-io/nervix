@@ -36,14 +36,30 @@ impl ScenarioWorld {
     /// Starts the scenario's one real-process cluster. Beside `options`, which every member takes,
     /// each member takes the settings and tags the scenario named for it.
     async fn start_process_cluster(&mut self, node_count: usize, options: &[ServerProcessOption]) {
+        self.start_process_cluster_on(node_count, options, BTreeMap::new())
+            .await;
+    }
+
+    /// As [`Self::start_process_cluster`], with every member on a machine of its own: `machines`
+    /// holds what the machine of each member, by the member's name, makes that member start with.
+    pub(super) async fn start_process_cluster_on(
+        &mut self,
+        node_count: usize,
+        options: &[ServerProcessOption],
+        machines: BTreeMap<String, Vec<ServerProcessOption>>,
+    ) {
         assert!(
             self.server_process_cluster.is_none(),
             "a scenario starts at most one real-process cluster"
         );
         initialize_scenario_identity(self);
+        let mut member_options = self.named_member_options();
+        for (node_id, machine) in machines {
+            member_options.entry(node_id).or_default().extend(machine);
+        }
         let start = ProcessClusterStart {
             options: options.to_vec(),
-            member_options: self.named_member_options(),
+            member_options,
             bootstrap_held: self.server_process_held_ports.take(),
         };
         let started = ServerProcessCluster::start_members_with(node_count, start).await;
@@ -417,6 +433,26 @@ async fn when_plexus_commands_are_executed_on_server_process_cluster(
             .unwrap_or_else(|error| panic!("real-process cluster rejected {statement:?}: {error}"));
         world.last_command_output = Some(output);
     }
+}
+
+/// Runs commands the cluster refuses, and requires the refusal to say `expected`.
+#[when(expr = "these Plexus commands fail on the server process cluster with {string}")]
+async fn when_plexus_commands_fail_on_server_process_cluster(
+    world: &mut ScenarioWorld,
+    expected: String,
+    #[step] step: &Step,
+) {
+    let expected = expand_placeholders(world, &expected);
+    let commands = expand_placeholders(world, docstring(step));
+    let refused = world
+        .process_cluster()
+        .run_commands(&world.domain, &commands)
+        .await
+        .expect_err("the real-process cluster should refuse these commands");
+    assert!(
+        refused.to_string().contains(&expected),
+        "the refusal should contain {expected:?}: {refused}"
+    );
 }
 
 /// Connects a named Rust client to one member, whose session serves every producer the client

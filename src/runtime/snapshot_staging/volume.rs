@@ -26,7 +26,7 @@ use arch_into::ArchInto as _;
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, DataKind, Reservation};
+use nervix_execution::{Cancellation, ChargedBytes, DataKind, Executor, Reservation};
 use nervix_primitives::sync::Arc;
 use nervix_staging_room::HeldRoom;
 
@@ -308,6 +308,50 @@ impl StagedVolumeWriter {
     ) -> Result<VolumePart, Report<SnapshotStagingError>> {
         self.extend(bytes).await?;
         Ok(self.close_part())
+    }
+
+    /// Reads a completed part without opening another file or changing the write position.
+    pub(crate) async fn read_part(
+        &mut self,
+        part: VolumePart,
+        executor: &Executor,
+    ) -> Result<ChargedBytes, Report<SnapshotStagingError>> {
+        let end = part.position.checked_add(part.length);
+        if !end.is_some_and(|end| end <= self.written) {
+            return Err(Report::new(SnapshotStagingError::Unaddressable));
+        }
+        let length =
+            usize::try_from(part.length).change_context(SnapshotStagingError::Unaddressable)?;
+        let kind = executor.working_data_kind(DataKind::Source);
+        let charge = executor
+            .reserve(kind, part.length)
+            .await
+            .change_context(SnapshotStagingError::Admission)?;
+        let open = std::mem::take(&mut self.part);
+        self.run(
+            executor.charge_nothing(kind),
+            open,
+            move |output, _, files, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                let VolumeOutput::File(file) = output else {
+                    return Err(Report::new(SnapshotStagingError::Execution));
+                };
+                let mut bytes = vec![0_u8; length];
+                files
+                    .attempt(NodeFile::StagedArtifact, Op::Read, || {
+                        file.staged
+                            .file
+                            .as_file()
+                            .read_exact_at(&mut bytes, part.position)
+                    })
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Read)?;
+                Ok(ChargedBytes::from_owned(bytes, charge))
+            },
+        )
+        .await
     }
 
     /// Encodes the rest of a part, of at most `maximum` bytes, in one admitted storage job, and

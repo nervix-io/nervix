@@ -2147,6 +2147,7 @@ impl Application {
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
         service.register_domain_memory_handlers()?;
+        service.register_relay_waits_handler()?;
 
         let describe_lookup_service = service.clone();
         interconnect

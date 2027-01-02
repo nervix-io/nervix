@@ -46,7 +46,7 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 | Reingestor | What `COLLECT FOR` gathers from each input relay, all branches together | Its `MAX BATCH SIZE` |
 | | What each route gathers for a branch: once for each input relay, and once more where their rows meet | The route's `MAX BATCH SIZE` |
 | Processor | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
-| | The input of each branch that waits for [`REQUIRED WAIT`](processors.md#materialized-relay-state) state | Nothing |
+| | The input of each branch that waits for [`REQUIRED WAIT`](processors.md#materialized-relay-state) state | One batch: `COLLECT FOR`'s `MAX BATCH SIZE` when present, otherwise the largest `MAX BATCH SIZE` written to the input relays |
 | | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | Generator | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | Deduplicator | The keys each branch remembers | Nothing |
@@ -74,8 +74,9 @@ Four of these in more detail:
 - The rows of a reorderer wait for their turn in the route's buffer. They leave in order after
   `MAX TIME` or when the route flushes, whichever comes first, so the route's `MAX BATCH SIZE` limits
   them.
-- A processor reads on while a branch waits for state, so its waiting input can grow. An emitter or a
-  reingestor stops reading instead.
+- Once a processor branch parks a batch for `REQUIRED WAIT`, it stops reading further input for that
+  branch until its state arrives, so each branch holds at most one waiting batch. An emitter or a
+  reingestor stops reading for the whole graph node instead, holding one batch across all branches.
 - An emitter keeps rows for its error arms only when an arm reads more than `error` and the records it
   sends do not hold those rows already. That is so when it constructs its records, or reads
   materialized state.
@@ -460,7 +461,9 @@ buffers and servers are missing. Drop `orders_in`, and the domain is exact again
 The owner determines how many copies of a buffer the graph can have. A Pulsar topic-partition
 consumer has its own receive queue. Two consumers can each have a queue, even if they feed the
 same graph node. A [database client pool](database-client-pools.md) belongs to a named client
-on one server. Several emitters using that client borrow from the same pool. A frame size limit
+on one server. Several emitters using that client borrow from the same pool. The emitters of a
+BigQuery client that [signs in as a service account](emitters.md#signing-in-to-bigquery) share its
+sign-in in the same way, and a report counts that as one client pool too. A frame size limit
 applies to each frame, and a pool connection limit applies to the connections in the pool.
 MongoDB applies its pool ceiling separately to each database server. The live count of those
 internal pools is unavailable. The connector's own `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` output

@@ -1,0 +1,120 @@
+# The overlay of the bigquery-renewal scenario, beside compose.bigquery.yaml, which runs the local
+# BigQuery service.
+#
+# Google's own host names lead to two containers of the run. google-identity.py is the metadata server
+# of every node's machine and the IAM service. The front presents BigQuery's two public names, asks
+# google-identity.py about the token of every request, and passes what it admits on to the local
+# service. Nothing in the product is told about them: the names come from the network's DNS, and the
+# nodes trust the run's authority as their machine's trust store.
+#
+# CHAOS_GOOGLE_DIR holds the secret mark of the run's tokens and the control files. The runner removes
+# it and the fixture's keys when the run ends.
+x-run-labels: &run-labels
+  io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+
+# Both containers write one line for every request.
+x-ledger-logging: &ledger-logging
+  driver: local
+  options:
+    max-file: "2"
+    max-size: 32m
+
+x-google-machine: &google-machine
+  environment:
+    SSL_CERT_FILE: /opt/chaos/google-ca.pem
+  volumes:
+    - ${CHAOS_BIGQUERY_TLS_DIR:?issue the BigQuery fixture certificate first}/ca.pem:/opt/chaos/google-ca.pem:ro
+
+services:
+  nervix-1:
+    <<: *google-machine
+
+  nervix-2:
+    <<: *google-machine
+
+  nervix-3:
+    <<: *google-machine
+
+  google-identity:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - bigquery-renewal
+    hostname: google-identity
+    restart: "no"
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/google-identity.py
+      - --certificate
+      - /opt/chaos/tls/google.pem
+      - --key
+      - /opt/chaos/tls/google-key.pem
+      - --account
+      - writer@nervix-test.iam.gserviceaccount.com
+      - --mark
+      - /opt/chaos/google/mark
+      - --control
+      - /opt/chaos/google/control
+      # A metadata server gives its token out again while more than 300 s of it are left, so a machine
+      # gets a new one every half minute. Nervix renews the account's token once less than 225 s of it
+      # are left, which is every fifteen seconds here.
+      - --machine-token-seconds
+      - "330"
+      - --account-token-seconds
+      - "240"
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: destination
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/google-identity.py:/opt/chaos/google-identity.py:ro
+      - ${CHAOS_BIGQUERY_TLS_DIR:?issue the BigQuery fixture certificate first}/google.pem:/opt/chaos/tls/google.pem:ro
+      - ${CHAOS_BIGQUERY_TLS_DIR:?issue the BigQuery fixture certificate first}/google-key.pem:/opt/chaos/tls/google-key.pem:ro
+      - ${CHAOS_GOOGLE_DIR:?CHAOS_GOOGLE_DIR is required}:/opt/chaos/google:ro
+    logging: *ledger-logging
+    networks:
+      chaos:
+        aliases:
+          - metadata.google.internal
+          - iamcredentials.googleapis.com
+
+  # Creates and reads the tables. It speaks to the local service itself, past the front.
+  bigquery-tables:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - bigquery-renewal
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/bigquery-tables.py
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: observer
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/bigquery-tables.py:/opt/chaos/bigquery-tables.py:ro
+    networks:
+      - bigquery-private
+
+  google-bigquery:
+    image: ${CHAOS_BIGQUERY_PROXY_IMAGE:?load the BigQuery image pins first}
+    profiles:
+      - bigquery-renewal
+    hostname: google-bigquery
+    restart: "no"
+    # nginx looks both names up as it starts.
+    depends_on:
+      - bigquery-emulator
+      - google-identity
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: destination
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/fixtures/bigquery-google-names.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${CHAOS_BIGQUERY_TLS_DIR:?issue the BigQuery fixture certificate first}/google.pem:/etc/nginx/certs/google.pem:ro
+      - ${CHAOS_BIGQUERY_TLS_DIR:?issue the BigQuery fixture certificate first}/google-key.pem:/etc/nginx/certs/google-key.pem:ro
+    logging: *ledger-logging
+    networks:
+      bigquery-private:
+      chaos:
+        aliases:
+          - bigquery.googleapis.com
+          - bigquerystorage.googleapis.com
