@@ -40,6 +40,7 @@ use tonic::{
     Request, Response, Status, Streaming,
     body::Body,
     codec::{Codec, EncodeBuf, Encoder},
+    metadata::AsciiMetadataValue,
     server::{Grpc, StreamingService},
 };
 
@@ -85,6 +86,9 @@ pub struct RestStep {
 }
 
 pub enum WriteReply {
+    /// The peer takes the append and never opens its side of the stream, so the client has sent
+    /// rows on a stream it is still waiting for.
+    NeverOpens,
     Message(AppendRowsResponse),
     Failure(Status),
     DisconnectBeforeAcceptance,
@@ -349,7 +353,14 @@ impl StreamingService<AppendRowsRequest> for Append {
         let script = self.script.clone();
         let disconnect = self.disconnect.clone();
         Box::pin(async move {
-            let replies = try_unfold(request.into_inner(), move |mut incoming| {
+            let mut incoming = request.into_inner();
+            if script.holds_the_next_stream().await
+                && let Some(message) = incoming.message().await?
+            {
+                script.take_append(message, authorization.as_ref()).await?;
+                return pending().await;
+            }
+            let replies = try_unfold(incoming, move |mut incoming| {
                 let script = script.clone();
                 let disconnect = disconnect.clone();
                 let authorization = authorization.clone();
@@ -357,27 +368,13 @@ impl StreamingService<AppendRowsRequest> for Append {
                     let Some(message) = incoming.message().await? else {
                         return Ok(None);
                     };
-                    let Some(step) = script.writes.lock().await.pop_front() else {
-                        return Err(Status::failed_precondition("unexpected BigQuery append"));
-                    };
-                    let authorization =
-                        authorization.as_ref().and_then(|value| value.to_str().ok());
-                    if step.authorization != authorization || step.request != message {
-                        return Err(Status::failed_precondition(
-                            "the BigQuery append did not match its script",
-                        ));
-                    }
-                    if let Some(received) = step.received {
-                        received
-                            .send(())
-                            .means_peer_left("BigQuery Storage Write script observer");
-                    }
-                    if !step.timing.released().await {
+                    let taken = script.take_append(message, authorization.as_ref()).await?;
+                    if !taken.timing.released().await {
                         return Err(Status::cancelled(
                             "the script ended before releasing the append",
                         ));
                     }
-                    let frame = step.reply.frame(disconnect).await?;
+                    let frame = taken.reply.frame(disconnect).await?;
                     Ok(frame.map(|frame| (frame, incoming)))
                 }
             });
@@ -387,9 +384,55 @@ impl StreamingService<AppendRowsRequest> for Append {
     }
 }
 
+/// An append that matched its step, and how the script answers it.
+struct TakenAppend {
+    timing: ReplyTime,
+    reply: WriteReply,
+}
+
+impl Script {
+    /// Whether the next append arrives on a stream the peer never opens.
+    async fn holds_the_next_stream(&self) -> bool {
+        let writes = self.writes.lock().await;
+        writes
+            .front()
+            .is_some_and(|step| matches!(step.reply, WriteReply::NeverOpens))
+    }
+
+    /// Matches `message` with the next step of the script and tells the step's observer that it
+    /// arrived.
+    async fn take_append(
+        &self,
+        message: AppendRowsRequest,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> Result<TakenAppend, Status> {
+        let Some(step) = self.writes.lock().await.pop_front() else {
+            return Err(Status::failed_precondition("unexpected BigQuery append"));
+        };
+        let authorization = authorization.and_then(|value| value.to_str().ok());
+        if step.authorization != authorization || step.request != message {
+            return Err(Status::failed_precondition(
+                "the BigQuery append did not match its script",
+            ));
+        }
+        if let Some(received) = step.received {
+            received
+                .send(())
+                .means_peer_left("BigQuery Storage Write script observer");
+        }
+        Ok(TakenAppend {
+            timing: step.timing,
+            reply: step.reply,
+        })
+    }
+}
+
 impl WriteReply {
     async fn frame(self, disconnect: CancellationToken) -> Result<Option<WriteFrame>, Status> {
         match self {
+            Self::NeverOpens => Err(Status::failed_precondition(
+                "the script holds a stream that is open already",
+            )),
             Self::Message(reply) => Ok(Some(WriteFrame::Message(reply))),
             Self::Failure(status) => Err(status),
             Self::DisconnectBeforeAcceptance => {

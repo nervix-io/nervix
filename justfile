@@ -5429,7 +5429,7 @@ validate-targets: fmt lint-targets validate-skill validate-client-suites validat
 validate-dns-dependencies:
     #!/usr/bin/env bash
     set -euo pipefail
-    for package in nervix-connector-http nervix-connector-prometheus nervix-connector-sentry nervix-connector-otel nervix-connector-iceberg nervix-connector-elasticsearch nervix-connector-snowflake; do
+    for package in nervix-connector-http nervix-connector-prometheus nervix-connector-sentry nervix-connector-otel nervix-connector-iceberg nervix-connector-elasticsearch nervix-connector-snowflake nervix-connector-bigquery; do
         graph="$(cargo tree --package "${package}" --edges normal --format '{p} {f}' --prefix none)"
         if ! rg -q '^reqwest v0\.13\.[0-9]+ .*hickory-dns' <<< "${graph}"; then
             echo "${package} lacks Reqwest 0.13 Hickory DNS" >&2
@@ -6617,6 +6617,12 @@ test-chaos-iceberg-commit-drop:
 # Docker.
 test-chaos-snowflake-appends:
     exec bash scripts/chaos/tests/snowflake-appends-self-test.sh
+
+# Run the bigquery-renewal option checks, the certificate and deployment that lead Google's names to
+# the run, its reading of the ledgers, its search for tokens, its verdict, and its identity services
+# and tables client against a stub service, without the other external harness checks or a container.
+test-chaos-bigquery-renewal:
+    exec bash scripts/chaos/tests/bigquery-renewal-self-test.sh
 
 # Run the paused-subscriber option checks, its record generator, its client and transcript, the proof
 # that gossip gave the frozen node up and its strict verdict without the other external harness

@@ -379,6 +379,32 @@ impl TestDependencies {
         suite.lock().await.bigquery()?.rest()
     }
 
+    /// Starts one scenario's stand-ins for Google's services in front of the suite's BigQuery
+    /// service, on a runtime worker for the reason [`Self::start_bigquery`] gives.
+    pub(crate) async fn start_google_front(
+        &self,
+        scope: &str,
+        machines: &'static [&'static str],
+    ) -> io::Result<nervix_test_environment::bigquery::google_front::GoogleFront> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other(
+                "BigQuery test container is unavailable; add 'Given BigQuery is running'",
+            )
+        })?;
+        let scope = scope.to_owned();
+        observe_off_the_runner(async move {
+            // The front has a container of its own, so its start must not hold up the scenarios
+            // that wait for the suite's environment.
+            let started = suite
+                .lock()
+                .await
+                .bigquery()?
+                .google_front(scope, machines)?;
+            started.await
+        })
+        .await
+    }
+
     pub(crate) async fn bigquery_prepare_default_stream(
         &self,
         dataset: &str,

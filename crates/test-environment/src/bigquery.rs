@@ -4,6 +4,7 @@
 //! - **Depends on.** Testcontainers, the shared fixture lifecycle and the public BigQuery APIs.
 //! - **Must not know.** Nervix connector plans, graph construction or runtime behavior.
 
+pub mod google_front;
 pub mod peer;
 
 use std::{future::Future, io, time::Duration};
@@ -222,6 +223,15 @@ impl Fixture {
     }
 
     pub async fn writer(&self) -> io::Result<BigQueryWriteClient<Channel>> {
+        let channel = self
+            .write_endpoint()?
+            .connect()
+            .await
+            .map_err(io::Error::other)?;
+        Ok(BigQueryWriteClient::new(channel))
+    }
+
+    fn write_endpoint(&self) -> io::Result<Endpoint> {
         let endpoint = Endpoint::from_shared(self.write_origin.as_str().to_owned())
             .map_err(io::Error::other)?
             .tls_config(
@@ -230,8 +240,7 @@ impl Fixture {
             .map_err(io::Error::other)?
             .connect_timeout(REQUEST_TIMEOUT)
             .timeout(REQUEST_TIMEOUT);
-        let channel = endpoint.connect().await.map_err(io::Error::other)?;
-        Ok(BigQueryWriteClient::new(channel))
+        Ok(endpoint)
     }
 
     /// The image initializes a table's default stream on lookup. Keep that operation in setup so

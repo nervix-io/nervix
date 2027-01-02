@@ -1,7 +1,8 @@
 //! Process-local observations of a host's connector interactions.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Interaction and payload families, zero registration, retained children and inspection.
+//! - **Owns.** Interaction, payload and sign-in families, zero registration, retained children and
+//!   inspection.
 //! - **Depends on.** Vocabulary identities, the existing atomic rate owner and Prometheus.
 //! - **Must not know.** Connector drivers, payload values, delivery policy or graph execution.
 
@@ -48,6 +49,7 @@ pub(crate) use payloads::{EmitterWork, EmitterWorkKind};
 mod outcomes;
 pub(crate) use outcomes::{EmitterFinishOutcome, EmitterOpenOutcome, EmitterRetryCause};
 mod events;
+mod sign_ins;
 mod status;
 pub(crate) use status::TaskFailureBinding;
 
@@ -128,6 +130,7 @@ pub(super) struct ConnectorInteractionMetrics {
     reads: IngestorReadFamilies,
     outcomes: outcomes::OutcomeFamilies,
     events: events::EventFamilies,
+    sign_ins: sign_ins::SignInFamilies,
 }
 
 impl ConnectorInteractionMetrics {
@@ -170,6 +173,7 @@ impl ConnectorInteractionMetrics {
             reads: IngestorReadFamilies::register(registry),
             outcomes: outcomes::OutcomeFamilies::register(registry),
             events: events::EventFamilies::register(registry),
+            sign_ins: sign_ins::SignInFamilies::register(registry),
         }
     }
 
@@ -216,6 +220,7 @@ impl ConnectorInteractionMetrics {
                             &values,
                             nervix_models::EmitterEntityCapabilities::of(kind).events,
                         ),
+                        sign_ins: self.sign_ins.emitter(&values),
                         publish: OperationMetrics::register(
                             self,
                             &values,
@@ -320,6 +325,7 @@ struct EmitterInteractions {
     payloads: payloads::PayloadMetrics,
     outcomes: outcomes::OutcomeMetrics,
     events: events::EventMetrics,
+    sign_ins: sign_ins::SignInMetrics,
     exposition_series: Option<ExpositionSeries>,
 }
 
@@ -425,6 +431,9 @@ impl EmitterInteractionMetrics {
             &self.series.selector,
             &mut lines,
         );
+        self.series
+            .sign_ins
+            .describe_lines(&self.series.selector, &mut lines);
         if let Some(series) = &self.series.exposition_series {
             let active = series.active.load(Ordering::Acquire);
             let max_series = series.max_series.load(Ordering::Relaxed);

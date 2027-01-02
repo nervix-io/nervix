@@ -120,6 +120,8 @@ The registered families cover the decisions listed below.
 | Elasticsearch document ID and timestamp | `nervix-connector-elasticsearch-declarations` | `elasticsearch-document-id-byte-limit`, `elasticsearch-datetime-encoding` | Every byte count, every possible signed nanosecond remainder after division by one million, and every signed 64-bit nanosecond count | [Connector Contract](./connector-contract.md) |
 | Runs of a Snowflake insert | `nervix-connector-snowflake-writes` | `snowflake-write-runs-step`, `snowflake-write-runs-end` | Full width: one more row, or the end of the rows, after every state that any number of rows can leave, with every `u64` room, every `u64` need of memory and of constants, and every `usize` place of a run | [Row write emitters](./connector-contract.md#row-write-emitters) |
 | Outcome of a Snowflake write | `nervix-connector-snowflake-writes` | `snowflake-write-settlement` | Full width: one attempt after every state that earlier attempts can leave, for every `NonZeroU64` number of rows and every `u64` number an answer can state | [Row write emitters](./connector-contract.md#row-write-emitters) |
+| Token of a BigQuery client's sign-in | `nervix-connector-bigquery` | `bigquery-sign-in-token-serves` | Full width: every `u64` token number, every refused token or none, and every `Duration` until the token expires, or none once it has | [Clients that obtain their own credential](./connector-contract.md#clients-that-obtain-their-own-credential) |
+| External answers read whole | `nervix-connector` | `bounded-body-room` | Full width: every `usize` bound, and every size of the body, of its allocation and of the next chunk that can exist | [Bounds and deadlines](./connector-contract.md#bounds-and-deadlines) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
 one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
@@ -231,7 +233,14 @@ taken for stored although they are missing are lost. The proof makes one attempt
 the table that remembers whether the rows are in it. The request gets there or not, its insert
 appends, is held back by its guard or fails, and the answer arrives, is lost or states an impossible
 number of rows. An attempt leaves another state that the proof starts from, so the claim holds after
-any number of them.
+any number of them. The rule for the token of a BigQuery client's sign-in decides whether a request
+may still use it. A token used too long can expire in the middle of a write, whose rows may then be
+stored without an answer. A token that BigQuery refused would be refused again, and one given up too
+early makes every request sign in anew. The proof holds the rule to every time a token can have left,
+one nanosecond on either side of the margin included. The rule for an external answer that is read
+whole decides whether its next chunk still fits. One byte too many lets the other side take memory
+beyond the declared bound, and one too few refuses an answer that the bound admits. The proof covers
+every size, and it also shows that the allocation never grows past the bound.
 
 ### Where Another Method Owns The Claim
 

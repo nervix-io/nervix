@@ -20,6 +20,10 @@ PHYSICAL_TIME_OWNER = Path("crates/connector/src/physical_time.rs")
 PHYSICAL_DEADLINE_CONSTRUCTION = "PhysicalDeadlineCapability::operational"
 ACTUAL_UTC_READ = "actual_utc_now"
 
+# A read of the primitive boundary's selected wall clock, by its whole name. A conversion into the
+# standard time type, such as `as_system_time()`, reads no clock.
+SELECTED_WALL_TIME_READ = re.compile(r"(?<![A-Za-z0-9_])system_time\(\)")
+
 # The data plane the physical-time rules govern: the server's runtime, the branch lifetimes
 # its tasks own, the checkpoint replication its replicated states own, the connector contract crate,
 # and every integration crate under `crates/connectors`.
@@ -72,12 +76,19 @@ def product_source(path: Path) -> str:
     return blank(source, spans)
 
 
-def reject(violations: list[str], path: Path, source: str, needle: str, reason: str) -> None:
-    if needle not in source:
+def reject(
+    violations: list[str], path: Path, source: str, needle: str | re.Pattern[str], reason: str
+) -> None:
+    def names_it(text: str) -> bool:
+        if isinstance(needle, str):
+            return needle in text
+        return needle.search(text) is not None
+
+    if not names_it(source):
         return
     relative = path.relative_to(ROOT)
     for line_number, line in enumerate(source.splitlines(), start=1):
-        if needle in line:
+        if names_it(line):
             violations.append(f"{relative}:{line_number}: {reason}: {line.strip()}")
 
 
@@ -133,7 +144,7 @@ def main() -> int:
                 violations,
                 path,
                 source,
-                "system_time()",
+                SELECTED_WALL_TIME_READ,
                 "selected wall time is limited to the declared UTC owners",
             )
         if path not in uuid_wall_clock_owners:
@@ -164,6 +175,11 @@ def main() -> int:
     runtime_root = ROOT / "src/runtime"
     actual_utc_owner = ROOT / PHYSICAL_TIME_OWNER
     actual_utc_consumers = {
+        # Google states when a token ends in actual UTC. The sign-in reads the time an answer
+        # arrived and whether a token is due for renewal, and its tests script such answers.
+        ROOT / "crates/connectors/bigquery/src/sign_in/exchange.rs",
+        ROOT / "crates/connectors/bigquery/src/sign_in/renewal.rs",
+        ROOT / "crates/connectors/bigquery/src/sign_in/scripted.rs",
         ROOT / "crates/connectors/bigquery/src/transport.rs",
         ROOT / "crates/connectors/elasticsearch/src/client.rs",
         ROOT / "crates/connectors/http/src/request/mod.rs",

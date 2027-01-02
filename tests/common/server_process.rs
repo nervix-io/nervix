@@ -1536,6 +1536,21 @@ impl ServerProcess {
         format!("http://{}{path}", loopback(self.configuration.ports.http))
     }
 
+    /// What the process exposes to Prometheus now.
+    pub(crate) async fn metrics(&self) -> io::Result<String> {
+        let uri = format!(
+            "http://{}/metrics",
+            loopback(self.configuration.ports.observability)
+        );
+        let exposition = timeout(LOG_TIMEOUT, async {
+            let response = reqwest::get(uri).await?.error_for_status()?;
+            response.text().await
+        })
+        .await
+        .map_err(io::Error::other)?;
+        exposition.map_err(io::Error::other)
+    }
+
     /// Posts `payload` to an HTTP endpoint the process serves for virtual host `host`, returning
     /// once the endpoint has admitted it.
     pub(crate) async fn publish_http(

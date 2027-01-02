@@ -301,7 +301,7 @@ mod tests {
     }
 
     /// The `VALUES` of a row emitter that maps `expression` to one column.
-    fn mapping(expression: &str) -> MappedValuesPlan {
+    pub(super) fn mapping(expression: &str) -> MappedValuesPlan {
         MappedValuesPlan::decide(
             &named("output"),
             &crate::emitter_start_plan::EmitterPlanLabel::new(

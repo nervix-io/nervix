@@ -136,6 +136,18 @@ pub(crate) enum RestStatusError {
     Redirect { status: u16 },
 }
 
+impl RestStatusError {
+    /// Whether BigQuery no longer accepts the token the request carried.
+    pub(crate) fn refuses_token(&self) -> bool {
+        match self {
+            Self::Declared { status, .. } | Self::HttpStatus { status } => {
+                *status == StatusCode::UNAUTHORIZED.as_u16()
+            }
+            Self::Redirect { .. } => false,
+        }
+    }
+}
+
 /// Classifies a non-2xx BigQuery REST `tables.get` response without keeping raw response text.
 pub(crate) fn classify_rest_error(
     table_name: &str,
@@ -228,7 +240,8 @@ pub(crate) fn classify_rest_error(
     (report, hint, external_code)
 }
 
-fn parse_rest_declared_code(body: &[u8]) -> Option<ClassifiedCode> {
+/// The declared code in one of Google's REST error answers, whichever of its services sent it.
+pub(crate) fn parse_rest_declared_code(body: &[u8]) -> Option<ClassifiedCode> {
     let envelope: GoogleRestErrorEnvelope = serde_json::from_slice(body).ok()?;
     let error = envelope.error?;
     for item in &error.errors {
@@ -255,6 +268,8 @@ pub(crate) struct GrpcFailureClassification {
     pub(crate) backoff_hint: Option<BackoffHint>,
     pub(crate) invalidates_schema: bool,
     pub(crate) missing_table: bool,
+    /// Whether BigQuery no longer accepts the token the request carried.
+    pub(crate) refuses_token: bool,
 }
 
 impl GrpcFailureClassification {
@@ -319,6 +334,7 @@ impl GrpcFailureClassification {
             backoff_hint,
             invalidates_schema,
             missing_table,
+            refuses_token: code == GrpcCode::Unauthenticated,
         }
     }
 }

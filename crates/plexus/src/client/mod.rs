@@ -1372,6 +1372,58 @@ mod tests {
     }
 
     #[test]
+    fn a_bigquery_client_accepts_workload_service_account_as_an_unquoted_keyword() {
+        let input = r#"
+            CREATE BIGQUERY CLIENT readings_writer MAX REQUESTS 4
+              CONFIG { endpoint = 'https://bigquery.googleapis.com',
+                       project = 'nervix-test', dataset = 'lab',
+                       WORKLOAD_SERVICE_ACCOUNT = 'writer@nervix-test.iam.gserviceaccount.com',
+                       connect_timeout_ms = 5000 }
+              EMITTER { write_endpoint = 'https://bigquerystorage.googleapis.com',
+                        timeout_ms = 30000 };
+        "#;
+
+        let tokens = to_tokens(input);
+        let refused = create_client_bigquery_parser()
+            .then_ignore(end())
+            .parse(tokens.as_slice())
+            .into_result();
+        assert!(
+            refused.is_err(),
+            "a setting has its one lower-case spelling"
+        );
+
+        let tokens =
+            to_tokens(&input.replace("WORKLOAD_SERVICE_ACCOUNT", "workload_service_account"));
+        let parsed = create_client_bigquery_parser()
+            .then_ignore(end())
+            .parse(tokens.as_slice())
+            .into_result()
+            .expect("a client that signs in as a service account needs no mount");
+
+        assert_eq!(parsed.mount, None);
+        let settings: Vec<[&str; 2]> = parsed
+            .config
+            .global
+            .iter()
+            .map(|entry| [entry.key.as_str(), entry.value.as_str()])
+            .collect();
+        assert_eq!(
+            settings,
+            [
+                ["endpoint", "https://bigquery.googleapis.com"],
+                ["project", "nervix-test"],
+                ["dataset", "lab"],
+                [
+                    "workload_service_account",
+                    "writer@nervix-test.iam.gserviceaccount.com"
+                ],
+                ["connect_timeout_ms", "5000"],
+            ]
+        );
+    }
+
+    #[test]
     fn parses_client_postgres_config() {
         let input = r#"
             CREATE POSTGRES CLIENT postgres_main

@@ -460,7 +460,9 @@ buffers and servers are missing. Drop `orders_in`, and the domain is exact again
 The owner determines how many copies of a buffer the graph can have. A Pulsar topic-partition
 consumer has its own receive queue. Two consumers can each have a queue, even if they feed the
 same graph node. A [database client pool](database-client-pools.md) belongs to a named client
-on one server. Several emitters using that client borrow from the same pool. A frame size limit
+on one server. Several emitters using that client borrow from the same pool. The emitters of a
+BigQuery client that [signs in as a service account](emitters.md#signing-in-to-bigquery) share its
+sign-in in the same way, and a report counts that as one client pool too. A frame size limit
 applies to each frame, and a pool connection limit applies to the connections in the pool.
 MongoDB applies its pool ceiling separately to each database server. The live count of those
 internal pools is unavailable. The connector's own `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` output

@@ -2,17 +2,18 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The typed emitter plan, opening the BigQuery transport and reading the mounted
-//!   access token on the bounded executor, read-only `tables.get` verification under `ClientPlaces`,
-//!   exact Arrow-to-proto2 encoding and `< 20 MB` batch packing, FIFO request admission under
-//!   `MAX REQUESTS`, `AppendRows` confirmation, `updated_schema` settle-then-refresh handling,
-//!   structured `row_errors` isolation via `RowWriteAnswer::RowsRefused`, and leaving lost replies
+//! - **Owns.** The typed emitter plan, opening the BigQuery transport and the emitter's
+//!   authorization, read-only `tables.get` verification under `ClientPlaces`, exact
+//!   Arrow-to-proto2 encoding and `< 20 MB` batch packing, FIFO request admission under
+//!   `MAX REQUESTS`, a current token for every request under the request's own place,
+//!   `AppendRows` confirmation, `updated_schema` settle-then-refresh handling, structured
+//!   `row_errors` isolation via `RowWriteAnswer::RowsRefused`, and leaving lost replies
 //!   unanswered so the host preserves exact write membership and counts unanswered rows.
 //! - **Depends on.** The connector contract (`RowWriteEmitter`), driver-free BigQuery
-//!   declarations, vocabulary types, and the private [`crate::config`], [`crate::encode`],
-//!   [`crate::errors`], [`crate::schema`], and [`crate::transport`] modules.
-//! - **Must not know.** Models, Plexus syntax, registry state, graph routing, retry cadences, or
-//!   another connector implementation.
+//!   declarations, vocabulary types, and the private [`crate::authorization`], [`crate::config`],
+//!   [`crate::encode`], [`crate::errors`], [`crate::schema`], and [`crate::transport`] modules.
+//! - **Must not know.** Models, Plexus syntax, registry state, graph routing, retry cadences, how
+//!   a token is obtained or renewed, or another connector implementation.
 
 #![cfg_attr(
     nervix_lint,
@@ -26,14 +27,12 @@
     nervix_lint,
     nervix::host_services(
         dns,
-        executor,
         metrics,
         pool,
         tls_policy,
-        reason = "the BigQuery table emitter resolves hosts through the node DNS resolver, reads \
-                  the mounted token file on the bounded executor, verifies and sends under the \
-                  node outward TLS policy and client places, and records prepared payloads, held \
-                  buffers, and subdivisions"
+        reason = "the BigQuery table emitter resolves hosts through the node DNS resolver, \
+                  verifies and sends under the node outward TLS policy and client places, and \
+                  records prepared payloads, held buffers, and subdivisions"
     )
 )]
 
@@ -61,14 +60,18 @@ use nervix_models::{
     BigQueryTableName, ClientConfigEntry, ConnectorKind, ConnectorOutcome, EmitterBatchPolicy,
     EmitterEntityKind, ExternalErrorCode, FieldPath, Timestamp,
 };
-use nervix_primitives::{sync::StdArc, time::Instant};
+use nervix_primitives::{
+    sync::{OwnedSemaphorePermit, StdArc},
+    time::Instant,
+};
 use thiserror::Error;
 use tracing::{debug, trace};
 
 use crate::{
-    config::{AccessToken, BigQuerySettings, invalid_configuration, read_ca_pem_on_executor},
+    authorization::Authorization,
+    config::BigQuerySettings,
     encode::{EncodedBatchMemory, FirstRequestSizer, encode_row},
-    errors::{GrpcFailureClassification, validate_row_errors},
+    errors::{GrpcFailureClassification, RestStatusError, validate_row_errors},
     schema::CompiledTableSchema,
     transport::{AppendOutcome, BigQueryTransport},
 };
@@ -111,11 +114,26 @@ struct EncodedRowMeta {
     occurred_at: Timestamp,
 }
 
+/// The places the client's `MAX REQUESTS` gives the requests of its emitters on this node.
+struct RequestPlaces(Option<PooledClientLease<ClientPlaces>>);
+
+impl RequestPlaces {
+    /// Waits for the place of one request, which is free again once the returned permit is
+    /// dropped. An emitter takes it before its external I/O starts, signing in included, so
+    /// contention never consumes `connect_timeout_ms` or `timeout_ms`.
+    async fn acquire(&self) -> Option<OwnedSemaphorePermit> {
+        let lease = self.0.as_ref()?;
+        let place = lease.checkout(lease.client().acquire()).await;
+        Some(place)
+    }
+}
+
 /// The BigQuery Storage Write API `_default`-stream table emitter.
 pub struct BigQueryTableEmitter {
     host: EmitterHost,
-    places: Option<PooledClientLease<ClientPlaces>>,
+    places: RequestPlaces,
     buffer_memory: Option<HeldLine>,
+    authorization: Authorization,
     transport: BigQueryTransport,
     table: BigQueryTableName,
     write_stream: String,
@@ -133,9 +151,20 @@ impl BigQueryTableEmitter {
     pub const KIND: EmitterEntityKind = EmitterEntityKind::BigQuery(BigQueryEmitterEntity::Table);
 
     /// Opens the emitter locally without performing any network I/O: parses configuration, reads
-    /// the mounted confidential token file on the bounded executor, prepares REST/gRPC transports
-    /// under node DNS and outward TLS policy, and resolves host recorders.
+    /// the mounted confidential token file on the bounded executor or takes the client's shared
+    /// sign-in, prepares REST/gRPC transports under node DNS and outward TLS policy, and resolves
+    /// host recorders.
     pub async fn open(
+        plan: BigQueryTableEmitterConfig,
+        host: EmitterHost,
+    ) -> EmitterStartResult<Self> {
+        let settings = BigQuerySettings::parse(&plan.config)?;
+        Self::open_with(settings, plan, host).await
+    }
+
+    /// Opens the emitter with the `settings` its plan's client configuration was parsed into.
+    async fn open_with(
+        settings: BigQuerySettings,
         plan: BigQueryTableEmitterConfig,
         host: EmitterHost,
     ) -> EmitterStartResult<Self> {
@@ -149,33 +178,19 @@ impl BigQueryTableEmitter {
         let dns = host.dns().change_context(EmitterOpenError::Initialize {
             connector: BIGQUERY.keyword(),
         })?;
-        let tls_policy = host.tls_policy();
-        let settings = BigQuerySettings::parse(&config)?;
-        let executor = host.executor();
-        let token = AccessToken::read_on_executor(&executor, settings.token_file.clone())
-            .await
-            .map_err(invalid_configuration)?;
-        let reader =
-            nervix_connector::ClientConfigReader::for_connector::<BigQueryDeclarations>(&config);
-        let ca_pem = match nervix_connector::client_tls_paths(reader).ca_file {
-            Some(ca_path) => Some(
-                read_ca_pem_on_executor(&executor, ca_path)
-                    .await
-                    .map_err(invalid_configuration)?,
-            ),
-            None => None,
-        };
-        let transport = BigQueryTransport::new(settings, &config, dns, &tls_policy, token, ca_pem)?;
+        let authorization = Authorization::open(&settings.sign_in, &host).await?;
+        let transport = BigQueryTransport::new(settings, &config, dns, &host.tls_policy())?;
         let write_stream = transport.default_stream_name(table.as_str());
         let limits =
             RowRequestLimits::from(batch).with_native_bytes(BIGQUERY_MAX_APPEND_ROWS_BYTES);
-        let places = host.client_places();
+        let places = RequestPlaces(host.client_places());
         let buffer_memory = host.held_buffer_line(BIGQUERY_APPEND_REQUEST);
 
         Ok(Self {
             host,
             places,
             buffer_memory,
+            authorization,
             transport,
             table,
             write_stream,
@@ -187,21 +202,26 @@ impl BigQueryTableEmitter {
         })
     }
 
-    /// Acquires one client place under `MAX REQUESTS` before starting external I/O so contention
-    /// never consumes `connect_timeout_ms` or `timeout_ms`.
-    async fn in_client_place<T>(&self, operation: impl Future<Output = T>) -> T {
-        let _place = match &self.places {
-            Some(lease) => Some(lease.checkout(lease.client().acquire()).await),
-            None => None,
-        };
-        operation.await
-    }
-
     async fn verify_table_schema(&mut self) -> error_stack::Result<(), EntityVerificationError> {
         let table = self.table.as_str().to_owned();
-        let metadata = self
-            .in_client_place(self.transport.get_table_metadata(&table))
-            .await?;
+        let place = self.places.acquire().await;
+        let token = self.authorization.token(&self.host).await?;
+        let answered = self
+            .transport
+            .get_table_metadata(token.value(), &table)
+            .await;
+        drop(place);
+        let metadata = match answered {
+            Ok(metadata) => metadata,
+            Err(report) => {
+                if let Some(refusal) = report.downcast_ref::<RestStatusError>()
+                    && refusal.refuses_token()
+                {
+                    self.authorization.refuse(token.mark());
+                }
+                return Err(report);
+            }
+        };
         let compiled =
             CompiledTableSchema::compile(&metadata, &self.target_columns, &self.mapped_schema)
                 .change_context_lazy(|| EntityVerificationError::Incompatible {
@@ -597,27 +617,45 @@ impl RowWriteEmitter for BigQueryTableEmitter {
                     measured_first_bytes,
                 ));
 
-            // Record the key before awaiting I/O so even a future cancellation after send
+            let place = self.places.acquire().await;
+            let path = match self
+                .transport
+                .append_path(&self.authorization, &self.host)
+                .await
+            {
+                Ok(path) => path,
+                Err(report) => {
+                    self.settle_not_written_if_fresh(
+                        write.key,
+                        write.id,
+                        was_uncertain,
+                        &mut outcome,
+                    );
+                    self.mark_remaining_not_written(iter, &mut outcome);
+                    outcome.fail(Self::write_error_from_verification(report));
+                    return outcome;
+                }
+            };
+            let token = path.mark();
+
+            // Record the key before the append starts so even a future cancellation after send
             // preserves this write's uncertain status on the next retry.
             self.uncertain_writes.insert(write.key);
-            let write_stream = self.write_stream.clone();
-
-            let append_outcome = {
-                let places = self.places.clone();
-                let _place = match &places {
-                    Some(lease) => Some(lease.checkout(lease.client().acquire()).await),
-                    None => None,
-                };
-                self.transport
-                    .append_rows(
-                        &write_stream,
-                        &compiled.descriptor,
-                        serialized_rows,
-                        measured_first_bytes,
-                    )
-                    .await
-            };
+            let append_outcome = self
+                .transport
+                .append_rows(
+                    path,
+                    &self.write_stream,
+                    &compiled.descriptor,
+                    serialized_rows,
+                    measured_first_bytes,
+                )
+                .await;
+            drop(place);
             drop(held_memory);
+            if append_outcome.refuses_token() {
+                self.authorization.refuse(token);
+            }
 
             match append_outcome {
                 AppendOutcome::Confirmed { updated_schema } => {
@@ -709,6 +747,16 @@ impl RowWriteEmitter for BigQueryTableEmitter {
     nervix_lint,
     nervix::layer(
         harness,
+        reason = "tests the emitter of a client that signs in as a service account"
+    )
+)]
+mod sign_in_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
         reason = "tests BigQuery table emitter lifecycle and RowWriteEmitter behavior"
     )
 )]
@@ -736,14 +784,14 @@ mod tests {
 
     use super::*;
 
-    fn readings_schema() -> StdArc<Schema> {
+    pub(super) fn readings_schema() -> StdArc<Schema> {
         StdArc::new(Schema::new(vec![
             Field::new("device_id", DataType::Utf8, false),
             Field::new("temperature", DataType::Float64, false),
         ]))
     }
 
-    fn readings_table_json(table: &str) -> serde_json::Value {
+    pub(super) fn readings_table_json(table: &str) -> serde_json::Value {
         json!({
             "kind": "bigquery#table",
             "type": "TABLE",
@@ -761,7 +809,7 @@ mod tests {
         })
     }
 
-    fn config_for_peer(
+    pub(super) fn config_for_peer(
         dir: &std::path::Path,
         origin: &str,
         authority: &[u8],

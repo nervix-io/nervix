@@ -152,6 +152,7 @@ impl ConnectorDeclarations for MongoDbClient {
 impl PooledClient for MongoDbClient {
     const CONNECTOR: ConnectorKind = ConnectorKind::MongoDb;
 
+    type Bounds = ClientPoolBounds;
     type OpenError = EmitterOpenError;
 
     /// The client prepares its TLS identity and constructs its native driver on the node's bounded

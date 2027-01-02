@@ -328,7 +328,8 @@ before a standalone mutation or transaction commits, including a resource rebind
 client. It checks the rendered schema and readability of Nervix-owned file keys without selecting
 a newer version or contacting the connector's service. Some keys take their file only from the
 version the client itself mounts: Elasticsearch's API key, password, bearer token and certificate
-files and Snowflake's access token and certificate files. The check follows links and parent
+files, Snowflake's access token and certificate files, and BigQuery's access token and certificate
+file. The check follows links and parent
 components, and it refuses a path that leads anywhere else. It also reads what these files hold.
 Client initialization retains its material and network checks at the load boundary above. The [Connector
 Contract](connector-contract.md) defines the shared key schema and offline driver checks.

@@ -69,17 +69,32 @@ const fn assert_pooled_client_declarations<K: PooledClient>() {
 
 impl EmitterUnit<'_> {
     /// The handle of a connector whose entity shares `client`, with the lease this host takes for
-    /// it within the bounds of `pool`.
+    /// it within the `bounds` of its pool.
     pub(super) async fn host_leasing<K: PooledClient>(
         &self,
         client: &EmitterClientSpec,
-        pool: nervix_models::ClientPoolBounds,
+        bounds: K::Bounds,
+    ) -> EmitterRuntimeResult<EmitterHost> {
+        self.leasing::<K>(self.context.emitter_host(), client, bounds)
+            .await
+    }
+
+    /// `host` with the lease taken on what the emitters of `client` share, for an entity whose
+    /// handle already carries its client's request places.
+    pub(super) async fn leasing<K: PooledClient>(
+        &self,
+        host: EmitterHost,
+        client: &EmitterClientSpec,
+        bounds: K::Bounds,
     ) -> EmitterRuntimeResult<EmitterHost> {
         const {
             assert_pooled_client_declarations::<K>();
         }
-        let lease = self.context.lease_pooled_client::<K>(client, pool).await?;
-        Ok(self.context.emitter_host_leasing(lease))
+        let lease = self
+            .context
+            .lease_pooled_client::<K>(client, bounds)
+            .await?;
+        Ok(host.with_pool(lease))
     }
 }
 

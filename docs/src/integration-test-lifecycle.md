@@ -3706,10 +3706,65 @@ The separate TLS script peers check the request method, destination, synthetic a
 JSON or protobuf input. Their scripts can control when to release a response or close a connection.
 Use them for outcomes such as token renewal, permission and billing refusals, missing pages, a
 terminal job error, row errors, a schema update, and a write whose reply was lost after acceptance.
-The emulator exercises local data and transport behavior. IAM enforcement, billing, workload
-identity and production performance require their own evidence. The
+The emulator exercises local data and transport behavior. Google's own IAM enforcement, billing and
+production performance require their own evidence. The
 [packaged-image fixture](./cluster-chaos.md#bigquery-fixture) uses the same image pins and proxy
 configuration.
+
+#### Google Cloud stand-ins
+
+A client with `workload_service_account` signs in through Google's metadata server and IAM service,
+and sends its rows to Google's own BigQuery addresses. No setting may change these addresses, so a
+scenario can't point the client at a test server. Instead,
+`Given Google Cloud is replaced by local stand-ins` makes the same names lead to this host:
+
+- Every server process runs on a machine of its own, and every machine has its own metadata server,
+  as on Google Cloud. The process gets a hosts file that leads `metadata.google.internal` to the
+  loopback address of that machine.
+- The scenario's [DNS authority](#dns-authorities) answers `iamcredentials.googleapis.com`,
+  `bigquery.googleapis.com` and `bigquerystorage.googleapis.com` with one more loopback address. All
+  these addresses belong to this scenario alone.
+- One nginx container in the host's network listens on port 80 of each machine's address and on port
+  443 of the shared one, which the test process may not do itself. It passes every connection on
+  unchanged.
+- The stand-ins run in the test process. They present a certificate for the three HTTPS names from
+  an authority of their own, and the server processes trust it as their host's trust store through
+  `SSL_CERT_FILE`.
+- The two BigQuery stand-ins pass what they accept on to the local BigQuery service, so a scenario
+  reads its rows from a real table.
+
+Such a scenario runs [server processes](#server-processes), because the product reads these names
+and the trust store only from its host:
+`Given a <n> node nervix-server process cluster is started on Google Cloud`. Each process also gets
+what could lead a Google client elsewhere: the login of a developer, other addresses for the
+metadata server and proxy variables. They all name a listener that no product code has a reason to
+call.
+
+The stand-ins issue two kinds of token, as Google does. A machine token is good for the IAM service
+only, and an account token for BigQuery only. A metadata server gives its token out again while more
+than five minutes of it are left. A scenario sets how long each kind lasts, which account each
+machine may act as and which account may write, and revokes tokens.
+
+A scenario can also break one service until it repairs it. The service then
+
+- never ends a TLS handshake, or shows a certificate that no authority the machine trusts has
+  signed,
+- keeps silent, is unavailable, asks for fewer requests or redirects to another address,
+- stops in the middle of an answer or returns a token that is already over,
+- as the metadata server, leaves out the header that proves who answered, gives a token for other
+  scopes, or has no account for the machine,
+- as the IAM service, doesn't know the account.
+
+The record of every token, request and append then shows which machine asked, which token went where,
+how much of its life was left, and with which account and scopes it was asked for.
+
+`Then only Google's local stand-ins were contacted, each with its own tokens alone` ends such a
+scenario. It fails if a token reached another service, if a request differs from what Google
+documents, if anything called the decoy listener, or if a server process asked the DNS authority for
+a name that no stand-in has. A real call to Google would need such a lookup. Every token and every
+refusal carries a mark of its scenario, and
+`Then no token and no answer text of Google's is in a log, a metric or the output of these Plexus
+commands` looks for the marks.
 
 ### Elasticsearch
 

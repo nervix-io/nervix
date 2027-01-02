@@ -6945,7 +6945,7 @@ corpus = "crates/models/src/connector/__fuzz__/connector__config_schema__tests__
 domain_version = 40
 features = []
 id = "client-config-schema"
-invariant = "Bounded client settings in their declared blocks, choosing zero or one key from an optional exclusion group or one complete key group from the required choices, preserve complete values and accepted use projections through JSON and archive round trips. Per-block defaults preserve authored entries and are idempotent, as is public inspection."
+invariant = "Bounded client settings in their declared blocks, choosing zero or one key from an optional exclusion group and one complete key group from the required choices, preserve complete values and accepted use projections through JSON and archive round trips. Per-block defaults preserve authored entries and are idempotent, as is public inspection."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-models"
@@ -9247,6 +9247,66 @@ package = "nervix-connector-bigquery"
 random_iterations = 256
 source = "crates/connectors/bigquery/src/errors.rs"
 test = "errors::tests::bolero_bigquery_row_errors_validation_enforces_strict_bounds"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/models/src/connector/bigquery/__fuzz__/connector__bigquery__sign_in_properties__bolero_a_client_signs_in_one_way_and_sends_an_accounts_credential_to_google_alone/corpus"
+domain_version = 1
+features = []
+id = "bigquery-client-sign-in"
+invariant = "A BigQuery client is accepted exactly when it names one sign-in method and, as a service account, a valid account address and only Google's own addresses without a trust root of its own; any other client is refused for a rule it breaks."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-models"
+random_iterations = 256
+source = "crates/models/src/connector/bigquery/sign_in_properties.rs"
+test = "connector::bigquery::sign_in_properties::bolero_a_client_signs_in_one_way_and_sends_an_accounts_credential_to_google_alone"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_bigquery_client_sign_ins_keep_their_pinned_model/corpus"
+domain_version = 1
+features = []
+id = "bigquery-client-sign-in-model"
+invariant = "Both sign-in methods of a BigQuery client keep the complete named client, its account or its token file reference through canonical Plexus, the pinned Model and a backup's text, and an ALTER of the account keeps the address it writes."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-plexus"
+random_iterations = 128
+source = "crates/plexus/src/canonical_round_trip_tests.rs"
+test = "canonical_round_trip_tests::bolero_bigquery_client_sign_ins_keep_their_pinned_model"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/bigquery/src/sign_in/exchange/__fuzz__/sign_in__exchange__properties__bolero_a_sign_in_brings_exactly_the_token_google_grants/corpus"
+domain_version = 1
+features = []
+id = "bigquery-sign-in"
+invariant = "A sign-in sends the machine's token to the IAM service alone and brings exactly the account token and the expiry that Google's answers state, whatever fields a later version of an answer adds."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-bigquery"
+random_iterations = 256
+source = "crates/connectors/bigquery/src/sign_in/exchange/properties.rs"
+test = "sign_in::exchange::properties::bolero_a_sign_in_brings_exactly_the_token_google_grants"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/bigquery/src/sign_in/exchange/__fuzz__/sign_in__exchange__properties__bolero_no_other_answer_is_read_as_a_token/corpus"
+domain_version = 1
+features = []
+id = "bigquery-sign-in-malformed-answers"
+invariant = "No answer but HTTP 200 with a token of its own is read as a token, a token that is used is the one the answer states, and no failure shows what the answer held."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-bigquery"
+random_iterations = 256
+source = "crates/connectors/bigquery/src/sign_in/exchange/properties.rs"
+test = "sign_in::exchange::properties::bolero_no_other_answer_is_read_as_a_token"
 test_target = "lib"
 
 [[target]]
