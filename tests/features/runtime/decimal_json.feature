@@ -162,7 +162,7 @@ Feature: Exact decimal numbers in JSON
     When each of these Plexus statements is refused with its diagnostic
       | statement                                                                                                 | diagnostic                                                |
       | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA text_price TO SCHEMA payment;                         | json field 'price' needs wire number for its <price_type> |
-      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA integer_price TO SCHEMA payment;                      | json field 'price' needs wire number for its <price_type> |
+      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA integer_price TO SCHEMA payment;                      | json field 'price' needs ENCODE price AS FIXED POINT      |
       | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA number_price TO SCHEMA payments;                      | json field 'price' needs wire array                       |
       | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA number_price TO SCHEMA payment ENCODE price AS NANOS; | codec encoding rule field 'price' must be DURATION        |
 

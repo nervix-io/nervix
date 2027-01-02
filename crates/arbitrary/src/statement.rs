@@ -192,6 +192,7 @@ pub enum StatementVariant {
     DescribeUser,
     ShowCreateUser,
     DeleteUser,
+    AlterCodec,
 }
 
 impl StatementVariant {
@@ -226,6 +227,7 @@ impl StatementVariant {
             Statement::AlterWireJsonSchema(_) => Self::AlterWireJsonSchema,
             Statement::AlterWireCborSchema(_) => Self::AlterWireCborSchema,
             Statement::AlterWireAvroSchema(_) => Self::AlterWireAvroSchema,
+            Statement::AlterCodec(_) => Self::AlterCodec,
             Statement::AlterRelay(_) => Self::AlterRelay,
             Statement::AlterJunction(_) => Self::AlterJunction,
             Statement::AlterDeduplicator(_) => Self::AlterDeduplicator,
@@ -623,6 +625,7 @@ impl Arbitrary<'_> {
                     operations,
                 })
             }
+            StatementVariant::AlterCodec => Statement::AlterCodec(self.alter_codec()),
             StatementVariant::AlterRelay => {
                 let operations = self.operations(Self::alter_relay_operation);
                 Statement::AlterRelay(AlterRelay {

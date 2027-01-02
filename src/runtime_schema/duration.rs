@@ -23,7 +23,7 @@ use arrow_array::builder::{ArrayBuilder, DurationNanosecondBuilder};
 use arrow_schema::DataType as ArrowDataType;
 use error_stack::Report;
 use nervix_duration_interchange::{Form, ReadFailure, Rounding, Unit, UnitCount, WireValue};
-use nervix_models::{CodecEncoding, CodecEncodingRule, DurationRounding};
+use nervix_models::{CodecEncoding, CodecEncodingRule, DurationRounding, FixedPointScale};
 
 use super::{RuntimeSchemaError, RuntimeValueLocationRef, typed_arrow_builder};
 
@@ -66,6 +66,12 @@ impl<'a> FieldRules<'a> {
             DurationWire::Text => None,
         }
     }
+    /// The fixed-point wire scale declared for `field`, or `None` when the codec declares no
+    /// `FIXED POINT` rule for it.
+    pub(super) fn fixed_point_scale(&self, field: &str) -> Option<FixedPointScale> {
+        let encoding = *self.by_field.get(field)?;
+        encoding.fixed_point_scale()
+    }
 }
 
 /// The unit and rounding of a rule that writes a duration as a number, or `None` for any other
@@ -76,7 +82,10 @@ fn unit_count(encoding: CodecEncoding) -> Option<UnitCount> {
         CodecEncoding::Micros { .. } => Unit::Microseconds,
         CodecEncoding::Millis { .. } => Unit::Milliseconds,
         CodecEncoding::Seconds { .. } => Unit::Seconds,
-        CodecEncoding::Rfc3339 | CodecEncoding::Base64 | CodecEncoding::Iso8601 => return None,
+        CodecEncoding::Rfc3339
+        | CodecEncoding::Base64
+        | CodecEncoding::Iso8601
+        | CodecEncoding::FixedPoint { .. } => return None,
     };
     let rounding = encoding.rounding().map(|rounding| match rounding {
         DurationRounding::Round => Rounding::HalfAwayFromZero,

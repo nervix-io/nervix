@@ -1033,6 +1033,65 @@ impl ParkedRows {
     }
 }
 
+/// Decides whether a processor branch holding a `REQUIRED WAIT` batch must pause reading new relay
+/// input (applying backpressure on its per-branch channel) or drain already-queued relay batches
+/// into `pending_materialized` for a lifecycle operation (domain pause/backup/stop, local save,
+/// entity gate/quiesce, unit swap, or ending course).
+struct RequiredWaitIntakeGate {
+    domain_comes_to_rest: watch::Receiver<bool>,
+    quiesce: nervix_execution::QuiesceScope,
+    tenure: watch::Receiver<UnitTenure>,
+    tenure_open: bool,
+}
+
+impl RequiredWaitIntakeGate {
+    fn new(
+        clock: &DomainClock,
+        quiesce: nervix_execution::QuiesceScope,
+        tenure: watch::Receiver<UnitTenure>,
+    ) -> Self {
+        Self {
+            domain_comes_to_rest: clock.follow_comes_to_rest(),
+            quiesce,
+            tenure,
+            tenure_open: true,
+        }
+    }
+
+    /// Returns `(allows_intake, quiesce_engaged)` for the current loop turn, marking watch
+    /// receivers seen before returning so any subsequent transition wakes [`Self::wait_change`].
+    fn observe(&mut self, waiting_for_state: bool, course: UnitCourse) -> (bool, bool) {
+        if !waiting_for_state {
+            return (true, false);
+        }
+        let domain_resting = *self.domain_comes_to_rest.borrow_and_update();
+        let quiesce_engaged = self.quiesce.is_engaged();
+        let tenure_ending = UnitTenure::ends_and_update(&mut self.tenure);
+        let draining =
+            domain_resting || quiesce_engaged || tenure_ending || course == UnitCourse::Ends;
+        (draining, quiesce_engaged)
+    }
+
+    /// Waits until any lifecycle signal governing intake while `REQUIRED WAIT` holds a batch
+    /// changes from what [`Self::observe`] read.
+    async fn wait_change(&mut self, was_quiesce_engaged: bool) {
+        nervix_primitives::select! {
+            biased;
+            changed = self.domain_comes_to_rest.changed() => {
+                changed.assured(
+                    "the processor branch's bound clock holds the sender that announces rest",
+                );
+            }
+            () = self.quiesce.wait_engaged_change(was_quiesce_engaged) => {}
+            changed = self.tenure.changed(), if self.tenure_open => {
+                if changed.is_err() {
+                    self.tenure_open = false;
+                }
+            }
+        }
+    }
+}
+
 /// Resolves once what a pending restore's failed attempt waits for arrived, so its next attempt is
 /// due; never while it has nothing to wait for.
 async fn until_restore_due(restore: &mut Option<PendingProcessorBranchRestore>) {
@@ -1252,6 +1311,12 @@ pub(super) async fn run_processor_branch_task(
         Some(TimedBranchMoveControl { transition, rests }) => (Some(transition), Some(rests)),
         None => (None, None),
     };
+    let domain_clock = branch.domain_clock.clone();
+    let mut intake_gate = RequiredWaitIntakeGate::new(
+        &domain_clock,
+        quiesce_counters.quiesce_scope().clone(),
+        tenure.clone(),
+    );
     branch.unit_tenure = Some(tenure);
     let _held_task = branch.hold_processor_branch_task(
         0,
@@ -1276,7 +1341,6 @@ pub(super) async fn run_processor_branch_task(
             DomainNodeUnitRef::new(branch.owner.node.in_domain(&domain), branch.owner.unit)
         )
     );
-    let domain_clock = branch.domain_clock.clone();
     let mut parked_rows = ParkedRows::default();
     quiesce_gauges.observe(&branch, &processor, course.latest());
     let stop_mode;
@@ -1405,6 +1469,15 @@ pub(super) async fn run_processor_branch_task(
         // A draining branch has no deadline for what it would start by itself, such as closing a
         // window by time. Those deadlines count again if the branch lives again.
         let draining = branch.work.as_ref().filter(|work| !work.is_living());
+        // While a branch holds a batch parked on `REQUIRED WAIT`, it stops reading further input so
+        // senders for this branch feel backpressure instead of growing `pending_materialized`
+        // without bound. During a domain pause/backup/stop, local save, entity gate/quiesce, swap
+        // emptying, or ending course, it drains already-queued relay batches into
+        // `pending_materialized` so those lifecycle operations treat them like parked batches.
+        let waiting_for_state = branch.processor_has_pending_materialized(&processor);
+        let (intake_allowed_for_wait, quiesce_engaged) =
+            intake_gate.observe(waiting_for_state, course.latest());
+        let accepts_input = !ownership_frozen && intake_allowed_for_wait;
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1505,7 +1578,21 @@ pub(super) async fn run_processor_branch_task(
                     None => snapshot.requests = None,
                 }
             }
-            ProcessorBranchInput { relay, batch, work } = intake.next(), if !ownership_frozen => {
+            () = intake_gate.wait_change(quiesce_engaged), if waiting_for_state => {}
+            () = parked_rows.until_ready(parked), if parked.has_parked() => {
+                // A frozen unit leaves its parked messages parked. They are no part of what the move
+                // copies, so their source sends them to the unit's next owner.
+                let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters) else {
+                    continue;
+                };
+                parked_rows.arm();
+                beside_commands!(commands, intake, branch, now, |node| {
+                    branch.retry_processor_parked(node)
+                });
+                quiesce_gauges.observe(&branch, &processor, course.latest());
+                drop(work);
+            }
+            ProcessorBranchInput { relay, batch, work } = intake.next(), if accepts_input => {
                 if branch_refuses_for_lost_state(&branch, &batch) {
                     drop(work);
                     continue;
@@ -1524,19 +1611,6 @@ pub(super) async fn run_processor_branch_task(
                         branch.release_processor_held_rows(node, &execution_snapshot)
                     });
                 }
-                quiesce_gauges.observe(&branch, &processor, course.latest());
-                drop(work);
-            }
-            () = parked_rows.until_ready(parked), if parked.has_parked() => {
-                // A frozen unit leaves its parked messages parked. They are no part of what the move
-                // copies, so their source sends them to the unit's next owner.
-                let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters) else {
-                    continue;
-                };
-                parked_rows.arm();
-                beside_commands!(commands, intake, branch, now, |node| {
-                    branch.retry_processor_parked(node)
-                });
                 quiesce_gauges.observe(&branch, &processor, course.latest());
                 drop(work);
             }

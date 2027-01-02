@@ -21,11 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CreateAvroWireSchema, CreateCorrelator, CreateDeduplicator, CreateEmitter, CreateGenerator,
-    CreateInferencer, CreateIngestor, CreateJunction, CreateParametrizer, CreatePlacement,
-    CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateWasmProcessor,
-    CreateWindowProcessor, DomainName, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    ResourceName, TransactionModelTransition,
+    CreateAvroWireSchema, CreateCodec, CreateCorrelator, CreateDeduplicator, CreateEmitter,
+    CreateGenerator, CreateInferencer, CreateIngestor, CreateJunction, CreateParametrizer,
+    CreatePlacement, CreateReingestor, CreateRelay, CreateReorderer, CreateSchema,
+    CreateWasmProcessor, CreateWindowProcessor, DomainName, Model, ModelIndex, ModelKind,
+    ModelName, NodeRef, ResourceName, TransactionModelTransition,
 };
 use tracing::{info, warn};
 
@@ -219,6 +219,18 @@ impl PartialModelRun {
                 };
                 schema.apply_alter(alter).map_err(|rejection| {
                     RegistryError::invalid_model(domain, alter.schema.as_str(), rejection)
+                })?;
+            }
+            RegistryMutation::AlterCodec(alter) => {
+                let Some(codec) = candidate.configured_mut::<CreateCodec>(alter.codec.clone())
+                else {
+                    return Err(Report::new(RegistryError::NotFound {
+                        domain: domain.as_str().to_string(),
+                        identifier: alter.codec.as_str().to_string(),
+                    }));
+                };
+                codec.apply_alter(alter).map_err(|rejection| {
+                    RegistryError::invalid_model(domain, alter.codec.as_str(), rejection)
                 })?;
             }
             RegistryMutation::AlterRelay(alter) => {

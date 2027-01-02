@@ -660,3 +660,136 @@ fn protobuf_codec_config_refuses_invalid_keys_at_the_key_span(
         diag.message
     );
 }
+
+#[rstest]
+#[case::zero("0", 0)]
+#[case::one("1", 1)]
+#[case::max("76", 76)]
+fn parses_fixed_point_encoding_rule(#[case] raw: &str, #[case] expected: u8) {
+    let input = format!(
+        "CREATE WIRE JSON CODEC meter_codec FROM WIRE SCHEMA meter_wire TO SCHEMA meter ENCODE \
+         voltage AS FIXED POINT {raw};"
+    );
+    let parsed = parse_create_codec(&input).expect("valid FIXED POINT rule parses");
+    assert_eq!(
+        parsed.encoding_rules,
+        vec![CodecEncodingRule {
+            field: FieldName::parse("voltage").expect("valid field"),
+            encoding: CodecEncoding::FixedPoint {
+                scale: FixedPointScale::new(u64::from(expected)).expect("valid scale"),
+            },
+        }]
+    );
+}
+
+#[rstest]
+#[case::above_max(
+    "CREATE WIRE JSON CODEC meter_codec FROM WIRE SCHEMA meter_wire TO SCHEMA meter ENCODE \
+     voltage AS FIXED POINT 77;",
+    "invalid FIXED POINT scale '77'"
+)]
+#[case::negative(
+    "CREATE WIRE JSON CODEC meter_codec FROM WIRE SCHEMA meter_wire TO SCHEMA meter ENCODE \
+     voltage AS FIXED POINT -1;",
+    "fixed_point_scale"
+)]
+#[case::fractional(
+    "CREATE WIRE JSON CODEC meter_codec FROM WIRE SCHEMA meter_wire TO SCHEMA meter ENCODE \
+     voltage AS FIXED POINT 1.5;",
+    "invalid FIXED POINT scale '1.5'"
+)]
+#[case::missing_scale(
+    "CREATE WIRE JSON CODEC meter_codec FROM WIRE SCHEMA meter_wire TO SCHEMA meter ENCODE \
+     voltage AS FIXED POINT;",
+    "fixed_point_scale"
+)]
+fn rejects_invalid_fixed_point_scales(#[case] input: &str, #[case] expected: &str) {
+    let err = parse_create_codec(input).expect_err("invalid FIXED POINT scale must fail");
+    let messages = err
+        .current_context()
+        .diagnostics()
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert!(
+        messages.contains(expected),
+        "expected '{expected}' in '{messages}'"
+    );
+}
+
+#[rstest]
+#[case::json(
+    "ALTER WIRE JSON CODEC meter_codec SET WIRE SCHEMA meter_wire_v2, SET SCHEMA meter_v2, SET \
+     ENCODE voltage AS FIXED POINT 2, DROP ENCODE old_voltage;",
+    nervix_models::WireCodecKind::Json
+)]
+#[case::cbor(
+    "ALTER WIRE CBOR CODEC meter_codec SET WIRE SCHEMA meter_wire_v2, SET ENCODE voltage AS FIXED \
+     POINT 1;",
+    nervix_models::WireCodecKind::Cbor
+)]
+#[case::avro(
+    "ALTER WIRE AVRO CODEC meter_codec SET SCHEMA meter_v2, DROP ENCODE voltage;",
+    nervix_models::WireCodecKind::Avro
+)]
+fn parses_alter_wire_codec_and_round_trips_canonically(
+    #[case] input: &str,
+    #[case] kind: nervix_models::WireCodecKind,
+) {
+    let parsed = parse_alter_codec(input).expect("ALTER WIRE CODEC parses");
+    assert_eq!(parsed.kind, kind);
+    assert_eq!(parsed.codec.as_str(), "meter_codec");
+    let rendered = parsed
+        .to_canonical_plexus()
+        .expect("ALTER WIRE CODEC renders canonically");
+    let reparsed = crate::statement::parse_statement(&rendered)
+        .expect("rendered ALTER WIRE CODEC parses as top-level statement");
+    assert_eq!(reparsed, nervix_models::Statement::AlterCodec(parsed));
+}
+
+#[test]
+fn fixed_point_and_alter_codec_completion_offer_only_valid_continuations() {
+    let as_input = "CREATE WIRE JSON CODEC meter_codec FROM WIRE SCHEMA meter_wire TO SCHEMA \
+                    meter ENCODE voltage AS ";
+    let as_suggestions = suggest_create_codec(as_input, as_input.len());
+    assert!(
+        as_suggestions.iter().any(|s| s == "FIXED POINT"),
+        "expected FIXED POINT suggestion, got {as_suggestions:?}"
+    );
+    let scale_input = "CREATE WIRE JSON CODEC meter_codec FROM WIRE SCHEMA meter_wire TO SCHEMA \
+                       meter ENCODE voltage AS FIXED POINT ";
+    let scale_suggestions = suggest_create_codec(scale_input, scale_input.len());
+    assert!(
+        scale_suggestions.iter().any(|s| s == "fixed_point_scale"),
+        "expected fixed_point_scale suggestion, got {scale_suggestions:?}"
+    );
+
+    let alter_input = "ALTER WIRE JSON CODEC meter_codec ";
+    let alter_ops = suggest_alter_codec(alter_input, alter_input.len());
+    for expected in ["SET WIRE SCHEMA", "SET SCHEMA", "SET ENCODE", "DROP ENCODE"] {
+        assert!(
+            alter_ops.iter().any(|s| s == expected),
+            "expected '{expected}' in {alter_ops:?}"
+        );
+    }
+
+    let wire_ref_input = "ALTER WIRE JSON CODEC meter_codec SET WIRE SCHEMA ";
+    let wire_ref = suggest_alter_codec(wire_ref_input, wire_ref_input.len());
+    assert!(
+        wire_ref.iter().any(|s| s == "ref:wire_json_schema"),
+        "expected ref:wire_json_schema, got {wire_ref:?}"
+    );
+    let cbor_ref_input = "ALTER WIRE CBOR CODEC meter_codec SET WIRE SCHEMA ";
+    let cbor_ref = suggest_alter_codec(cbor_ref_input, cbor_ref_input.len());
+    assert!(
+        cbor_ref.iter().any(|s| s == "ref:wire_cbor_schema"),
+        "expected ref:wire_cbor_schema, got {cbor_ref:?}"
+    );
+    let avro_ref_input = "ALTER WIRE AVRO CODEC meter_codec SET WIRE SCHEMA ";
+    let avro_ref = suggest_alter_codec(avro_ref_input, avro_ref_input.len());
+    assert!(
+        avro_ref.iter().any(|s| s == "ref:wire_avro_schema"),
+        "expected ref:wire_avro_schema, got {avro_ref:?}"
+    );
+}

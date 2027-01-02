@@ -653,6 +653,7 @@ checks = [
   "runtime::processor_branch_restore::tests::handover::shuttle_checks::shuttle_a_result_due_while_its_domain_is_drained_and_rebuilt_in_place_leaves_once",
   "runtime::processor_branch_restore::tests::shuttle_checks::shuttle_a_handed_over_restore_waits_for_a_lifecycle_installed_beside_its_attempt",
   "runtime::processor_branch_task::tests::accepted_work_shuttle::shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction",
+  "runtime::processor_branch_task::tests::required_wait_intake_shuttle::shuttle_arriving_row_racing_intake_pause_never_sleeps_with_state_present",
   "runtime::processor_branch_task::waiting_input::tests::shuttle_checks::shuttle_a_batch_is_taken_or_refused_once_while_its_branch_lets_go_and_reads_on",
   "runtime::processor_partition_moves::shuttle_tests::shuttle_a_claimed_branchs_build_gives_way_to_a_reset_and_is_asked_for_again",
   "runtime::processor_partition_moves::shuttle_tests::shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it",

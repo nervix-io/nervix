@@ -30,6 +30,7 @@ use base64_simd::AsOut as _;
 use chrono::DateTime;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_decimal::{DecimalDigits, DecimalValue, FixedPointBounds, FixedPointScale, i256};
 use nervix_duration_interchange::{Form as DurationForm, Written};
 use nervix_simd_kernels::JsonEscapeClassification;
 use thiserror::Error;
@@ -79,6 +80,9 @@ pub struct JsonColumnSpec {
     /// The form a duration column, and the duration elements of its lists, is written in; a
     /// duration column without one cannot be written.
     duration_form: Option<DurationForm>,
+    /// Fixed-point wire scale for a decimal column and its list elements, when written as exact
+    /// scaled JSON integers (`i64::MIN..=u64::MAX`) rather than native JSON decimal numbers.
+    fixed_point_scale: Option<FixedPointScale>,
 }
 
 impl JsonColumnSpec {
@@ -92,6 +96,7 @@ impl JsonColumnSpec {
             float32_encoding: Float32Encoding::Native,
             bytes_encoding: BytesEncoding::Base64,
             duration_form: None,
+            fixed_point_scale: None,
         }
     }
 
@@ -110,6 +115,13 @@ impl JsonColumnSpec {
     /// written in: ISO 8601 text as a JSON string, or a number of a unit.
     pub fn with_duration_form(mut self, form: DurationForm) -> Self {
         self.duration_form = Some(form);
+        self
+    }
+
+    /// The fixed-point scale for this field's decimal values and list elements when written as
+    /// scaled JSON integers.
+    pub fn with_fixed_point_scale(mut self, scale: FixedPointScale) -> Self {
+        self.fixed_point_scale = Some(scale);
         self
     }
 }
@@ -156,6 +168,9 @@ pub enum JsonWriteError {
     Duration { field: String, row: usize },
     #[error("JSON field '{field}' contains a decimal outside its declared digits at row {row}")]
     Decimal { field: String, row: usize },
+    /// The decimal cannot be written as an exact fixed-point integer; the refusal lies beneath.
+    #[error("JSON field '{field}' cannot be written as a fixed-point integer at row {row}")]
+    FixedPointDecimal { field: String, row: usize },
 }
 
 macro_rules! write_json_bytes {
@@ -188,8 +203,14 @@ enum JsonColumn<'a> {
     I64(&'a Int64Array),
     F32(&'a Float32Array),
     F64(&'a Float64Array),
-    Decimal128(&'a Decimal128Array),
-    Decimal256(&'a Decimal256Array),
+    Decimal128 {
+        values: &'a Decimal128Array,
+        fixed_point: Option<FixedPointScale>,
+    },
+    Decimal256 {
+        values: &'a Decimal256Array,
+        fixed_point: Option<FixedPointScale>,
+    },
     String {
         values: &'a StringArray,
         escapes: JsonEscapeClassification,
@@ -237,8 +258,12 @@ impl<'a> JsonColumns<'a> {
         let mut fields = Vec::with_capacity(specs.len());
         for (spec, array) in specs.iter().zip(batch.columns()) {
             let column = {
-                let mapping_input =
-                    JsonColumn::new(array.as_ref(), spec.bytes_encoding, spec.duration_form);
+                let mapping_input = JsonColumn::new(
+                    array.as_ref(),
+                    spec.bytes_encoding,
+                    spec.duration_form,
+                    spec.fixed_point_scale,
+                );
                 match mapping_input {
                     Ok(mapped_value) => Ok(mapped_value),
                     Err(report) => Err({
@@ -323,6 +348,7 @@ impl<'a> JsonColumn<'a> {
         array: &'a dyn Array,
         bytes_encoding: BytesEncoding,
         duration_form: Option<DurationForm>,
+        fixed_point_scale: Option<FixedPointScale>,
     ) -> error_stack::Result<Self, ColumnBuildError> {
         macro_rules! downcast {
             ($ty:ty, $variant:ident) => {
@@ -361,14 +387,24 @@ impl<'a> JsonColumn<'a> {
             return Ok(Self::String { values, escapes });
         }
         if let Some(offsets) = array.as_any().downcast_ref::<ListArray>() {
-            let elements = Self::new(offsets.values().as_ref(), bytes_encoding, duration_form)?;
+            let elements = Self::new(
+                offsets.values().as_ref(),
+                bytes_encoding,
+                duration_form,
+                fixed_point_scale,
+            )?;
             return Ok(Self::List {
                 offsets,
                 elements: Box::new(elements),
             });
         }
         if let Some(offsets) = array.as_any().downcast_ref::<FixedSizeListArray>() {
-            let elements = Self::new(offsets.values().as_ref(), bytes_encoding, duration_form)?;
+            let elements = Self::new(
+                offsets.values().as_ref(),
+                bytes_encoding,
+                duration_form,
+                fixed_point_scale,
+            )?;
             return Ok(Self::FixedList {
                 offsets,
                 elements: Box::new(elements),
@@ -377,12 +413,18 @@ impl<'a> JsonColumn<'a> {
         if let Some(values) = array.as_any().downcast_ref::<Decimal128Array>()
             && values.scale() >= 0
         {
-            return Ok(Self::Decimal128(values));
+            return Ok(Self::Decimal128 {
+                values,
+                fixed_point: fixed_point_scale,
+            });
         }
         if let Some(values) = array.as_any().downcast_ref::<Decimal256Array>()
             && values.scale() >= 0
         {
-            return Ok(Self::Decimal256(values));
+            return Ok(Self::Decimal256 {
+                values,
+                fixed_point: fixed_point_scale,
+            });
         }
         Err(Report::new(ColumnBuildError::Unsupported(
             array.data_type().clone(),
@@ -402,8 +444,8 @@ impl<'a> JsonColumn<'a> {
             Self::I64(values) => values.is_null(row),
             Self::F32(values) => values.is_null(row),
             Self::F64(values) => values.is_null(row),
-            Self::Decimal128(values) => values.is_null(row),
-            Self::Decimal256(values) => values.is_null(row),
+            Self::Decimal128 { values, .. } => values.is_null(row),
+            Self::Decimal256 { values, .. } => values.is_null(row),
             Self::String { values, .. } => values.is_null(row),
             Self::Bytes { values, .. } => values.is_null(row),
             Self::Datetime(values) => values.is_null(row),
@@ -481,8 +523,36 @@ impl<'a> JsonColumn<'a> {
                 }
             }
             Self::F64(values) => write_float!(values),
-            Self::Decimal128(values) => Self::write_decimal(values, position, row, spec, output)?,
-            Self::Decimal256(values) => Self::write_decimal(values, position, row, spec, output)?,
+            Self::Decimal128 {
+                values,
+                fixed_point,
+            } => match fixed_point {
+                Some(wire_scale) => Self::write_fixed_point_decimal(
+                    i256::from_i128(values.value(position)),
+                    values.precision(),
+                    values.scale(),
+                    *wire_scale,
+                    row,
+                    spec,
+                    output,
+                )?,
+                None => Self::write_decimal(values, position, row, spec, output)?,
+            },
+            Self::Decimal256 {
+                values,
+                fixed_point,
+            } => match fixed_point {
+                Some(wire_scale) => Self::write_fixed_point_decimal(
+                    values.value(position),
+                    values.precision(),
+                    values.scale(),
+                    *wire_scale,
+                    row,
+                    spec,
+                    output,
+                )?,
+                None => Self::write_decimal(values, position, row, spec, output)?,
+            },
             Self::String { values, escapes } => {
                 let value = values.value(position);
                 if escapes.row_needs_escape(position) {
@@ -555,6 +625,43 @@ impl<'a> JsonColumn<'a> {
             }));
         }
         write_json_bytes!(output.write_all(values.value_as_string(position).as_bytes()));
+        Ok(())
+    }
+
+    fn write_fixed_point_decimal(
+        unscaled: i256,
+        precision: u8,
+        scale: i8,
+        wire_scale: FixedPointScale,
+        row: usize,
+        spec: &JsonColumnSpec,
+        output: &mut impl io::Write,
+    ) -> error_stack::Result<(), JsonWriteError> {
+        let scale = u64::try_from(scale)
+            .assured("column construction checked that the Arrow decimal scale is nonnegative");
+        let digits = DecimalDigits::new(u64::from(precision), scale).map_err(|_| {
+            Report::new(JsonWriteError::Decimal {
+                field: spec.name.clone(),
+                row,
+            })
+        })?;
+        let decimal = DecimalValue::new(unscaled, digits).map_err(|_| {
+            Report::new(JsonWriteError::Decimal {
+                field: spec.name.clone(),
+                row,
+            })
+        })?;
+        let bounds = FixedPointBounds::new(i128::from(i64::MIN), i128::from(u64::MAX));
+        let integer = decimal
+            .to_fixed_point(wire_scale, bounds)
+            .map_err(|refusal| {
+                Report::new(refusal).change_context(JsonWriteError::FixedPointDecimal {
+                    field: spec.name.clone(),
+                    row,
+                })
+            })?;
+        let mut buffer = itoa::Buffer::new();
+        write_json_bytes!(output.write_all(buffer.format(integer).as_bytes()));
         Ok(())
     }
 

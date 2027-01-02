@@ -318,6 +318,8 @@ pub enum Identifier {
     Round,
     Ceil,
     Floor,
+    Fixed,
+    Point,
     File,
     Files,
     Include,

@@ -33,41 +33,42 @@ use meticulous::OptionExt as _;
 use thiserror::Error;
 
 use crate::{
-    AckWindow, AlterClient, AlterClientOperation, AlterDeduplicator, AlterDeduplicatorOperation,
-    AlterEmitter, AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterIngestor,
-    AlterIngestorOperation, AlterJunction, AlterParametrizer, AlterParametrizerOperation,
-    AlterPlacement, AlterPlacementOperation, AlterProcessorOperation, AlterReingestor, AlterRelay,
-    AlterRelayOperation, AlterReorderer, AlterReordererOperation, AlterSchema,
-    AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation, Assignment, AssignmentTarget,
-    AssignmentTargetScope, AvroType, Backup, BackupCapture, BackupResources, BackupScope,
-    BinaryOperator, CborType, ClientConfigEntry, ClientIngestMode, ClientResourceMount,
-    CodecEncodingRule, CodecJaqTransformations, CodecName, CodecWireFormat,
-    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientBigQuery, CreateClientClickHouse,
-    CreateClientElasticsearch, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
-    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
-    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
-    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry,
-    CreateClientSnowflake, CreateClientSqs, CreateClientSyslog, CreateClientWebsockets,
-    CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator, CreateEmitter,
-    CreateEndpoint, CreateGenerator, CreateInferencer, CreateIngestor, CreateJunction,
-    CreateLookup, CreateParametrizer, CreatePlacement, CreateReingestor, CreateRelay,
-    CreateReorderer, CreateSchema, CreateSignalingProtocol, CreateUdf, CreateVhost,
-    CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DescribeBackup,
-    DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy, EmitterBody,
-    EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy, EmitterValueMapping,
-    EnvelopeClause, ExistingUserPolicy, Expression, FieldReference, FieldScope, Float64Literal,
-    FlushPolicy, InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
-    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
-    InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
-    InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
-    MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
-    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
-    ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutputs, ProtobufConfigKey, RangeOperator, RelayName,
-    RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
-    RetryPolicy, RouteConstruction, RouteParametrization, SchemaField, SignalingProtocolName,
-    SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement, SubscriptionLiteral,
-    TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
+    AckWindow, AlterClient, AlterClientOperation, AlterCodec, AlterCodecOperation,
+    AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter, AlterEmitterOperation,
+    AlterGenerator, AlterGeneratorOperation, AlterIngestor, AlterIngestorOperation, AlterJunction,
+    AlterParametrizer, AlterParametrizerOperation, AlterPlacement, AlterPlacementOperation,
+    AlterProcessorOperation, AlterReingestor, AlterRelay, AlterRelayOperation, AlterReorderer,
+    AlterReordererOperation, AlterSchema, AlterSchemaOperation, AlterWireSchema,
+    AlterWireSchemaOperation, Assignment, AssignmentTarget, AssignmentTargetScope, AvroType,
+    Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator, CborType,
+    ClientConfigEntry, ClientIngestMode, ClientResourceMount, CodecEncodingRule,
+    CodecJaqTransformations, CodecName, CodecWireFormat, CorrelationTimeoutAction,
+    CreateClientAzureBlob, CreateClientBigQuery, CreateClientClickHouse, CreateClientElasticsearch,
+    CreateClientGcs, CreateClientHttp, CreateClientIcebergRest, CreateClientKafka,
+    CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel,
+    CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq,
+    CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSnowflake, CreateClientSqs,
+    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator,
+    CreateDeduplicator, CreateEmitter, CreateEndpoint, CreateGenerator, CreateInferencer,
+    CreateIngestor, CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement,
+    CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateSignalingProtocol,
+    CreateUdf, CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema,
+    DescribeBackup, DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy,
+    EmitterBody, EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy,
+    EmitterValueMapping, EnvelopeClause, ExistingUserPolicy, Expression, FieldReference,
+    FieldScope, Float64Literal, FlushPolicy, InferencerInputSource, InferencerStateDeclaration,
+    InferencerStateInitial, InferencerTensorDeclaration, InferencerTensorDimension,
+    InferencerTensorMapping, InferencerTensorSchema, IngestTimestampSource, IngestorInput,
+    Inheritance, InputCollectPolicy, InspectionFormat, Invocation, JsonType, Literal,
+    MaterializedStateDependency, MaterializedStatePolicy, MembershipOperator, Model, ModelName,
+    MongoDbConflictAction, MySqlConflictAction, NamePosition, NodeParametrization,
+    ParametrizerName, ParametrizerPartitions, ParseAsType, PostgresConflictAction,
+    ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, ProtobufConfigKey, RangeOperator,
+    RelayName, RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
+    RestoreState, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
+    SignalingProtocolName, SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement,
+    SubscriptionLiteral, TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit,
+    WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -1034,6 +1035,7 @@ impl Statement {
             Self::AlterWireJsonSchema(alter) => alter_json_wire_schema_to_canonical_plexus(alter),
             Self::AlterWireCborSchema(alter) => alter_cbor_wire_schema_to_canonical_plexus(alter),
             Self::AlterWireAvroSchema(alter) => alter_avro_wire_schema_to_canonical_plexus(alter),
+            Self::AlterCodec(alter) => alter.to_canonical_plexus(),
             Self::AlterRelay(alter) => alter.to_canonical_plexus(),
             Self::AlterJunction(alter) => alter.to_canonical_plexus(),
             Self::AlterDeduplicator(alter) => alter.to_canonical_plexus(),
@@ -1622,6 +1624,35 @@ impl AlterSchema {
         Ok(format!(
             "ALTER SCHEMA {} {operations};",
             self.schema.as_str()
+        ))
+    }
+}
+
+impl AlterCodec {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let operations = self
+            .operations
+            .iter()
+            .map(|operation| match operation {
+                AlterCodecOperation::SetWireSchema { wire_schema } => {
+                    format!("SET WIRE SCHEMA {}", wire_schema.as_str())
+                }
+                AlterCodecOperation::SetSchema { schema } => {
+                    format!("SET SCHEMA {}", schema.as_str())
+                }
+                AlterCodecOperation::SetEncode { rule } => {
+                    format!("SET ENCODE {}", codec_encoding_rule_to_plexus(rule))
+                }
+                AlterCodecOperation::DropEncode { field } => {
+                    format!("DROP ENCODE {}", field.as_str())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!(
+            "ALTER {} CODEC {} {operations};",
+            self.kind.head_phrase(),
+            self.codec.as_str()
         ))
     }
 }

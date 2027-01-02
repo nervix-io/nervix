@@ -338,6 +338,9 @@ impl RelayProcessorNode {
         snapshot: &'a DomainExecutionSnapshot,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            if !self.pending_materialized.is_empty() {
+                return;
+            }
             let domain_clock = branch.domain_clock.clone();
             let mut due_relays = Vec::new();
             for (relay, collector) in &self.input_collectors {
@@ -896,8 +899,15 @@ impl RelayProcessorNode {
                 break;
             };
             let input_relay = waiting.input_relay.clone();
+            let len_before = self.pending_materialized.len();
             self.execute_input(branch, &input_relay, ProcessorInput::Parked)
                 .await;
+            // Every parked batch of this branch depends on the same materialized state. If the
+            // front batch still waits, leave it first in line and stop so later batches never
+            // overtake it if state arrives next.
+            if self.pending_materialized.len() >= len_before {
+                break;
+            }
         }
     }
 
@@ -944,8 +954,8 @@ impl RelayProcessorNode {
     }
 
     /// Leaves `input` waiting for a `REQUIRED WAIT` dependency that is absent. A batch that arrived
-    /// parks behind the messages that wait already. A parked message never left its park, and goes
-    /// behind the others, which the same retry takes up next.
+    /// parks behind the messages that wait already. A parked message never left its park and stays
+    /// first in line so arrival order is preserved.
     fn wait_for_dependency(
         &mut self,
         branch: &BranchRuntime,
@@ -962,7 +972,7 @@ impl RelayProcessorNode {
                     .fault_injection
                     .record_materialized_wait_if_armed(&branch.domain, self.kind, &self.processor);
             }
-            ProcessorInput::Parked => self.pending_materialized.rotate_left(1),
+            ProcessorInput::Parked => {}
         }
     }
 
@@ -992,6 +1002,14 @@ impl RelayProcessorNode {
         input: ProcessorInput,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            // While an earlier batch is already parked on `REQUIRED WAIT`, any later batch drained
+            // from the relay or a collector during a drain/stop parks behind it directly so it can
+            // never overtake the front batch if state arrives meanwhile.
+            if matches!(input, ProcessorInput::Arrived(_)) && !self.pending_materialized.is_empty()
+            {
+                self.wait_for_dependency(branch, incoming_relay, input);
+                return;
+            }
             let execution_now = match self.begin_input(branch) {
                 Ok(execution_now) => execution_now,
                 Err(error) => {
@@ -2660,13 +2678,18 @@ impl RelayProcessorNode {
     }
 
     /// The deadlines of what this processor buffers. The flush of a route whose rows may not leave
-    /// yet is none of them, however long it has been due.
+    /// yet is none of them, however long it has been due. Collected-input deadlines wait while a
+    /// parked `REQUIRED WAIT` batch holds the branch so nothing flushes behind it until state
+    /// arrives (a force flush still empties collectors during drains and stops).
     pub(super) fn buffer_deadlines(&self) -> Vec<BranchBufferDeadline> {
-        let mut deadlines = self
-            .input_collectors
-            .values()
-            .filter_map(RuntimeInputCollector::deadline)
-            .collect::<Vec<_>>();
+        let mut deadlines = if self.pending_materialized.is_empty() {
+            self.input_collectors
+                .values()
+                .filter_map(RuntimeInputCollector::deadline)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         if self.may_release_held_rows() {
             deadlines.extend(self.operation.output_routes().buffer_deadlines());
         }
@@ -2678,9 +2701,11 @@ impl RelayProcessorNode {
         clock: &DomainClock,
         snapshot: &DomainExecutionSnapshot,
     ) -> BranchBufferTimingResult<bool> {
-        for collector in self.input_collectors.values() {
-            if collector.is_due(clock, snapshot)? {
-                return Ok(true);
+        if self.pending_materialized.is_empty() {
+            for collector in self.input_collectors.values() {
+                if collector.is_due(clock, snapshot)? {
+                    return Ok(true);
+                }
             }
         }
         if !self.may_release_held_rows() {

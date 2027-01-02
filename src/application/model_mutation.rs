@@ -127,6 +127,11 @@ impl ModelAlteration {
                 kind: "AVRO wire schema",
                 mutation: RegistryMutation::AlterWireAvroSchema(alter),
             },
+            Statement::AlterCodec(alter) => Self {
+                model: ModelName::from(&alter.codec),
+                kind: "codec",
+                mutation: RegistryMutation::AlterCodec(alter),
+            },
             Statement::AlterRelay(alter) => Self {
                 model: ModelName::from(&alter.relay),
                 kind: "relay",
@@ -2388,6 +2393,7 @@ impl SessionServiceImpl {
             | Statement::AlterWireJsonSchema(_)
             | Statement::AlterWireCborSchema(_)
             | Statement::AlterWireAvroSchema(_)
+            | Statement::AlterCodec(_)
             | Statement::AlterRelay(_)
             | Statement::AlterJunction(_)
             | Statement::AlterDeduplicator(_)

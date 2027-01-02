@@ -39,8 +39,8 @@ transformations whose programs decide the payload's shape.
 | --- | --- | --- |
 | Vocabulary | `nervix-models`, `schema.rs` | One wire type enum per format: `JsonType`, `CborType` and the recursive `AvroType`, whose `Array` boxes its item type. `WireSchemaStrictness`, and the wire schema Models `CreateWireSchema<T>`, `AlterWireSchema<T>` and `WireSchemaField<T>`, generic over the format's type so a field can only hold a type of its own format. |
 | Primitives | `nervix-duration-interchange` | A signed count of nanoseconds outside Nervix: ISO 8601 duration text read and written through jiff, the whole and the float count of a unit with its rounding directions, and the exact conversion between nanoseconds and the binary64 float nearest to them in a unit. It names nothing in Nervix. |
-| Vocabulary | `nervix-models`, `statement.rs`, `statement/codec_encoding.rs` and `canonical.rs` | The codec Model `CreateCodec` with its `CodecWireFormat`, the `CodecEncodingRule` list, `CodecEncoding` (`Rfc3339`, `Base64`, `Iso8601`, `Nanos`, and `Micros`, `Millis` and `Seconds` with their optional `DurationRounding`); `ResolvedCodecWireFormat` and `WireSchemaLookup`, which pair each format with a wire schema of its own kind; the canonical rendering of wire schemas and rules. |
-| Language | `nervix-plexus`, `schema` and `codec` | One type parser per format, the wire schema statements each format instantiates from one generic parser, the required `MODE`, and the codec's `ENCODE` clause. Completion reads the same parsers, so a field position suggests exactly its own format's types. |
+| Vocabulary | `nervix-models`, `statement.rs`, `statement/codec_encoding.rs` and `canonical.rs` | The codec Model `CreateCodec` with its `CodecWireFormat`, the `CodecEncodingRule` list, `CodecEncoding` (`Rfc3339`, `Base64`, `Iso8601`, `Nanos`, `Micros`, `Millis` and `Seconds` with their optional `DurationRounding`, and `FixedPoint { scale }` with validated `0..=76` `FixedPointScale`), kinded `AlterCodec` (`WireCodecKind` and `AlterCodecOperation`), `ResolvedCodecWireFormat` and `WireSchemaLookup`, which pair each format with a wire schema of its own kind; the canonical rendering of wire schemas, rules and codec alterations. |
+| Language | `nervix-plexus`, `schema` and `codec` | One type parser per format, the wire schema statements each format instantiates from one generic parser, the required `MODE`, the codec's `ENCODE` clause including `FIXED POINT <n>`, and kinded `ALTER WIRE JSON\|CBOR\|AVRO CODEC`. Completion reads the same parsers, so a field position suggests exactly its own format's types and a codec alteration suggests only wire schemas of its head's format. |
 | Decisions | Registry validation, `src/registry/validation/wire.rs` | The binding rule: one `WireTypeBinding` implementation per format, the typed `WireBindingRefusal`, the field set and optionality checks, and the checks of every `ENCODE` rule. |
 | Decisions | The activation plan, `src/registry/domain_activation_plan.rs` | `PlannedCodec`, which carries the codec's compiled schema, its rules and the wire schema its format resolved to, so the runtime never looks a wire schema up again. |
 | Engines and infrastructure | The codec engine, `src/runtime_schema.rs` with `runtime_schema/cbor.rs` and `runtime_schema/batch_container.rs` | Compiled codecs; decoding a JSON payload through simd-json's borrowed values, a CBOR payload through `ciborium::Value` and an Avro payload through an Avro datum, each directly into typed Arrow builders; the CBOR and Avro encoders; batch containers; bounded encoding under `MAX SIZE`. It knows no relay, branch, schedule or registry. |
@@ -111,7 +111,7 @@ reads for lists.
 | `DATETIME` | `string` under `RFC3339` | `text` under `RFC3339` | `string` under `RFC3339` |
 | `BYTES` | `string` under `BASE64` | `bytes`, no rule | `bytes`, no rule; `string` under `BASE64` |
 | `DURATION` | `string` under `ISO8601`; `integer` or `number` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `text` under `ISO8601`; `integer` or `float` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `string` under `ISO8601`; `long` or `double` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
-| `DECIMAL<p, s>` | `number`, also as the innermost element of an `array` | `decimal`, only as a declared field | `decimal<p, s>` with matching digits, including as an array item |
+| `DECIMAL<p, s>` | `number` without a rule, or `integer` under `FIXED POINT <n>`; also as the innermost element of an `array` (as JSON decimal numbers without a rule, or as JSON integers under `FIXED POINT <n>`) | `decimal` without a rule (scalar only); `integer` under `FIXED POINT <n>`, or as the innermost element of an `array` under `FIXED POINT <n>` | `decimal<p, s>` with matching digits (no rule), or `int` / `long` under `FIXED POINT <n>`, including as an array item |
 | `ARRAY` and `VEC`, any nesting | `array` | `array` | `array<item>` nested exactly as deep, with `item` binding the innermost element by this table |
 
 JSON and CBOR `integer` bind every integer width, and the decoder checks each value against the
@@ -124,16 +124,27 @@ count of nanoseconds, so it binds the text type of each format under `ISO8601` a
 the float type under a unit rule, and in AVRO only the 64-bit ones, `long` and `double`: `int` and
 `float` would narrow it.
 
-JSON binds a decimal to `number`, or a list of decimals to `array`. The reader uses the number's
-original digits, applying its exponent and checking precision and scale without rounding. The
-writer emits those digits as a number. A JSON decimal field needs no `ENCODE` rule.
+JSON binds a decimal to `number`, or a list of decimals to `array`, without an `ENCODE` rule;
+the reader uses the number's original digits, applying its exponent and checking precision and
+scale without rounding, and the writer emits those digits as a number. Under
+`ENCODE <field> AS FIXED POINT <n>` (`0 <= n <= 76`), JSON binds a `DECIMAL<p, s>` of either
+storage width to `integer`, or a list of them to `array` whose elements are JSON integers
+(`i64::MIN..=u64::MAX`), representing `integer / 10^n` with exact checked arithmetic.
 
-AVRO and CBOR carry `DECIMAL` directly. Each native binding needs a declaration of the decimal
-wire type. AVRO matches the internal precision and scale exactly. CBOR uses the exponent in the
-payload to read the value at the internal field's scale. A bare CBOR array has no declaration for
-decimal elements, so the binding rejects a list of them. The fixed SYSLOG format refuses a
-decimal field with `RegistryError::CodecDecimalField`, naming the codec and field.
-See [Decimal Wire Fields](./schemas-and-codecs.md#decimal-wire-fields).
+AVRO and CBOR carry `DECIMAL` either natively or as exact scaled integers under
+`ENCODE <field> AS FIXED POINT <n>`:
+
+- Native bindings need a declaration of the decimal wire type and refuse `FIXED POINT`. AVRO
+  `decimal<p, s>` matches the internal precision and scale exactly, including inside arrays. CBOR
+  `decimal` uses tag 4 in scalar fields; a bare CBOR `array` without `FIXED POINT` rejects decimal
+  elements because CBOR arrays carry no item type declaration.
+- Fixed-point bindings carry `DECIMAL<p, s>` of either storage width as CBOR `integer` or `array`
+  (native CBOR major types 0 and 1, `-2^64..=2^64 - 1`, never bignum tags 2/3) or AVRO `int`
+  (`i32`), `long` (`i64`) and arrays thereof. Binding any of those integer wire types to a
+  `DECIMAL<p, s>` without `FIXED POINT` is refused with `EncodingRequired`.
+
+The fixed SYSLOG format refuses a decimal field with `RegistryError::CodecDecimalField`, naming
+the codec and field. See [Decimal Wire Fields](./schemas-and-codecs.md#decimal-wire-fields).
 
 Validation reports any other refusal as `RegistryError::IncompatibleSchema`, naming the codec and
 the field, with one of four typed reasons:
@@ -155,13 +166,17 @@ a definition of another kind; a reference the kind does not hold is `MissingRefe
 ## Encoding Rules
 
 `ENCODE <field> AS <rule>`, with further rules after commas, follows a codec's `TO SCHEMA` clause.
-A rule is `RFC3339`, `BASE64`, `ISO8601`, `NANOS`, or `MICROS`, `MILLIS` or `SECONDS` followed by
-an optional rounding word, `ROUND`, `CEIL` or `FLOOR`; `ISO8601` and `NANOS` carry every value
-exactly, so the grammar takes no rounding word after them. Its rules name internal schema fields,
-and validation refuses, as the codec's `RegistryError::InvalidModel`, a rule naming no field of the
+A rule is `RFC3339`, `BASE64`, `ISO8601`, `NANOS`, `MICROS`, `MILLIS` or `SECONDS` followed by an
+optional rounding word (`ROUND`, `CEIL` or `FLOOR`), or `FIXED POINT <n>` where `n` is an
+explicit nonnegative integer scale from `0` to `76` (`DecimalDigits::MAX_PRECISION`). `ISO8601`,
+`NANOS` and `FIXED POINT <n>` take no rounding word. Its rules name internal schema fields, and
+validation refuses, as the codec's `RegistryError::InvalidModel`, a rule naming no field of the
 schema, a second rule for one field, and a rule whose field's innermost element is not the rule's
-type: `DATETIME` for `RFC3339`, `BYTES` for `BASE64`, `DURATION` for the other five. A `SYSLOG`
-codec takes no rule.
+type: `DATETIME` for `RFC3339`, `BYTES` for `BASE64`, `DURATION` for the duration rules, and
+`DECIMAL<p, s>` for `FIXED POINT <n>`. A `SYSLOG` codec takes no rule. Schemaful codecs also
+support kinded `ALTER WIRE JSON|CBOR|AVRO CODEC <name>` with comma-separated `SET WIRE SCHEMA`,
+`SET SCHEMA`, `SET ENCODE <field> AS <rule>` and `DROP ENCODE <field>` operations applied in
+written order and validated against the complete candidate graph.
 
 For a `DATETIME` or `BYTES` a rule declares the interchange the representation already fixes: every
 pair the table binds has exactly one representation, and validation requires the rule exactly where
@@ -201,6 +216,18 @@ payload.
   float nearest to those nanoseconds is the float itself. A value outside the 64-bit nanosecond
   range, a float that is not finite and a float finer than a nanosecond, such as `0.0000000001`
   under `SECONDS`, refuse the payload. A rounding word has no effect on reading.
+- `FIXED POINT <n>` (`0 <= n <= 76`) maps a `DECIMAL<p, s>` of either 128-bit or 256-bit width
+  to and from a wire integer whose value is `integer / 10^n`. `nervix-decimal` owns both
+  conversions (`DecimalValue::from_fixed_point` and `DecimalValue::to_fixed_point`) using checked
+  exact integer arithmetic with no float intermediates, no implicit rounding, no truncation, and no
+  sign wrap. On read, reducing from a wire scale finer than `s` succeeds when trailing digits are
+  zero and refuses with `RescaleRefusal::LostDigit` when any nonzero digit would be discarded; a
+  rescaled value exceeding `p` digits refuses with `RescaleRefusal::TooManyDigits`. On write, a
+  value with nonzero digits beyond scale `n` refuses its row with `FixedPointWriteRefusal::LostDigit`,
+  and a scaled integer outside the target wire integer's range (`i64::MIN..=u64::MAX` for JSON
+  `integer`, `-2^64..=2^64 - 1` native CBOR major types 0/1 for CBOR `integer`, `i32` for AVRO
+  `int`, `i64` for AVRO `long`) refuses its row with `FixedPointWriteRefusal::OutOfRange`. Neither
+  refusal prints the value, so `SENSITIVE` decimal fields never leak.
 - A rule on a list field governs the innermost scalar elements at every depth, and only them.
 
 `nervix-duration-interchange` owns both readings and every writing, worked out exactly on the
@@ -394,6 +421,9 @@ keeps the report beneath the record it rejects or the encoding it could not star
 | `tests/features/runtime/decimal_wire_schemas.feature` | Independent AVRO and CBOR fixtures cross one- and three-node graphs. The scenarios check both decimal widths, AVRO list items, the emitted record and batch bytes, and refusals at binding and decoding. |
 | `tests/features/runtime/bytes_functions.feature` | `BASE64` ingestion and emission through JSON and AVRO strings. |
 | `tests/features/runtime/schema_type_strictness.feature` | A datetime in a JSON string requires `RFC3339`. |
+| `tests/features/runtime/fixed_point_codecs.feature` | Fixed-point `ENCODE <field> AS FIXED POINT <n>` round trips across JSON, CBOR and AVRO, both decimal storage widths, zero/negative/trailing-zero/above-and-below scales, optional nulls, nested `VEC` lists, sensitive out-of-range and lossy row refusals, and kinded `ALTER WIRE JSON\|CBOR\|AVRO CODEC` in-place updates, on one and three nodes. |
+| Bolero `codec-fixed-point-rules` and `codec-fixed-point-malformed` | Every `FIXED POINT` scale (`0..=76`) across JSON, CBOR and AVRO (`int` and `long`), 128-bit and 256-bit decimals, scalar and `VEC`/`ARRAY` containers, optional nulls and sensitive fields round-trips or refuses with the exact `FixedPointWriteRefusal` without leaking sensitive values; malformed or overflowing wire payloads fail with typed field errors and preserve neighboring rows. |
+| Bolero `decimal-fixed-point` and Kani `decimal-fixed-point-scale`, `decimal-fixed-point-read`, `decimal-fixed-point-write` ([Kani Proofs](./kani-proofs.md)) | Independent big-integer reference checks and Kani proofs over `FixedPointScale::new`, `DecimalValue::from_fixed_point` and `DecimalValue::to_fixed_point` with witnesses and negative weakening counterexamples. |
 | `tests/features/runtime/duration_codecs.feature` | Every duration rule through JSON, CBOR and AVRO in both directions, scalar fields and lists, the rounding table row by row, a refused row reaching its emitter's error route with error code `codec`, a JSON refusal inside a list naming its field and row, decode refusals, the JAQ view's ISO 8601 text and every creation-time refusal, on one and three nodes. |
 | `tests/features/runtime/emitter_batch_containers.feature` | Each format's batch container and its read back. |
 | `tests/features/web-console/visual_create_schema.feature` and `visual_create_codec.feature` | Each format's editor and the codec form's rules, a coarse duration unit's rounding word among them, through the canonical command. |

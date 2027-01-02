@@ -855,7 +855,7 @@ impl<'graph> GraphDeclarations<'graph> {
         } = junction;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from, CollectedFor::EachBranch)?;
-        holdings.add_waiting_input(materialized_state, parametrized_by);
+        holdings.add_waiting_input(&[from], materialized_state, parametrized_by)?;
         holdings.add_routes(output_routes, NonZeroU64::MIN)?;
         Ok(holdings.of_processor(*memory_request, parametrized_by))
     }
@@ -881,7 +881,7 @@ impl<'graph> GraphDeclarations<'graph> {
         } = deduplicator;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from, CollectedFor::EachBranch)?;
-        holdings.add_waiting_input(materialized_state, parametrized_by);
+        holdings.add_waiting_input(&[from], materialized_state, parametrized_by)?;
         holdings.add(
             PlannedHoldingKind::RememberedKeys,
             held_per(parametrized_by.parametrizer()),
@@ -914,7 +914,7 @@ impl<'graph> GraphDeclarations<'graph> {
         } = reorderer;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from, CollectedFor::EachBranch)?;
-        holdings.add_waiting_input(materialized_state, parametrized_by);
+        holdings.add_waiting_input(&[from], materialized_state, parametrized_by)?;
         holdings.add(
             PlannedHoldingKind::OrderingKeys,
             held_per(parametrized_by.parametrizer()),
@@ -949,7 +949,7 @@ impl<'graph> GraphDeclarations<'graph> {
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(left, CollectedFor::EachBranch)?;
         holdings.add_inputs(right, CollectedFor::EachBranch)?;
-        holdings.add_waiting_input(materialized_state, parametrized_by);
+        holdings.add_waiting_input(&[left, right], materialized_state, parametrized_by)?;
         holdings.add(
             PlannedHoldingKind::WaitingRecords,
             held_per(parametrized_by.parametrizer()),
@@ -985,7 +985,7 @@ impl<'graph> GraphDeclarations<'graph> {
         };
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from, CollectedFor::EachBranch)?;
-        holdings.add_waiting_input(materialized_state, parametrized_by);
+        holdings.add_waiting_input(&[from], materialized_state, parametrized_by)?;
         holdings.add(
             PlannedHoldingKind::WindowState,
             held_per(parametrized_by.parametrizer()),
@@ -1020,7 +1020,7 @@ impl<'graph> GraphDeclarations<'graph> {
         } = inferencer;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from, CollectedFor::EachBranch)?;
-        holdings.add_waiting_input(materialized_state, parametrized_by);
+        holdings.add_waiting_input(&[from], materialized_state, parametrized_by)?;
         if state.is_some() {
             holdings.add(
                 PlannedHoldingKind::CarriedState,
@@ -1061,7 +1061,7 @@ impl<'graph> GraphDeclarations<'graph> {
         } = limits;
         let mut holdings = NodeHoldings::of(self, node);
         holdings.add_inputs(from, CollectedFor::EachBranch)?;
-        holdings.add_waiting_input(materialized_state, parametrized_by);
+        holdings.add_waiting_input(&[from], materialized_state, parametrized_by)?;
         let per = held_per(parametrized_by.parametrizer());
         // The guest names each row it is done with, whenever it likes. A batch stays as long as one
         // of its rows waits for that.
@@ -1289,13 +1289,15 @@ impl<'a, 'graph> NodeHoldings<'a, 'graph> {
         Ok(())
     }
 
-    /// Adds the batches a processor holds until the state is there that a `REQUIRED WAIT` names.
-    /// The processor reads on meanwhile, so nothing limits how many gather.
+    /// Adds the one batch a processor branch holds while it waits for a `REQUIRED WAIT` state.
+    /// Once a batch parks, the branch stops reading further input until its state arrives, so it
+    /// holds at most one batch from whichever input produces the largest one.
     fn add_waiting_input(
         &mut self,
+        inputs: &[&ProcessorInputs],
         dependencies: &[MaterializedStateDependency],
         parametrized_by: &NodeParametrization,
-    ) {
+    ) -> error_stack::Result<(), MemoryPlanningError> {
         let waits = dependencies
             .iter()
             .any(|dependency| match &dependency.policy {
@@ -1304,13 +1306,62 @@ impl<'a, 'graph> NodeHoldings<'a, 'graph> {
                     false
                 }
             });
-        if waits {
-            self.add(
-                PlannedHoldingKind::WaitingInput,
-                held_per(parametrized_by.parametrizer()),
-                without_limit(UnlimitedHolding::NoLimitToDeclare),
-            );
+        if !waits {
+            return Ok(());
         }
+        let mut largest_bytes = 0u64;
+        let mut unlimited = None::<UnlimitedHolding>;
+        let mut include = |limit: HoldingLimit| match limit {
+            HoldingLimit::Bytes(bytes) => largest_bytes = largest_bytes.max(bytes),
+            HoldingLimit::Unlimited {
+                known_bytes,
+                because,
+            } => {
+                largest_bytes = largest_bytes.max(known_bytes);
+                if unlimited.is_none() {
+                    unlimited = Some(because);
+                }
+            }
+        };
+        for input in inputs {
+            let ProcessorInputs {
+                from,
+                r#where: _,
+                collect_policy,
+            } = input;
+            match collect_policy {
+                Some(InputCollectPolicy {
+                    collect_for: _,
+                    max_batch_size: Some(size),
+                }) => include(HoldingLimit::Bytes(declared_bytes(
+                    self.node,
+                    SizeClause::Collect,
+                    size,
+                )?)),
+                Some(InputCollectPolicy {
+                    collect_for: _,
+                    max_batch_size: None,
+                }) => include(without_limit(UnlimitedHolding::CollectWithoutMaxBatchSize)),
+                None => {
+                    for relay in from {
+                        include(self.graph.relay(self.node, relay)?.written.limit());
+                    }
+                }
+            }
+        }
+        let limit = match unlimited {
+            Some(because) => HoldingLimit::Unlimited {
+                known_bytes: largest_bytes,
+                because,
+            },
+            None => HoldingLimit::Bytes(largest_bytes),
+        };
+        self.add(
+            PlannedHoldingKind::WaitingInput,
+            held_per(parametrized_by.parametrizer()),
+            limit,
+        );
+        Ok(())
     }
 
     /// Adds what the routes hold until their flush: `buffers` buffers for each branch of the relay a

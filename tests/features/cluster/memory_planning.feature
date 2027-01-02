@@ -484,15 +484,16 @@ Feature: Nervix plans memory for every graph node before it runs
           for each branch of by_tenant, output to joined: 1MiB
           partitions 0-3: 25 branches of by_tenant each, planned 75MiB each, on node-
       """
-    # Input goes on arriving while a processor waits for state, so nothing limits what waits. What the
-    # arms of a route send gathers until the route flushes.
+    # Once a branch parks a batch waiting for required state, it stops reading further input, so it
+    # holds at most one batch from joined (1MiB). What the arms of a route send gathers until the
+    # route flushes.
     And the last command output contains
       """
-      junction enrich: planned at least 200MiB, the most it can hold
-          for each branch of by_tenant, input waiting for required state: no size limit
+      junction enrich: planned 300MiB, the most it can hold
+          for each branch of by_tenant, input waiting for required state: 1MiB
           for each branch of by_tenant, output to enriched: 1MiB
           for each branch of by_tenant, error records for failed: 1MiB
-          partitions 0-3: 25 branches of by_tenant each, planned at least 50MiB each, on node-
+          partitions 0-3: 25 branches of by_tenant each, planned 75MiB each, on node-
       """
     And the last command output contains
       """

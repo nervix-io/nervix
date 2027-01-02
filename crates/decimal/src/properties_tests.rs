@@ -26,9 +26,10 @@ use bolero::TypeGenerator;
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{
-    Addition, BytesRefusal, DecimalDigits, DecimalValue, Division, Multiplication, ProductRefusal,
-    Remainder, RescaleRefusal, Rounding, RoundingRule, ScaleComparison, TextRefusal, Unscaled,
-    ValueRefusal, i256,
+    Addition, BytesRefusal, DecimalDigits, DecimalValue, Division, FixedPointBounds,
+    FixedPointScale, FixedPointWriteRefusal, Multiplication, ProductRefusal, Remainder,
+    RescaleRefusal, Rounding, RoundingRule, ScaleComparison, TextRefusal, Unscaled, ValueRefusal,
+    i256,
 };
 
 /// Digits drawn from any byte pair: a precision of 1 to 76 and a scale of 0 to it.
@@ -856,6 +857,138 @@ fn bolero_a_value_rounds_to_the_multiple_its_rule_names() {
                 if let Ok(exact) = value.rescale(target) {
                     assert_eq!(rescaled, Ok(exact), "{value} moves exactly into {target:?}");
                 }
+            }
+        });
+}
+
+#[derive(Debug, Clone, Copy, Default, TypeGenerator)]
+struct FixedPointCase {
+    value: ValueCase,
+    wire_integer: i128,
+    wire_scale_raw: u8,
+    bound_choice: u8,
+}
+
+#[test]
+fn bolero_fixed_point_conversions_match_the_big_integer_reference() {
+    bolero::check!()
+        .with_iterations(512)
+        .with_max_len(96)
+        .with_type::<FixedPointCase>()
+        .for_each(|case| {
+            let value = case.value.value();
+            let digits = value.digits();
+            let wire_scale_u8 = case.wire_scale_raw % (FixedPointScale::MAX_SCALE + 1);
+            let wire_scale = FixedPointScale::new(u64::from(wire_scale_u8))
+                .assured("drawn fixed-point scale is within 0..=76");
+            let bounds = match case.bound_choice % 4 {
+                0 => FixedPointBounds::new(i128::from(i32::MIN), i128::from(i32::MAX)),
+                1 => FixedPointBounds::new(i128::from(i64::MIN), i128::from(i64::MAX)),
+                2 => FixedPointBounds::new(i128::from(i64::MIN), i128::from(u64::MAX)),
+                _ => FixedPointBounds::new(-i128::from(u64::MAX) - 1, i128::from(u64::MAX)),
+            };
+
+            // Read reference: wire_integer / 10^wire_scale into DECIMAL<p, s>.
+            let raw = BigInt::from(case.wire_integer);
+            let precision_bound = big_ten_to(u64::from(digits.precision()));
+            let expected_read = match digits.scale().cmp(&wire_scale_u8) {
+                Ordering::Equal => {
+                    if raw.abs() < precision_bound {
+                        Ok(raw)
+                    } else {
+                        Err(RescaleRefusal::TooManyDigits {
+                            precision: digits.precision(),
+                        })
+                    }
+                }
+                Ordering::Greater => {
+                    let scaled = raw * big_ten_to(u64::from(digits.scale() - wire_scale_u8));
+                    if scaled.abs() < precision_bound {
+                        Ok(scaled)
+                    } else {
+                        Err(RescaleRefusal::TooManyDigits {
+                            precision: digits.precision(),
+                        })
+                    }
+                }
+                Ordering::Less => {
+                    let factor = big_ten_to(u64::from(wire_scale_u8 - digits.scale()));
+                    if !(&raw % &factor).is_zero() {
+                        Err(RescaleRefusal::LostDigit {
+                            scale: digits.scale(),
+                        })
+                    } else {
+                        let scaled = raw / factor;
+                        if scaled.abs() < precision_bound {
+                            Ok(scaled)
+                        } else {
+                            Err(RescaleRefusal::TooManyDigits {
+                                precision: digits.precision(),
+                            })
+                        }
+                    }
+                }
+            };
+            let actual_read = DecimalValue::from_fixed_point(case.wire_integer, wire_scale, digits);
+            assert_eq!(
+                actual_read.map(|decoded| big(decoded.unscaled())),
+                expected_read,
+                "read {} at scale {} into {:?}",
+                case.wire_integer,
+                wire_scale_u8,
+                digits
+            );
+
+            // Write reference: value * 10^(wire_scale - s) within bounds.
+            let unscaled = big(value.unscaled());
+            let min_big = BigInt::from(bounds.min());
+            let max_big = BigInt::from(bounds.max());
+            let expected_write = match wire_scale_u8.cmp(&digits.scale()) {
+                Ordering::Equal => {
+                    if unscaled >= min_big && unscaled <= max_big {
+                        Ok(unscaled)
+                    } else {
+                        Err(FixedPointWriteRefusal::OutOfRange)
+                    }
+                }
+                Ordering::Greater => {
+                    let scaled = unscaled * big_ten_to(u64::from(wire_scale_u8 - digits.scale()));
+                    if scaled >= min_big && scaled <= max_big {
+                        Ok(scaled)
+                    } else {
+                        Err(FixedPointWriteRefusal::OutOfRange)
+                    }
+                }
+                Ordering::Less => {
+                    let factor = big_ten_to(u64::from(digits.scale() - wire_scale_u8));
+                    if !(&unscaled % &factor).is_zero() {
+                        Err(FixedPointWriteRefusal::LostDigit {
+                            scale: wire_scale_u8,
+                        })
+                    } else {
+                        let scaled = unscaled / factor;
+                        if scaled >= min_big && scaled <= max_big {
+                            Ok(scaled)
+                        } else {
+                            Err(FixedPointWriteRefusal::OutOfRange)
+                        }
+                    }
+                }
+            };
+            let actual_write = value.to_fixed_point(wire_scale, bounds);
+            assert_eq!(
+                actual_write.map(BigInt::from),
+                expected_write,
+                "write {value} at scale {} with {:?}",
+                wire_scale_u8,
+                bounds
+            );
+            if let Ok(written) = actual_write {
+                assert_eq!(
+                    DecimalValue::from_fixed_point(written, wire_scale, digits),
+                    Ok(value),
+                    "fixed-point round trip preserves {value}"
+                );
             }
         });
 }

@@ -280,3 +280,137 @@ async fn no_retry_after(world: &mut ScenarioWorld, name: String) {
     let response = world.endpoint_requests.collect(&name).await;
     assert_eq!(response.retry_after, None);
 }
+
+/// Posts sequential JSON records `{"tenant": branch, "seq": n}` on `path` until one request does
+/// not answer within `hold_duration`, proving backpressure held the sender back. Keeps the held
+/// request under `name` and records its sequence number in `world.placeholders["{name}_seq"]`.
+#[when(
+    expr = "endpoint requests of branch {string} from seq {int} up to {int} are posted on node \
+            {string} host {string} path {string} until request {string} is held back for {string}"
+)]
+#[allow(clippy::too_many_arguments)]
+async fn post_branch_until_held_back(
+    world: &mut ScenarioWorld,
+    branch: String,
+    start_seq: i64,
+    max_seq: i64,
+    node: String,
+    host: String,
+    path: String,
+    name: String,
+    hold_duration: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let hold_duration = nervix_models::parse_duration_text(&hold_duration)
+        .expect("step duration must be a valid duration");
+    let uri = world
+        .cluster()
+        .http_uri(&node, &path)
+        .unwrap_or_else(|error| panic!("endpoint node '{node}' is unavailable: {error}"));
+    for seq in start_seq..=max_seq {
+        let payload = serde_json::json!({
+            "tenant": &branch,
+            "seq": seq,
+        })
+        .to_string();
+        let req_name = format!("{name}_probe_{seq}");
+        world
+            .endpoint_requests
+            .post(req_name.clone(), uri.clone(), host.clone(), payload);
+        let Some(RequestState::Pending(mut task)) =
+            world.endpoint_requests.requests.remove(&req_name)
+        else {
+            panic!("the probe request was just inserted as pending");
+        };
+        match timeout(hold_duration, &mut task).await {
+            Ok(Ok(response)) => {
+                assert_eq!(
+                    response.status,
+                    202,
+                    "probe request {seq} for branch '{branch}' answered unexpectedly with {:?}",
+                    String::from_utf8_lossy(&response.body)
+                );
+            }
+            Ok(Err(error)) => panic!("endpoint probe {seq} failed: {error}"),
+            Err(_) => {
+                assert!(
+                    world
+                        .endpoint_requests
+                        .requests
+                        .insert(name.clone(), RequestState::Pending(task))
+                        .is_none(),
+                    "each endpoint request has its own scenario name"
+                );
+                world
+                    .placeholders
+                    .insert(format!("{name}_seq"), seq.to_string());
+                return;
+            }
+        }
+    }
+    panic!(
+        "all endpoint requests {start_seq}..={max_seq} for branch '{branch}' answered HTTP 202 \
+         within {hold_duration:?} without backpressure"
+    );
+}
+
+#[then(
+    expr = "within {string} the relay subscription receives branch {string} records from seq \
+            {int} through {string} with tier {string} in order"
+)]
+async fn subscription_receives_branch_seqs_in_order(
+    world: &mut ScenarioWorld,
+    duration: String,
+    branch: String,
+    start_seq: i64,
+    end_seq_placeholder: String,
+    tier: String,
+) {
+    let duration = nervix_models::parse_duration_text(&duration)
+        .expect("step duration must be a valid duration");
+    let end_seq: i64 = expand_placeholders(world, &end_seq_placeholder)
+        .parse()
+        .unwrap_or_else(|error| {
+            panic!("invalid end seq placeholder '{end_seq_placeholder}': {error}")
+        });
+    assert!(
+        end_seq >= start_seq,
+        "end seq {end_seq} must be at least start seq {start_seq}"
+    );
+    let session = world
+        .active_session
+        .as_mut()
+        .expect("an active session with subscription must exist");
+    let deadline = Instant::now() + duration;
+    let mut observed = Vec::new();
+    for seq in start_seq..=end_seq {
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "timed out waiting for branch '{branch}' seq {seq}; observed {observed:?}"
+        );
+        let wait = deadline.saturating_duration_since(now);
+        let event = session
+            .try_next_subscription(wait)
+            .await
+            .expect("failed while waiting for subscription payloads")
+            .unwrap_or_else(|| {
+                panic!("timed out waiting for branch '{branch}' seq {seq}; observed {observed:?}")
+            });
+        let payload = event.payload;
+        observed.push(payload.clone());
+        world.last_subscription_payload = Some(payload.clone());
+        let expected_tenant = format!(r#""tenant":"{branch}""#);
+        let expected_seq = format!(r#""seq":{seq}"#);
+        let expected_tier = format!(r#""tier":"{tier}""#);
+        assert!(
+            payload.contains(&expected_tenant)
+                && payload.contains(&expected_seq)
+                && payload.contains(&expected_tier),
+            "expected next payload for branch '{branch}' seq {seq} tier '{tier}', got \
+             {payload:?}; observed {observed:?}"
+        );
+    }
+}

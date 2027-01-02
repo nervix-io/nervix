@@ -73,6 +73,15 @@ impl UnitTenure {
         }
     }
 
+    /// Reads whether the unit was told that it ends and marks the current value seen so a later
+    /// change wakes `unit.changed()`.
+    pub(in crate::runtime) fn ends_and_update(unit: &mut watch::Receiver<Self>) -> bool {
+        match *unit.borrow_and_update() {
+            Self::Stays => false,
+            Self::Leaves | Self::LeavesWaitingInput | Self::LeavesStateBehind => true,
+        }
+    }
+
     /// Returns once the unit was told that it ends. A unit whose handle is gone is told nothing.
     pub(in crate::runtime) async fn until_it_ends(unit: &watch::Receiver<Self>) {
         let mut unit = unit.clone();

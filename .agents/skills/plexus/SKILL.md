@@ -894,7 +894,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `array` is bare. A list field's `ENCODE` rule governs its innermost elements: read `List Fields`.
   An AVRO wire decimal names the same digits as its internal field, for example `decimal<10, 2>`
   or `array<decimal<10, 2>>`. A CBOR wire `decimal` names a native decimal fraction in a scalar
-  field. Both bindings are direct. Read [Decimal Wire Fields](../../../docs/src/schemas-and-codecs.md#decimal-wire-fields).
+  field. Both bindings are direct and refuse `FIXED POINT`. When a wire payload carries a decimal
+  as a scaled integer (for example `2307` for `230.7` volts), declare
+  `ENCODE <field> AS FIXED POINT <n>` (`0 <= n <= 76`) on a JSON `integer`/`array`, CBOR
+  `integer`/`array` (native major types 0/1 only), or AVRO `int`/`long`/`array<int|long>` field.
+  Schemaful codecs support kinded in-place alteration via
+  `ALTER WIRE JSON|CBOR|AVRO CODEC <name>` with comma-separated `SET WIRE SCHEMA`, `SET SCHEMA`,
+  `SET ENCODE <field> AS <rule>` and `DROP ENCODE <field>`. Read
+  [Decimal Wire Fields](../../../docs/src/schemas-and-codecs.md#decimal-wire-fields) and
+  [Fixed-Point Decimal Rules](../../../docs/src/schemas-and-codecs.md#fixed-point-decimal-rules).
   Read `Value Fidelity` before relying on non-finite floats.
 - For every JAQ-backed codec, use `WITH JAQ TRANSFORMATIONS` and declare `ON INGESTION`,
   `ON EMITTING`, or both in that order. At least one direction is required.
