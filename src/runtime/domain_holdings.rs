@@ -225,12 +225,12 @@ impl Runtime {
             domain,
             revision: &revision,
         };
-        let mut pools = BTreeMap::new();
+        let mut shared_clients = BTreeMap::new();
         let mut holdings = NodeHoldings::NOTHING;
         let mut read_unit = |unit| {
             if Self::scheduled_unit_executes_locally(scheduled, unit, local) {
                 let unit = NodeUnitRef::new(node.clone(), unit);
-                let buffers = reading.buffers(&unit, &mut pools, |buffer| {
+                let buffers = reading.buffers(&unit, &mut shared_clients, |buffer| {
                     let account = self
                         .inner
                         .memory_accounts
@@ -308,7 +308,7 @@ impl DomainReading<'_> {
 
         let mut measured = MeasuredMemory::Exactly(self.accounts.total_bytes());
         let mut units = Vec::with_capacity(listed.len());
-        let mut pools = BTreeMap::new();
+        let mut shared_clients = BTreeMap::new();
         let connectors = self.revision.as_deref().map(|revision| ConnectorReading {
             runtime: self.runtime,
             domain: self.domain,
@@ -323,8 +323,9 @@ impl DomainReading<'_> {
                     holdings.limited = self.limited_use(&unit, limits);
                 }
                 if let Some(connectors) = &connectors {
-                    holdings.buffers = connectors
-                        .buffers(&unit, &mut pools, |buffer| self.counted_in(&unit, buffer));
+                    holdings.buffers = connectors.buffers(&unit, &mut shared_clients, |buffer| {
+                        self.counted_in(&unit, buffer)
+                    });
                 }
             }
             if holdings.has_unknown_buffer() {

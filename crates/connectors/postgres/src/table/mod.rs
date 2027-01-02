@@ -173,6 +173,7 @@ impl ConnectorDeclarations for PostgresPool {
 impl PooledClient for PostgresPool {
     const CONNECTOR: ConnectorKind = ConnectorKind::Postgres;
 
+    type Bounds = ClientPoolBounds;
     type OpenError = EmitterOpenError;
 
     /// The driver resolves and dials the server itself, so the pool takes from its node only the

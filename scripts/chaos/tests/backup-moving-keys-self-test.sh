@@ -203,6 +203,24 @@ archived_in_time 379 331 325 371 0 0 || fail 'a backup made while the keys were 
 ! archived_in_time 379 331 325 371 0 1 || fail 'a backup made after a new partition took a key over was accepted'
 ! archived_in_time 379 331 325 371 0 || fail 'an archive without every partition was accepted'
 
+# --- One archived copy of each customer's state -------------------------------------------------
+
+jq -nc '{domains: [{runtime_state: ([
+    {kind: "branch_lifecycle", owner_kind: "parametrizer", entity: "by_moving_key", branches: 24},
+    {kind: "materialized_relay", entity: "moving_first_orders", record_count: 24}
+] + [range(4) | {kind: "deduplicator", entity: "moving_dedup", branch_fingerprint: tostring}])}]}' \
+    >"${tmp_dir}/case/one-copy.json"
+moving_keys_archive_has_one_copy "${tmp_dir}/case/one-copy.json" \
+    || fail 'an archive with one copy of each customer was refused'
+jq '.domains[0].runtime_state[1].record_count += 1' "${tmp_dir}/case/one-copy.json" \
+    >"${tmp_dir}/case/repeated-row.json"
+! moving_keys_archive_has_one_copy "${tmp_dir}/case/repeated-row.json" \
+    || fail 'an archive with an extra materialized row was accepted'
+jq '.domains[0].runtime_state[5].branch_fingerprint = "0"' "${tmp_dir}/case/one-copy.json" \
+    >"${tmp_dir}/case/repeated-keyspace.json"
+! moving_keys_archive_has_one_copy "${tmp_dir}/case/repeated-keyspace.json" \
+    || fail 'an archive with a repeated keyspace and a missing one was accepted'
+
 # --- The end of the change -----------------------------------------------------------------------
 
 ended() {

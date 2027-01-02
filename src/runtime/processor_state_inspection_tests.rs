@@ -442,6 +442,9 @@ impl HoldingUnit {
                 let pending = matches!(*restore.borrow(), UnitRestore::Pending);
                 let instances = instances.lock();
                 match read {
+                    ProcessorUnitRead::BackupLifecycle { .. } => {
+                        panic!("no backup checkpoints this inspection fixture")
+                    }
                     ProcessorUnitRead::ListStateBranches { response } => {
                         SelectedStateBranch::answer_all(response, &instances, pending);
                     }

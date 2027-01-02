@@ -20,8 +20,10 @@
 use std::{fmt, time::Duration};
 
 use error_stack::Report;
-use nervix_models::{ClusterNodeName, CommandExecutionReference, CoordinationIdentity, DomainName};
-use nervix_primitives::time::Instant;
+use nervix_models::{
+    ClusterNodeName, CommandExecutionReference, CoordinationIdentity, DomainName, NodeUnitRef,
+};
+use nervix_primitives::{sync::blocking::Mutex, time::Instant};
 use strum::Display;
 
 use super::BackupError;
@@ -107,6 +109,38 @@ pub(super) struct CutProgress {
     entered: Instant,
     phase: CutPhase,
     completed: CompletedPhases,
+}
+
+/// The active unit each owner has reported for this cut. An owner has at most one checkpoint
+/// outstanding. The coordinator reads these after its deadline drops the capture futures.
+#[derive(Default)]
+pub(super) struct CheckpointWaits(Mutex<std::collections::BTreeMap<ClusterNodeName, NodeUnitRef>>);
+
+impl CheckpointWaits {
+    pub(super) fn update(&self, node: &ClusterNodeName, member: Option<NodeUnitRef>) {
+        let mut active = self.0.lock();
+        match member {
+            Some(member) => {
+                active.insert(node.clone(), member);
+            }
+            None => {
+                active.remove(node);
+            }
+        }
+    }
+
+    pub(super) fn timeout(&self, progress: &CutProgress) -> Report<BackupError> {
+        let timeout = progress.timeout();
+        let active = self.0.lock();
+        match active.first_key_value() {
+            Some((node, member)) => Report::new(BackupError::CheckpointUnanswered {
+                node: node.clone(),
+                member: member.clone(),
+            })
+            .change_context(timeout),
+            None => Report::new(timeout),
+        }
+    }
 }
 
 impl CutProgress {

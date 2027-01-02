@@ -23,11 +23,13 @@ use meticulous::OptionExt as _;
 use nervix_backup::{RecordKind, SectionContent, SectionPath};
 use nervix_execution::{DataKind, Executor};
 use nervix_interconnect::{
-    HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject, StreamHandlerError,
-    StreamingResponse, Transport,
+    DuplexResponses, HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject,
+    StreamHandlerError, StreamingResponse, Transport,
+    backup::{BackupCaptureUpdate, WatchBackupCapture},
 };
 use nervix_models::{
-    DomainName, DomainStatus, ModelKind, NodeUnitRef, RestoreStateAuthority, ScheduledDomain,
+    ClusterNodeName, DomainName, DomainStatus, ModelKind, NodeUnitRef, RestoreStateAuthority,
+    ScheduledDomain,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -35,8 +37,9 @@ use nervix_primitives::{
 };
 
 use super::{
+    BackupError,
     captured_sections::{CapturedShare, PlacedSection, SectionCapture},
-    cut_progress::{CaptureContext, CutPhase, CutProgress},
+    cut_progress::{CaptureContext, CheckpointWaits, CutPhase, CutProgress},
 };
 use crate::{
     application::session_service::SessionServiceImpl,
@@ -174,6 +177,47 @@ pub(super) fn section_content(kind: CapturedStateSectionKind) -> SectionContent 
 }
 
 impl SessionServiceImpl {
+    /// Receives a paused owner's active unit and final answer under the coordinator's cut ceiling.
+    pub(super) async fn watch_backup_capture(
+        &self,
+        owner: &ClusterNodeName,
+        request: CaptureDomainStateRequest,
+        waits: &CheckpointWaits,
+    ) -> error_stack::Result<DomainStateCapture, BackupError> {
+        let domain = request.domain.clone();
+        let failed = |reason: &str| BackupError::CaptureDomain {
+            domain: domain.clone(),
+            reason: reason.to_string(),
+        };
+        let answer = async {
+            let mut frames = self
+                .inner
+                .interconnect
+                .request_response_frames(owner, WatchBackupCapture(request))
+                .await
+                .change_context_lazy(|| failed("capture request failed"))?;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                match frames
+                    .next()
+                    .await
+                    .change_context_lazy(|| failed("capture reply failed"))?
+                {
+                    Some(BackupCaptureUpdate::Checkpointing(member)) => waits.update(owner, member),
+                    Some(BackupCaptureUpdate::Answered(answer)) => {
+                        return answer.change_context_lazy(|| failed("owner capture failed"));
+                    }
+                    None => return Err(Report::new(failed("capture ended without an answer"))),
+                }
+            }
+        }
+        .await;
+        // A finished or refused exchange is no longer waiting for a unit. If the whole cut
+        // expires while this future is pending, the coordinator still has the last update.
+        waits.update(owner, None);
+        answer
+    }
+
     pub(crate) fn register_backup_state_handlers(
         &self,
         interconnect: &Transport,
@@ -189,7 +233,54 @@ impl SessionServiceImpl {
             move |context, request| {
                 let service = capture.clone();
                 let peer = context.peer_node_id().clone();
-                async move { service.handle_backup_capture_request(&peer, request).await }
+                async move {
+                    service
+                        .handle_backup_capture_request(&peer, request, |_| {})
+                        .await
+                }
+            },
+        )?;
+        let watched = self.clone();
+        interconnect.register_duplex_handler::<WatchBackupCapture, _, _>(
+            move |context, WatchBackupCapture(request), _items| {
+                let service = watched.clone();
+                async move {
+                    if !request.quiesced || !context.authenticates(&request.coordination) {
+                        return Err(Report::new(StreamHandlerError::new(
+                            "the paused capture does not belong to the authenticated coordinator",
+                        )));
+                    }
+                    let peer = context.peer_node_id().clone();
+                    let (checkpointing, changes) = watch::channel(None);
+                    let capture = Box::pin(async move {
+                        service
+                            .handle_backup_capture_request(&peer, request, |member| {
+                                checkpointing.send_replace(member.cloned());
+                            })
+                            .await
+                    });
+                    Ok(DuplexResponses::new(stream::unfold(
+                        Some((capture, changes)),
+                        |state| async move {
+                            let (mut capture, mut changes) = state?;
+                            // The capture publishes without waiting for the coordinator to read
+                            // each update. The latest unit is enough to diagnose an expired cut.
+                            let frame = nervix_primitives::select! {
+                                biased;
+                                answer = &mut capture => {
+                                    return Some((Ok(BackupCaptureUpdate::Answered(answer)), None));
+                                }
+                                changed = changes.changed() => {
+                                    changed.ok()?;
+                                    BackupCaptureUpdate::Checkpointing(
+                                        changes.borrow_and_update().clone(),
+                                    )
+                                }
+                            };
+                            Some((Ok(frame), Some((capture, changes))))
+                        },
+                    )))
+                }
             },
         )?;
         let inventory = self.clone();
@@ -332,6 +423,7 @@ impl SessionServiceImpl {
         quiesced: bool,
         primaries: &ahash::HashSet<NodeUnitRef>,
         progress: &mut CutProgress,
+        checkpointing: impl FnMut(Option<&NodeUnitRef>) + Send,
     ) -> Result<(), Report<RemoteOperationFailure>> {
         let checkpoint_primaries = primaries
             .iter()
@@ -350,7 +442,12 @@ impl SessionServiceImpl {
         progress.enter(CutPhase::LifecycleCheckpoints);
         self.inner
             .runtime
-            .checkpoint_backup_branch_lifecycles(domain, &checkpoint_primaries)
+            .checkpoint_backup_branch_lifecycles(
+                domain,
+                quiesced,
+                &checkpoint_primaries,
+                checkpointing,
+            )
             .await
             .change_context_lazy(|| {
                 failure_context(domain, "backup state section operation failed")
@@ -403,6 +500,7 @@ impl SessionServiceImpl {
         &self,
         peer: &nervix_models::ClusterNodeName,
         request: CaptureDomainStateRequest,
+        checkpointing: impl FnMut(Option<&NodeUnitRef>) + Send,
     ) -> Result<DomainStateCapture, RemoteOperationFailure> {
         let mut progress = CutProgress::at(
             request.domain.clone(),
@@ -485,6 +583,7 @@ impl SessionServiceImpl {
                 request.quiesced,
                 &primaries,
                 &mut progress,
+                checkpointing,
             )
             .await?;
             let metadata_share = self

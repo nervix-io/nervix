@@ -1344,9 +1344,12 @@ release that fails leaves the key's branch where it was. While a step runs, the 
   `a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input` holds a
   reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
 
-A checkpoint visits every branch, so it waits for every running step and runs alone, and the loop
-looks at no waiting batch until it ends. One that a planned move asks for visits only branches that
-move [still wants](#ownership-handoff-drain-before-freeze). The removal of branches holds that look
+A checkpoint that needs live state visits every branch, so it waits for every running step and runs
+alone, and the loop looks at no waiting batch until it ends. A paused backup that needs only the
+processor's branch lifecycles reads them beside the unit's commands. The former unit's capture
+preserves a moving branch whose installation has yet to reach the new unit. A planned move's
+checkpoint visits only branches that move [still wants](#ownership-handoff-drain-before-freeze).
+The removal of branches holds that look
 back until the branches it stops have stopped. Branches that read go on reading meanwhile. A stop,
 a handoff or a drop, and the end of the domain's clock, wait for every running step and are handled
 once they have ended, while the loop keeps answering reads: a step's branch is never cut short by
@@ -5297,12 +5300,13 @@ read the registry, to admit the released lifetime, to tell its followers and to 
 partition forgot the key. So an owner goes on answering claims, places and reports while its own
 claim waits, and two partitions that claim from each other both finish, as when a count grows from
 four to six and keys move both ways. Whatever replaces a partition's service or ends it, and a copy
-of the registry for a planned move or a backup, takes the turn before the owner, so none of them
-meets a half-done claim of that partition. A maintenance pass keeps the turn for all its keys. It
-ends after the key in hand once its node begins a quiesced backup's copy, which needs the turn. An
-installation that leaves the partition with its owner takes the owner alone. So does a node that
-puts back the branch limit and the idle lifetime that a failed schedule set on such a partition.
-Neither waits for the answer of another partition. A claim under way can wait for that answer as
+of the registry for a planned move or a live backup, takes the turn before the owner. A paused
+backup copies the registry under the owner lock alone. The capture hold makes the former unit
+keep a key whose claim has yet to install it, so that exchange can run beside the checkpoint.
+A maintenance pass keeps the turn for all its keys and stops after the key in hand once its
+node starts a paused backup's copy. An installation that leaves the partition with its owner
+takes the owner alone. So does a node that puts back the branch limit and the idle lifetime that
+a failed schedule set on such a partition. A claim under way can wait for another partition as
 long as the other partition's node cannot be reached, and the rest of the schedule, other domains
 included, would wait for that node too. The claim ends in the same owner, which it reads anew at
 each step.
@@ -5933,9 +5937,9 @@ claimant's own node has stored the key.
   a replica lacks the key, the holder is told to keep its copy.
 - **A materialized relay's unit** waits for the revision of its rows that holds the claimed one. The
   rows that one save stored share this wait and its requests.
-- **A partition of the parametrizer** waits for the revision of its registry that names the key, but
-  never in place: a record can wait for the claim, and a backup needs the turn the claim holds. So
-  the partition looks once. If a replica lacks the registry, the partition goes on owing the forget.
+- **A partition of the parametrizer** checks once for the revision of its registry that names the
+  key. A record may be waiting for the claim, and a live backup or planned move may need the turn.
+  If a replica lacks the registry, the partition goes on owing the forget.
   Its maintenance waits for the replicas beside its ticks and asks as soon as they have the
   registry.
 

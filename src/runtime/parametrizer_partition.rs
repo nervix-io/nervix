@@ -1597,7 +1597,14 @@ impl Runtime {
         let Some(service) = self.inner.parametrizer_partitions.get(&key) else {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         };
-        let _claiming = service.claims.lock().await;
+        let _claiming = if self.is_domain_held_for_capture(&entity.domain) {
+            // A paused capture keeps the former copy for a claim that has not installed its
+            // branch here yet. Reading under the owner lock gives this cut a complete registry
+            // without waiting for the claim's exchange with another partition.
+            None
+        } else {
+            Some(service.claims.lock().await)
+        };
         let guard = service.owner.lock().await;
         let owner = guard
             .as_ref()

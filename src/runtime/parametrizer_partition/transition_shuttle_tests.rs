@@ -28,7 +28,7 @@ use nervix_interconnect::{
 };
 use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random};
 use nervix_models::{DomainStatus, ResolvedParametrizerPartitions};
-use nervix_primitives::sync::Arc;
+use nervix_primitives::sync::{Arc, oneshot};
 
 use super::{
     linked_branches::LinkedBranches,
@@ -53,6 +53,50 @@ use crate::{
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the execution when a model task panics, so no join observes one";
+
+/// A move can keep its turn while waiting for another partition. The capture must still be able
+/// to read the local registry and end the pause on which that reply can depend.
+#[test]
+fn shuttle_a_paused_backup_copies_the_registry_while_a_move_holds_its_turn() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain("default");
+            install_unpaced_test_domain(&runtime, &domain);
+            let unit = Unit::partition(1);
+            let kept = tenant("acme");
+            let partition = runtime.install_test_owned_branch_partition(
+                &domain,
+                &named("by_tenant"),
+                unit,
+                named("node-1"),
+            );
+            partition.place(&kept, at(1)).await;
+            let (started, started_wait) = oneshot::channel();
+            let (captured, captured_wait) = oneshot::channel();
+            let claim = nervix_primitives::task::spawn(async move {
+                let _turn = partition.service.claims.lock().await;
+                started
+                    .send(())
+                    .assured("the backup observes the in-flight move");
+                captured_wait
+                    .await
+                    .assured("the holder's reply waits for the backup");
+            });
+            started_wait.await.assured("the move holds its turn");
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            runtime
+                .hold_domain_for_capture(&domain)
+                .assured("the test installed its domain");
+            let copied = copied_branches(&runtime, unit).await;
+            assert_eq!(copied.into_iter().collect::<Vec<_>>(), vec![kept]);
+            captured
+                .send(())
+                .assured("the move waits for capture to end");
+            claim.await.assured(MODEL_TASK_JOINS);
+        });
+    });
+}
 
 fn partitions(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(

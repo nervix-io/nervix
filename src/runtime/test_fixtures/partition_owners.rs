@@ -249,6 +249,14 @@ impl SilentOwner {
         self.asked.borrow().about_catalogs
     }
 
+    /// Observes a new catalog request without letting the owner's answer go through.
+    pub(in crate::runtime) async fn until_asked_about_another_catalog(&mut self, before: u64) {
+        self.asked
+            .wait_for(|asked| asked.about_catalogs > before)
+            .await
+            .assured("the owner keeps its handler");
+    }
+
     /// How many times a takeover question was asked.
     pub(in crate::runtime) fn times_asked_about_takeovers(&self) -> u64 {
         self.asked.borrow().about_takeovers

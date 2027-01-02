@@ -5086,6 +5086,16 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The branch-state workloads publish and clear each owner's current unit during a quiesced cut. The timeout workloads read the coordinator's last checkpoint report after a held cut expires. No other lock is taken while updating or reading this map. Interconnect response frames and processor supervisor waits use async channels and are outside Deloxide."
+path = "src/application/backup/cut_progress.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "scenario.backup-cut-diagnostics",
+  "stress.branch-state-resume",
+  "stress.backup-cut-diagnostics",
+]
+
+[[owner]]
 path = "src/application/backup/interconnect.rs"
 workloads = [
   "scenario.wasm-kafka-restore",

@@ -3695,6 +3695,12 @@ returns the generated stream's name. The fixture retains that observation and se
 the requested `_default` resource. The repeated two-row append yields four rows. The second case
 sends the writer descriptor once across two requests and checks the exact stored rows by SQL.
 
+The emulator serves an append beside every other request. With its default database settings the two
+can each hold what the other waits for. An append is then refused, or the emulator answers nothing
+any more. The fixture therefore gives the database a name with `_txlock=immediate`, so that a
+transaction takes its turn when it begins. The contract writes to three tables while it looks them
+up and queries them, and requires every answer and every row.
+
 The contract records emulator-specific behavior. The pinned image reports an offset of two for
 each two-row append without a request offset and returns a null member inside a present empty record
 on the tested protobuf path. The SQL cases separately verify absent, empty and nonempty lists. A
@@ -3706,10 +3712,78 @@ The separate TLS script peers check the request method, destination, synthetic a
 JSON or protobuf input. Their scripts can control when to release a response or close a connection.
 Use them for outcomes such as token renewal, permission and billing refusals, missing pages, a
 terminal job error, row errors, a schema update, and a write whose reply was lost after acceptance.
-The emulator exercises local data and transport behavior. IAM enforcement, billing, workload
-identity and production performance require their own evidence. The
+The emulator exercises local data and transport behavior. Google's own IAM enforcement, billing and
+production performance require their own evidence. The
 [packaged-image fixture](./cluster-chaos.md#bigquery-fixture) uses the same image pins and proxy
 configuration.
+
+#### Google Cloud stand-ins
+
+A client with `workload_service_account` signs in through Google's metadata server and IAM service,
+and sends its rows to Google's own BigQuery addresses. No setting may change these addresses, so a
+scenario can't point the client at a test server. Instead,
+`Given Google Cloud is replaced by local stand-ins` makes the same names lead to this host:
+
+- Every server process runs on a machine of its own, and every machine has its own metadata server,
+  as on Google Cloud. The process gets a hosts file that leads `metadata.google.internal` to the
+  loopback address of that machine.
+- The scenario's [DNS authority](#dns-authorities) answers `iamcredentials.googleapis.com`,
+  `bigquery.googleapis.com` and `bigquerystorage.googleapis.com` with one more loopback address. All
+  these addresses belong to this scenario alone.
+- One nginx container in the host's network listens on port 80 of each machine's address and on port
+  443 of the shared one, which the test process may not do itself. It passes every connection on
+  unchanged.
+- The stand-ins run in the test process. They present a certificate for the three HTTPS names from
+  an authority of their own, and the server processes trust it as their host's trust store through
+  `SSL_CERT_FILE`.
+- The two BigQuery stand-ins pass what they accept on to the local BigQuery service, so a scenario
+  reads its rows from a real table.
+
+Such a scenario runs [server processes](#server-processes), because the product reads these names
+and the trust store only from its host:
+`Given a <n> node nervix-server process cluster is started on Google Cloud`. Each process also gets
+what could lead a Google client elsewhere: the login of a developer, other addresses for the
+metadata server and proxy variables. They all name a listener that no product code has a reason to
+call.
+
+The stand-ins issue two kinds of token, as Google does. A machine token is good for the IAM service
+only, and an account token for BigQuery only. A metadata server gives its token out again while more
+than five minutes of it are left. A scenario sets how long each kind lasts and which account each
+machine may act as, and revokes tokens.
+
+Google keeps the two table permissions of a writer apart, and so do the stand-ins: one to read what
+a table looks like and one to append rows to it. A scenario gives an account both, takes the second
+one back alone, or takes back both. The writer then reports which request was refused.
+
+A scenario can also break one service until it repairs it. The service then
+
+- never ends a TLS handshake, or shows a certificate that no authority the machine trusts has
+  signed,
+- keeps silent, is unavailable, asks for fewer requests or redirects to another address,
+- stops in the middle of an answer or returns a token that is already over,
+- as the metadata server, leaves out the header that proves who answered, gives a token for other
+  scopes, or has no account for the machine,
+- as the IAM service, doesn't know the account.
+
+The record of every token, request and append then shows which machine asked, which token went where,
+how much of its life was left, and with which account and scopes it was asked for.
+
+`Then only Google's local stand-ins were contacted, each with its own tokens alone` ends such a
+scenario. It fails if a token reached another service, if a request differs from what Google
+documents, if anything called the decoy listener, or if a server process asked the DNS authority for
+a name that no stand-in has. A real call to Google would need such a lookup. Unit tests beside the
+stand-ins set off each of their alarms on purpose, so a scenario that raises none has shown that
+nothing of the kind happened.
+
+Every token and every refusal carries a mark of its scenario, and
+`Then no token and no answer text of Google's is in a log, a metric or the output of these Plexus
+commands` looks for the marks.
+
+A server leaves the detailed levels of its log off, so its usual log says nothing about what a
+library would write there. `… is started on Google Cloud with trace filter "trace"` turns every level
+on for one scenario, and `Then the log of server process node "node-1" holds lines of each of "…"`
+names the libraries of a sign-in whose lines have to be in the log before the search for a token
+proves anything about them.
 
 ### Elasticsearch
 
@@ -4267,9 +4341,10 @@ certificate the harness gives its containerized dependencies names `localhost`, 
 its client dialled, and a name outside the zone does not match it.
 
 The authority answers from memory and holds nothing else: it counts questions for at most 1,024
-names, and a scenario can assert that its nodes asked nothing for their names. It answers until the
-cluster is dropped at the end of cleanup, after every node has stopped, so no node's lookup outlives
-it; dropping it aborts its answer loop, and its port goes back to the pool. How long a node waits
+names, and a scenario can assert that its nodes asked nothing for their names, or for no name but
+the ones it answers. It answers until the cluster is dropped at the end of cleanup, after every node
+has stopped, so no node's lookup outlives it; dropping it aborts its answer loop, and its port goes
+back to the pool. How long a node waits
 for an answer is product behavior, bounded by the budget of the path that asked and described in
 [Bounds, Deadlines And Cancellation](./name-resolution.md#bounds-deadlines-and-cancellation); the
 scenario's own waits are status waits.

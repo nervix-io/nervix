@@ -22,7 +22,9 @@ use nervix_primitives::{
     publication::{ArcSwap, Guard},
     sync::{Arc, CancellationToken, StdArc},
 };
-pub use policy::{CapabilityVerdict, KeyProviderKind, LicensingPolicy, StorageEncryptionUse};
+pub use policy::{
+    AuditLogUse, CapabilityVerdict, KeyProviderKind, LicensingPolicy, StorageEncryptionUse,
+};
 
 struct PolicyPublication {
     policy: ArcSwap<LicensingPolicy>,
@@ -109,6 +111,10 @@ impl PolicyHandle {
     /// The verdict of one storage encryption use, from the one policy published now.
     pub fn storage_encryption(&self, used: StorageEncryptionUse) -> CapabilityVerdict {
         self.current().storage_encryption(used)
+    }
+    /// The verdict of one audit logging use, from the one policy published now.
+    pub fn audit_log(&self, used: AuditLogUse) -> CapabilityVerdict {
+        self.current().audit_log(used)
     }
     pub fn processing_stop(&self) -> Option<LicensingStopReason> {
         self.current().processing_stop()

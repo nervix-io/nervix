@@ -70,29 +70,20 @@ impl BoundedBody {
     /// When the allocation must grow, it doubles, as a vector's does, or grows to exactly what the
     /// body and the chunk need when that is more, but never past the bound.
     pub fn take(&mut self, chunk: &[u8]) -> BodyChunk {
-        let remaining = self
-            .bound
-            .checked_sub(self.bytes.len())
-            .verified("every chunk taken so far kept the body within its bound");
-        if chunk.len() > remaining {
-            return BodyChunk::PastBound;
-        }
-        let needed = self
-            .bytes
-            .len()
-            .checked_add(chunk.len())
-            .verified("the body and the chunk together stay within the bound checked above");
-        if needed > self.bytes.capacity() {
-            let doubled = self.bytes.capacity().checked_mul(2).assured(
-                "an allocation of bytes never passes isize::MAX, so twice its capacity fits usize",
-            );
-            let grown = doubled.max(needed).min(self.bound);
-            let additional = grown
-                .checked_sub(self.bytes.len())
-                .verified("the grown allocation holds at least the body and the chunk");
-            self.bytes.reserve_exact(additional);
-            if let Some(held) = self.held.as_mut() {
-                held.resize(self.bytes.capacity().arch_into());
+        let room = Room::for_chunk(
+            self.bytes.len(),
+            self.bytes.capacity(),
+            chunk.len(),
+            self.bound,
+        );
+        match room {
+            Room::PastBound => return BodyChunk::PastBound,
+            Room::Held => {}
+            Room::Grown { additional } => {
+                self.bytes.reserve_exact(additional);
+                if let Some(held) = self.held.as_mut() {
+                    held.resize(self.bytes.capacity().arch_into());
+                }
             }
         }
         self.bytes.extend_from_slice(chunk);
@@ -112,6 +103,47 @@ impl BoundedBody {
     }
 }
 
+/// What a body needs in order to take one more chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// The chunk would take the body past its bound.
+    PastBound,
+    /// The allocation already has room for the chunk.
+    Held,
+    /// The allocation has to hold `additional` bytes beside those the body holds.
+    Grown { additional: usize },
+}
+
+impl Room {
+    /// What a body of `held` bytes in an allocation of `capacity` bytes needs for a chunk of
+    /// `chunk` bytes within `bound`. It is apart from the body so that its proof can cover every
+    /// size.
+    fn for_chunk(held: usize, capacity: usize, chunk: usize, bound: usize) -> Self {
+        let remaining = bound
+            .checked_sub(held)
+            .verified("every chunk taken so far kept the body within its bound");
+        if chunk > remaining {
+            return Self::PastBound;
+        }
+        let needed = held
+            .checked_add(chunk)
+            .verified("the body and the chunk together stay within the bound checked above");
+        if needed <= capacity {
+            return Self::Held;
+        }
+        let doubled = capacity.checked_mul(2).assured(
+            "an allocation of bytes never passes isize::MAX, so twice its capacity fits usize",
+        );
+        let grown = doubled.max(needed).min(bound);
+        let additional = grown
+            .checked_sub(held)
+            .verified("the grown allocation holds at least the body and the chunk");
+        Self::Grown { additional }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs;
 #[cfg(test)]
 #[path = "bounded_body_tests.rs"]
 mod tests;

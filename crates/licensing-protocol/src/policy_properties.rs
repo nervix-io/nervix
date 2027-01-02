@@ -28,12 +28,62 @@ fn bolero_conditions_resolution() {
                 EPHEMERAL_ACTIVATIONS.to_owned(),
                 ConditionValue::Known(Quota::Bounded { value }),
             );
+            let audit_log = if value & 1 == 1 {
+                Capability::Enabled
+            } else {
+                Capability::Disabled
+            };
+            let audit_streaming = if (value >> 1) & 1 == 1 {
+                Capability::Enabled
+            } else {
+                Capability::Disabled
+            };
+            if (value >> 2) & 1 == 1 {
+                overrides
+                    .usage
+                    .capabilities
+                    .insert(AUDIT_LOG.to_owned(), ConditionValue::Known(audit_log));
+            }
+            if (value >> 3) & 1 == 1 {
+                overrides.usage.capabilities.insert(
+                    AUDIT_LOG_STREAMING.to_owned(),
+                    ConditionValue::Known(audit_streaming),
+                );
+            }
             let resolved = plan
                 .resolve(&overrides, resolution_facts(), limits().bytes)
                 .assured("complete bounded plan");
             let mut expected = plan.clone();
+            expected
+                .usage
+                .capabilities
+                .extend(overrides.usage.capabilities.clone());
             expected.operating.quotas.extend(overrides.operating.quotas);
             assert_eq!(resolved.values(), &expected);
+            assert_eq!(
+                resolved
+                    .values()
+                    .usage
+                    .capability(AUDIT_LOG)
+                    .assured("resolved audit.log capability"),
+                if (value >> 2) & 1 == 1 {
+                    audit_log
+                } else {
+                    Capability::Disabled
+                }
+            );
+            assert_eq!(
+                resolved
+                    .values()
+                    .usage
+                    .capability(AUDIT_LOG_STREAMING)
+                    .assured("resolved audit.log.streaming capability"),
+                if (value >> 3) & 1 == 1 {
+                    audit_streaming
+                } else {
+                    Capability::Disabled
+                }
+            );
             assert_eq!(
                 resolved.conditions_digest(),
                 &expected
@@ -151,18 +201,20 @@ fn bolero_impact_assessment() {
                 .assured("deadline removes amount"),
                 Quota::Bounded { value }
             );
-            // Every combination of the states the conditions in force and the target give
-            // storage.encryption and its four external key providers, each a capability whose
-            // removal affects existing use, under the same trigger: exactly the ones the
-            // conditions in force enable and the target disables are removed, together in one
-            // transition that lists them in catalog order, with the capability grace and no quota
-            // entry.
-            let storage = [
+            // Every combination of the states the conditions in force and the target give every
+            // capability whose removal affects existing use (storage.encryption, its four external
+            // key providers, audit.log and audit.log.streaming), under the same trigger: exactly
+            // the ones the conditions in force enable and the target disables are removed,
+            // together in one transition that lists them in catalog order, with the capability
+            // grace and no quota entry.
+            let affected_capabilities = [
                 STORAGE_ENCRYPTION,
                 STORAGE_ENCRYPTION_VAULT,
                 STORAGE_ENCRYPTION_AWS_KMS,
                 STORAGE_ENCRYPTION_GOOGLE_KMS,
                 STORAGE_ENCRYPTION_AZURE_KEY_VAULT,
+                AUDIT_LOG,
+                AUDIT_LOG_STREAMING,
             ];
             let masks = number(input);
             let state = |mask: u64, index: usize| {
@@ -172,12 +224,12 @@ fn bolero_impact_assessment() {
                     Capability::Disabled
                 }
             };
-            let before_mask = masks % 32;
-            let after_mask = (masks >> 5) % 32;
+            let before_mask = masks % 128;
+            let after_mask = (masks >> 7) % 128;
             let mut previous = current.clone();
             let mut next = current.clone();
             let mut expected = Vec::new();
-            for (index, name) in storage.into_iter().enumerate() {
+            for (index, name) in affected_capabilities.into_iter().enumerate() {
                 let before = state(before_mask, index);
                 let after = state(after_mask, index);
                 previous
@@ -206,19 +258,89 @@ fn bolero_impact_assessment() {
             if expected.is_empty() {
                 assert!(
                     removals.is_empty(),
-                    "{before_mask:05b} to {after_mask:05b} removes nothing"
+                    "{before_mask:07b} to {after_mask:07b} removes nothing"
                 );
             } else {
                 assert_eq!(removals.len(), 1);
                 assert_eq!(
                     removals[0].affected,
                     crate::documents::AffectedConditions::Capabilities(expected),
-                    "{before_mask:05b} to {after_mask:05b}"
+                    "{before_mask:07b} to {after_mask:07b}"
                 );
                 assert_eq!(removals[0].started_at, at(0));
                 assert_eq!(removals[0].deadline, at(50));
                 assert!(removals[0].affected.check_entries().is_ok());
                 round_trip(&removals);
+            }
+        });
+}
+
+#[test]
+fn bolero_capability_malformed() {
+    bolero::check!()
+        .with_iterations(128)
+        .with_max_len(256)
+        .for_each(|input| {
+            let value = number(input);
+            let bad_text = text(input);
+            let name = match value % 3 {
+                0 => AUDIT_LOG,
+                1 => AUDIT_LOG_STREAMING,
+                _ => STORAGE_ENCRYPTION,
+            };
+            let malformed_extension = match (value >> 2) % 4 {
+                0 => serde_json::json!({"state": bad_text}),
+                1 => serde_json::json!(value),
+                2 => serde_json::json!({"state": "enabled", "extra": bad_text}),
+                _ => serde_json::json!([bad_text, null, false]),
+            };
+            let mut with_extension = plan();
+            with_extension.usage.capabilities.insert(
+                name.to_owned(),
+                ConditionValue::Extension(malformed_extension),
+            );
+            assert!(
+                Catalog::validate(&with_extension, true, false, false).is_err(),
+                "service validation refuses extension values for known capability {name}"
+            );
+            assert!(
+                Catalog::validate(&with_extension, true, true, false).is_err(),
+                "receiver validation refuses extension values for known capability {name}"
+            );
+            assert!(
+                with_extension.usage.capability(name).is_err(),
+                "reading a known capability with an extension value fails"
+            );
+
+            let mut misplaced = plan();
+            misplaced.usage.quotas.insert(
+                name.to_owned(),
+                ConditionValue::Known(Quota::Bounded { value }),
+            );
+            assert!(
+                Catalog::validate(&misplaced, true, true, false).is_err(),
+                "a capability in the quota map is always refused"
+            );
+
+            let duplicated = crate::documents::AffectedConditions::Capabilities(vec![
+                crate::documents::AffectedCapability {
+                    condition: name.to_owned(),
+                },
+                crate::documents::AffectedCapability {
+                    condition: name.to_owned(),
+                },
+            ]);
+            assert!(
+                duplicated.check_entries().is_err(),
+                "duplicate capability entries in a transition are always refused"
+            );
+
+            if let Ok(raw_json) = serde_json::from_slice::<serde_json::Value>(input) {
+                let mut raw = plan();
+                raw.usage
+                    .capabilities
+                    .insert(name.to_owned(), ConditionValue::Extension(raw_json));
+                assert!(Catalog::validate(&raw, true, true, false).is_err());
             }
         });
 }

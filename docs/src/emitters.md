@@ -2000,6 +2000,10 @@ Transport-specific expectations:
   `timeout_ms`; HTTP addresses refuse TLS file keys.
 - `SNOWFLAKE`: `endpoint` is always an `https://...` address. An optional `tls_ca_file` from the
   client's own `MOUNT` adds a server trust root; see [Snowflake](#snowflake-client-settings).
+- `BIGQUERY`: `endpoint` and `write_endpoint` are always `https://...` addresses. Nervix trusts its
+  bundled Mozilla roots and the host's trust store for both. With `token_file`, an optional
+  `tls_ca_file` adds a trust root. With `workload_service_account`, the client takes none; see
+  [BigQuery](#signing-in-to-bigquery).
 - `POSTGRES`: use `sslmode=verify-full` in the `addr` URL. It trusts the Mozilla roots its driver
   bundles, not the host's trust store, together with the certificates in `tls_ca_file`, and
   presents `tls_cert_file` with `tls_key_file` as its client certificate. `sslmode=disable` is the
@@ -4415,8 +4419,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | BigQuery gRPC status, Google REST error reason or Storage Write row error code: canonical Google reason, gRPC status name or Storage Write row error code; for example `FIELDS_ERROR` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `text containing FIELDS_ERROR`: record rejection<br>`text containing ROW_ERROR_CODE_UNSPECIFIED`: record rejection<br>`text containing INVALID_VALUE`: record rejection<br>`text containing PAYLOAD_TOO_LARGE`: record rejection<br>`text containing UNAUTHENTICATED`: misconfigured<br>`text containing PERMISSION_DENIED`: misconfigured<br>`text containing NOT_FOUND`: misconfigured<br>`text containing FAILED_PRECONDITION`: misconfigured<br>`text containing SCHEMA_MISMATCH`: misconfigured<br>`text containing authError`: misconfigured<br>`text containing accessDenied`: misconfigured<br>`text containing forbidden`: misconfigured<br>`text containing billingNotEnabled`: misconfigured<br>`text containing notFound`: misconfigured<br>`text containing RESOURCE_EXHAUSTED`: transient<br>`text containing UNAVAILABLE`: transient<br>`text containing DEADLINE_EXCEEDED`: transient<br>`text containing ABORTED`: transient<br>`text containing INTERNAL`: transient<br>`text containing rateLimitExceeded`: transient<br>`text containing userRateLimitExceeded`: transient<br>`text containing quotaExceeded`: transient<br>`text containing backendError`: transient<br>`text containing internalError`: transient |
-| Buffers | `append_request` (measured by itself, owned by operation): serialized proto2 row allocations while sizing, packing and sending an AppendRows request, including the rows held in the outbound stream channel: set by BATCH MAX SIZE for one request, up to 19999999 bytes, within the limit at most 2 requests queued for AppendRows; when full, holds back what fills it<br>`response_window` (not measured, owned by operation): BigQuery response bytes admitted by HTTP/2 flow control before the gRPC or REST client consumes them: at most 262144 bytes, within the limit at most 524288 bytes; when full, holds back what fills it<br>`grpc_response` (not measured, owned by operation): a decoded Storage Write API AppendRowsResponse, bounded by the gRPC client's max decoding message size: at most 4194304 bytes; when full, fails the publish for the host to retry<br>`table_metadata` (not measured, owned by operation): a REST tables.get metadata response read while verifying the destination table: at most 4194304 bytes; when full, fails the publish for the host to retry |
-| Network waits | a client place under the required MAX REQUESTS ceiling: unbounded<br>DNS resolution, TCP connect and TLS handshake for REST and gRPC endpoints: `connect_timeout_ms`; required<br>one Storage Write API AppendRows attempt or tables.get metadata verification: `timeout_ms`; required |
+| Buffers | `append_request` (measured by itself, owned by operation): serialized proto2 row allocations while sizing, packing and sending an AppendRows request, including the rows held in the outbound stream channel: set by BATCH MAX SIZE for one request, up to 19999999 bytes, within the limit at most 2 requests queued for AppendRows; when full, holds back what fills it<br>`response_window` (not measured, owned by operation): BigQuery response bytes admitted by HTTP/2 flow control before the gRPC or REST client consumes them: at most 262144 bytes, within the limit at most 524288 bytes; when full, holds back what fills it<br>`grpc_response` (not measured, owned by operation): a decoded Storage Write API AppendRowsResponse, bounded by the gRPC client's max decoding message size: at most 4194304 bytes; when full, fails the publish for the host to retry<br>`table_metadata` (not measured, owned by operation): a REST tables.get metadata response read while verifying the destination table: at most 4194304 bytes; when full, fails the publish for the host to retry<br>`sign_in_reply` (holds no data in memory, owned by operation): a reply of Google's metadata server or IAM service, read while a client that names workload_service_account signs in; the token of the machine's own identity is forgotten when the sign-in ends: at most 16384 bytes; when full, fails the publish for the host to retry<br>`sign_in_token` (holds no data in memory, owned by client pool): the access token of the client's workload_service_account, no longer than the reply it came in, which the client's emitters on a node share until it is renewed: at most 16384 bytes; when full, fails the publish for the host to retry |
+| Network waits | a client place under the required MAX REQUESTS ceiling: unbounded<br>DNS resolution, TCP connect and TLS handshake for REST and gRPC endpoints, and for each Google service a client that names workload_service_account signs in at: `connect_timeout_ms`; required<br>one sign-in as the client's workload_service_account, its own or the one another emitter of the client is carrying out: the answers of Google's metadata server and IAM service together: `timeout_ms`; required<br>one Storage Write API AppendRows attempt or tables.get metadata verification: `timeout_ms`; required |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
 | VALUES held at the top level | `BOOL`: BOOL; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: INT64; every value<br>`U64`: NUMERIC (scale-zero decimal digits, no floating-point step); every value<br>`I64`: INT64; every value<br>`F32`: refused when the statement is created: BigQuery has no 32-bit float column; cast explicitly to F64<br>`F64`: FLOAT64; exact finite values, subnormals and infinities; negative zero and NaN are refused<br>`STRING`: STRING; every value<br>`BYTES`: BYTES; every value<br>`DATETIME`: TIMESTAMP; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BigQuery column holds a DURATION losslessly<br>`DECIMAL`: NUMERIC or BIGNUMERIC (checked against column precision and scale); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
@@ -4425,14 +4429,16 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 See the [BIGQUERY TABLE capability and mirror reference](connector-capabilities.md#bigquery-table-emit).
 <!-- connector-matrix:emit-bigquery-table:end -->
 
+Use a BigQuery table emitter to add one row for each record to an existing BigQuery table. It only
+appends: it never creates, alters, updates or deletes anything.
+
 ```plexus
 CREATE BIGQUERY CLIENT readings_writer MAX REQUESTS 4
-  MOUNT writer_identity VERSION 1
   CONFIG {
     endpoint = 'https://bigquery.googleapis.com',
     project = 'nervix-test',
     dataset = 'lab',
-    token_file = '{{ writer_identity }}/access-token',
+    workload_service_account = 'writer@nervix-test.iam.gserviceaccount.com',
     connect_timeout_ms = 5000
   }
   EMITTER {
@@ -4453,17 +4459,17 @@ CREATE BIGQUERY TABLE EMITTER archive_readings
   FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
+These nodes run on Google Cloud, so the client needs no secret: Nervix signs in as the named service
+account and renews its access by itself. [Signing in to BigQuery](#signing-in-to-bigquery) describes
+this and the other way, a token from a file.
+
 BigQuery clients always require `MAX REQUESTS <positive count>` and an `EMITTER` block with
 `write_endpoint` and `timeout_ms`. Common `CONFIG` keys are `endpoint` (HTTPS origin of the
-BigQuery REST API), `project`, `dataset`, `connect_timeout_ms`, the confidential mounted
-`token_file` carrying an OAuth access token, and an optional mounted `tls_ca_file` for a private
-trust root. Both `endpoint` and `write_endpoint` must be HTTPS origins with no userinfo, path,
-query or fragment; Nervix never follows redirects or `selfLink` URLs with credentials. Renew an access token by uploading a new resource version and running `REBIND RESOURCE`. Because
-the client is emitter-only, rebinding its mounted version runs live (`DYNAMIC`): an in-flight or
-ambiguous append finishes under its original identity without falling back to another identity,
-while buffered appends that were unsent or definitely refused (such as after token expiry) stay
-preserved with their acknowledgements and retry under the replacement version without stopping
-the graph.
+BigQuery REST API), `project`, `dataset`, `connect_timeout_ms` and exactly one of
+`workload_service_account` and `token_file`. A client with `token_file` may also name an optional
+mounted `tls_ca_file` for a private trust root. Both `endpoint` and `write_endpoint` must be HTTPS
+origins with no userinfo, path, query or fragment; Nervix never follows redirects or `selfLink` URLs
+with credentials.
 
 The emitter writes only through the Storage Write API `_default` stream
 (`projects/{project}/datasets/{dataset}/tables/{table}/streams/_default`) using direct Arrow-to-proto2
@@ -4503,15 +4509,20 @@ sends each `AppendRows` request. Each request uses the smaller of `BATCH MAX SIZ
 bytes. The outbound channel holds at most two requests per stream. The HTTP/2 receive windows are
 256 KiB per stream and 512 KiB per connection, and the gRPC reply and REST table metadata each have
 a 4 MiB limit per response. The report shows those receive limits with unknown resident byte counts.
+A client that signs in as a service account also keeps one token on each node, and reads each answer
+of Google's sign-in services into at most 16 KiB. The report names both as buffers that hold no
+records.
 
 BigQuery accepts or rejects each `AppendRows` request as a whole. On a structured rejection with
 valid `row_errors` proving zero rows were accepted, Nervix rejects only the identified rows with
 their Google error code in `error.external_code` and reoffers unaffected rows in order as a new
 write. Malformed indices, service errors, or schema failures never manufacture rejected rows. When
-a reply is lost after send, Nervix preserves the exact write membership and evaluated Arrow columns,
-counts the unresolved rows in `nervix_emitter_records_unanswered_total`, and retries that exact
-write unchanged before any newly arriving row; because `_default` streams have no deduplication
-token, retrying an uncertain write can store a duplicate copy.
+no answer to an append arrives, because the connection breaks or `timeout_ms` passes, Nervix
+preserves the exact write membership and evaluated Arrow columns, counts the unresolved rows in
+`nervix_emitter_records_unanswered_total`, and retries that exact write unchanged before any newly
+arriving row; because `_default` streams have no deduplication token, retrying an uncertain write
+can store a duplicate copy. A sign-in that fails sends nothing to BigQuery, so it leaves no write
+uncertain.
 
 For ClickHouse, Postgres, and MySQL, a failed multi-row insert is classified first as record-specific
 or infrastructure-wide. Failures that leave rows pending retry with backpressure. A record-specific
@@ -4526,6 +4537,138 @@ it as [`error.external_code`](#the-outside-systems-code): the ClickHouse excepti
 `VIOLATED_CONSTRAINT`, the SQLSTATE, such as `23514`, or the MySQL error number with its SQLSTATE,
 such as `3819 (HY000)`. Destination response text can quote a bound value, so it is not included in
 diagnostics. Connection and pool failures retain their causes for diagnosing a retry.
+
+#### Signing in to BigQuery
+
+A BigQuery client signs in in exactly one of two ways. `CREATE` and `ALTER` refuse a client with both
+settings or with neither.
+
+| Setting | Use it | Who renews the access |
+| --- | --- | --- |
+| `workload_service_account` | On nodes that run on Google Cloud | Nervix, by itself |
+| `token_file` | Anywhere | You: upload a new token before the current one expires, usually every hour |
+
+`ALTER` can't remove a setting, so a client can't change from one way to the other. Create a second
+client and a second emitter instead.
+
+##### As a service account on Google Cloud
+
+Google gives each of its machines an identity of its own. Nervix uses it in two steps:
+
+1. The node asks the metadata server, a Google service that answers only on that machine, for a token
+   of the machine's own identity.
+2. With that token, the node asks Google's IAM service for a token of the service account that
+   `workload_service_account` names.
+
+Only the second token goes to BigQuery. By default, Google lets it last one hour. The first token
+goes to Google's IAM service and nowhere else.
+
+Four things have to be in place:
+
+- **Each node has an identity at Google.** On Compute Engine, attach a service account to the VM and
+  give the VM the [access
+  scope](https://cloud.google.com/compute/docs/access/service-accounts)
+  `https://www.googleapis.com/auth/cloud-platform`. On Google Kubernetes Engine, turn on [Workload
+  Identity Federation for
+  GKE](https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity). The identity is
+  then the one of the Kubernetes service account that the Nervix pods use.
+- **That identity may act as the service account.** Give it the role
+  `roles/iam.serviceAccountTokenCreator` on the service account, or a role of your own with the
+  permission `iam.serviceAccounts.getAccessToken`. Also [turn
+  on](https://cloud.google.com/iam/docs/create-short-lived-credentials-direct) the IAM Service
+  Account Credentials API, `iamcredentials.googleapis.com`.
+- **The service account may use the table.** It needs the permissions `bigquery.tables.get` and
+  `bigquery.tables.updateData` on it.
+- **The node reaches Google's services.** These are `metadata.google.internal` over plain HTTP on
+  port 80, `iamcredentials.googleapis.com` over HTTPS, and the two addresses the client names. The
+  node looks these names up through [its own resolver](./name-resolution.md). On Google Kubernetes
+  Engine, a network policy must [allow the way to the metadata
+  server](https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity).
+
+**Every node that can run the emitter needs all four**, not only the one that runs it now. An emitter
+can move at any time, for example because its node fails. If the new node's identity may not act as
+the service account, the rows wait there.
+
+`DESCRIBE EMITTER` says which step Google refused. For a missing permission to act as the service
+account, its `misconfigured:` line begins with `access to service account
+'writer@nervix-test.iam.gserviceaccount.com' was refused`. If the service account itself may not
+write to the table, the line names the table or the append instead. Repair the permission, and the
+emitter goes on by itself at its next retry. No row is lost meanwhile. If Google's services don't
+answer, answer too late or ask for fewer requests, the line is `transient error:`, and the emitter
+tries again on its retry policy.
+
+**When Nervix asks for a token.** An emitter needs one when it checks its table and when it has rows
+to write. All emitters of a client on a node share one token and one sign-in at a time. Google's own
+libraries renew a token once less than 3 minutes and 45 seconds of it are left, and Nervix does the
+same: the next write then waits for a new token. Nothing is renewed in the background, so a client
+without work asks Google for nothing. If BigQuery refuses a token earlier, for example because
+someone revoked it, the emitter asks for a new one before its next attempt. Nervix reads the expiry
+with the node's clock, so keep that clock synchronized.
+
+**Deadlines and places.** One sign-in, both steps together, may take `timeout_ms`, and the request
+that follows it has its own `timeout_ms`. `connect_timeout_ms` bounds opening a connection to either
+service. The emitter holds one of the client's `MAX REQUESTS` places while it signs in, so the limit
+also covers sign-in requests. Waiting for a place counts in none of these deadlines.
+
+**Where the tokens can go.** `endpoint` and `write_endpoint` must be Google's own addresses:
+`https://bigquery.googleapis.com` and `https://bigquerystorage.googleapis.com`, or those of one
+location, such as `https://bigquery.europe-west3.rep.googleapis.com` and
+`https://bigquerystorage.europe-west3.rep.googleapis.com`. The client can't name a `tls_ca_file`.
+Nervix reads neither `GOOGLE_APPLICATION_CREDENTIALS` nor the login of the `gcloud` tool, sends no
+sign-in request through a proxy, follows no redirect, and never tries another identity after a
+failure. It asks for the service account's token with two scopes only:
+`https://www.googleapis.com/auth/bigquery.insertdata` and
+`https://www.googleapis.com/auth/bigquery.readonly`. Tokens stay in the node's memory: no log, at any
+level, and no error, metric, inspection or
+[backup](backup-and-restore.md#protecting-secret-material-in-archives) holds one.
+
+**Changing the service account.** Name the new one in an `ALTER`. It pauses the domain until the
+writes under way have ended, and the next write signs in as the new account.
+
+```plexus
+ALTER BIGQUERY CLIENT readings_writer
+  SET CONFIG { workload_service_account = 'archive@nervix-test.iam.gserviceaccount.com' };
+```
+
+A write that Google refuses doesn't end before the permission is repaired, so it holds up the
+`ALTER`. After `DOMAIN_DRAIN_TIMEOUT`, 30 seconds by default, the `ALTER` fails with `timed out
+draining domain`. Nothing has changed then: the client keeps its service account, and the rows keep
+waiting. Repair the permission at Google first, then change the account. If the permission can't come
+back, stop the domain, change the client and start the domain again. The stop cuts the waiting rows
+and [says how many](./domains-and-time.md#stopping-a-domain) there were. A source that waits for
+acknowledgements sends them again, and a source with `MODE NO ACK` doesn't.
+
+[Sign-in attempts](./metrics-and-observability.md#sign-in-attempts) counts both steps and how long
+they take. Nervix's own tests sign in to local stand-ins that follow Google's documentation, and not
+to Google itself.
+
+##### With a token from a file
+
+`token_file` names a confidential file with an OAuth access token, in the resource the client mounts.
+Use it where the nodes have no identity at Google, or for an address that isn't Google's.
+
+```plexus
+CREATE BIGQUERY CLIENT token_writer MAX REQUESTS 4
+  MOUNT writer_identity VERSION 1
+  CONFIG {
+    endpoint = 'https://bigquery.googleapis.com',
+    project = 'nervix-test',
+    dataset = 'lab',
+    token_file = '{{ writer_identity }}/access-token',
+    connect_timeout_ms = 5000
+  }
+  EMITTER {
+    write_endpoint = 'https://bigquerystorage.googleapis.com',
+    timeout_ms = 30000
+  };
+```
+
+Renew an access token by uploading a new resource version and running `REBIND RESOURCE`. Because
+the client is emitter-only, rebinding its mounted version runs live (`DYNAMIC`): an in-flight or
+ambiguous append finishes under its original identity without falling back to another identity,
+while buffered appends that were unsent or definitely refused (such as after token expiry) stay
+preserved with their acknowledgements and retry under the replacement version without stopping
+the graph.
 
 ### Elasticsearch
 
