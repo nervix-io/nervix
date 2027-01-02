@@ -183,7 +183,8 @@ Feature: WASM guest-state qualification across failures, stops and losses
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
@@ -249,7 +250,8 @@ Feature: WASM guest-state qualification across failures, stops and losses
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
@@ -312,7 +314,8 @@ Feature: WASM guest-state qualification across failures, stops and losses
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
@@ -320,7 +323,8 @@ Feature: WASM guest-state qualification across failures, stops and losses
       """
       {"tenant":"beta","sequence":2}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 2
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":3}
       """
@@ -360,7 +364,8 @@ Feature: WASM guest-state qualification across failures, stops and losses
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
@@ -433,7 +438,8 @@ Feature: WASM guest-state qualification across failures, stops and losses
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 1
+    When http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """

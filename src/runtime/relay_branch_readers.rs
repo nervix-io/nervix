@@ -424,7 +424,7 @@ impl RelayBranchReaders {
 
     /// The backlog of all branches, for the drain of the graph node that reads them.
     pub(super) fn backlog(&self) -> ReaderBacklog {
-        self.hold.registration().backlog().clone()
+        ReaderBacklog::for_branches(self.hold.registration())
     }
 }
 

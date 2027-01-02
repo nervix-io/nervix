@@ -488,7 +488,8 @@ cluster.
   archive that would disable the initiating account (even if another account stays enabled) or leave
   zero enabled accounts. An enabled credential-only self-replacement remains allowed and ends the
   initiating session under the password-change session rule. A domain archive has no effect on
-  accounts.
+  accounts. See [Cluster Users](cluster-users.md#operational-risks-recovery-and-boundaries) and
+  [Cluster User Management](cluster-user-management.md#backup-restore-and-archive-sensitivity).
 - **Domains.** Each restored domain is initially created stopped, with its archived pace, labels,
   start generation and latest start point. Named placement rules are restored with the Models.
   Complete publication releases its installation
