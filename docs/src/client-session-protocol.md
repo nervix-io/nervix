@@ -3304,7 +3304,8 @@ Large replies use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 
 Single-statement `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER` and `SHOW CREATE USER` commands
 return one typed `CommandOutcome.user_inspection` (`UserInspection` wrapping a required
-`UserInspectionBody` union) independently of the requested `FORMAT TEXT` or `FORMAT JSON` message:
+`UserInspectionBody` union) independently of the requested `FORMAT TEXT` or `FORMAT JSON` message
+(see [Cluster User Management](cluster-user-management.md) and [Cluster Users](cluster-users.md)):
 
 - `UserDirectoryPage`: the applied `revision`, strictly ascending `users` (`UserDirectoryEntry` with
   canonical `name` and required `UserAccessStatus`, `Enabled` or `Disabled`), and optional `next_after`

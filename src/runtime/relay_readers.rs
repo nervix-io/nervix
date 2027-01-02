@@ -136,7 +136,12 @@ impl StoredBatch {
 /// The handle stays the same while a swap replaces the reader, so a count read before the swap
 /// goes on to cover what the replacement has yet to take.
 #[derive(Debug, Clone)]
-pub(in crate::runtime) struct ReaderBacklog(Arc<BacklogCounts>);
+pub(in crate::runtime) struct ReaderBacklog {
+    counts: Arc<BacklogCounts>,
+    /// A branch reader's unit can leave this queue for its replacement. This reference belongs
+    /// only to the view the unit observes. The registration's own counter holds no reference back.
+    waiting_with_unit: Option<Arc<ReaderRegistration>>,
+}
 
 #[derive(Debug)]
 struct BacklogCounts {
@@ -147,32 +152,59 @@ struct BacklogCounts {
 
 impl ReaderBacklog {
     fn new(relay: Arc<DrainCount>) -> Self {
-        Self(Arc::new(BacklogCounts {
-            reader: DrainCount::default(),
-            relay,
-        }))
+        Self {
+            counts: Arc::new(BacklogCounts {
+                reader: DrainCount::default(),
+                relay,
+            }),
+            waiting_with_unit: None,
+        }
+    }
+
+    pub(super) fn for_branches(registration: &Arc<ReaderRegistration>) -> Self {
+        Self {
+            counts: registration.backlog.counts.clone(),
+            waiting_with_unit: Some(registration.clone()),
+        }
     }
 
     /// The batches handed to this reader that it has not taken.
     pub(in crate::runtime) fn len(&self) -> usize {
-        self.0.reader.load(Ordering::Acquire)
+        self.counts.reader.load(Ordering::Acquire)
+    }
+
+    /// The unread batches after setting aside the ones still waiting to reach a branch task. The
+    /// caller has fenced deliveries and the unit no longer starts reading from the waiting queue.
+    /// Read the total first, so a batch that returns from a branch to the unit stays accounted for
+    /// until it is safe to leave it there.
+    pub(super) fn len_for_branch_tasks(&self) -> usize {
+        let total = self.len();
+        let Some(registration) = &self.waiting_with_unit else {
+            return total;
+        };
+        let waiting = registration.unread.len();
+        nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "the two counts are read separately and there cannot be negative unread branch work",
+            total.saturating_sub(waiting)
+        )
     }
 
     fn enter(&self) -> BacklogEntry {
-        self.0.relay.add(1);
-        self.0.reader.add(1);
-        BacklogEntry(self.clone())
+        self.counts.relay.add(1);
+        self.counts.reader.add(1);
+        BacklogEntry(self.counts.clone())
     }
 }
 
 /// One unread batch in its reader's count and in its relay's.
 #[derive(Debug)]
-struct BacklogEntry(ReaderBacklog);
+struct BacklogEntry(Arc<BacklogCounts>);
 
 impl Drop for BacklogEntry {
     fn drop(&mut self) {
-        self.0.0.reader.subtract(1);
-        self.0.0.relay.subtract(1);
+        self.0.reader.subtract(1);
+        self.0.relay.subtract(1);
     }
 }
 
@@ -595,7 +627,16 @@ impl ReaderRegistration {
             .0
             .push_ahead(unread, |later| later.is_of(branch))
         {
-            Ok(()) => Vec::new(),
+            Ok(()) => {
+                // The total backlog stays put, but a swap keeping the unit's waiting queue can
+                // now leave these batches behind. Pair with its register-before-read observation.
+                let relay = &self.backlog.counts.relay;
+                relay.synchronize();
+                if relay.is_observed() {
+                    relay.announce();
+                }
+                Vec::new()
+            }
             Err(unread) => unread,
         }
     }

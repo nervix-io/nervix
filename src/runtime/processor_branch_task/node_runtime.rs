@@ -427,8 +427,31 @@ pub(super) async fn run_processor_unit_with_relays(
     // The save of the unit's lifecycle that its installed claims and its forgets wait for, beside
     // this loop.
     let mut claimed_lifecycle_save = ClaimedLifecycleSave::default();
+    let mut tenure_updates = restore_context.tenure.clone();
+    let mut tenure_open = template.partition_transition.is_some();
+    let mut leave_waiting_input =
+        *tenure_updates.borrow_and_update() == UnitTenure::LeavesWaitingInput;
+    let mut retains_waiting_input = false;
     loop {
         nervix_primitives::task::consume_budget().await;
+        // A command already behind input still gets its turn. A batch whose branch has yet to
+        // open remains unread, so cancelling that opening leaves it for the replacement.
+        let retain = leave_waiting_input
+            && (retains_waiting_input || waiting.is_none())
+            && !matches!(ending, Some(UnitEnding::Stopped(_)));
+        if retain != retains_waiting_input {
+            if retain {
+                drop(opening.take());
+            }
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a forced recovery changes whether the unit leaves its waiting queue once per \
+                 tenure change",
+                relays.retain_waiting_input(retain)
+            );
+            retains_waiting_input = retain;
+            look.start_over();
+        }
         // The observation registers for the freeze's next change before it is read, so a frozen
         // unit waits for that change rather than polling it.
         let freeze = ownership_freeze.observe();
@@ -480,6 +503,7 @@ pub(super) async fn run_processor_unit_with_relays(
             Some(UnitEnding::Discard(_)) => true,
             // A unit that stops before it restored its branches begins none of them anew.
             Some(UnitEnding::Stopped(_)) if pending_restore.is_some() => true,
+            Some(UnitEnding::Handoff { .. }) if retains_waiting_input => true,
             Some(UnitEnding::Stopped(cut) | UnitEnding::Handoff { cut, .. }) => {
                 now.is_none() || (opening.is_none() && relays.has_passed(&look, cut))
             }
@@ -953,8 +977,8 @@ pub(super) async fn run_processor_unit_with_relays(
             (None, None) => None,
         };
         let follows_input = match follows {
-            Some(cut) => now.is_some() && !relays.has_passed(&look, cut),
-            None => false,
+            Some(cut) if !retains_waiting_input => now.is_some() && !relays.has_passed(&look, cut),
+            Some(_) | None => false,
         };
         let takes_commands = waiting.is_none() && ending.is_none();
         let takes_due_claims = takes_commands && opening.is_none() && reset_backlog.claim_is_due();
@@ -963,6 +987,7 @@ pub(super) async fn run_processor_unit_with_relays(
         // while a branch opens, while a step holds the unit's input back, and while the unit finds or
         // claims as many keys as it may.
         let looks = now.is_some()
+            && !retains_waiting_input
             && !restoring
             && opening.is_none()
             && !steps.pauses_input()
@@ -990,6 +1015,11 @@ pub(super) async fn run_processor_unit_with_relays(
                             && pending_restore.as_ref().is_some_and(|restore| !restore.attempt_due())
                         => UnitEvent::Progressed,
                     () = freeze.changed(), if ownership_frozen => UnitEvent::Progressed,
+                    changed = tenure_updates.changed(), if tenure_open => {
+                        tenure_open = changed.is_ok();
+                        leave_waiting_input = *tenure_updates.borrow_and_update() == UnitTenure::LeavesWaitingInput;
+                        UnitEvent::Progressed
+                    }
                     () = parts.changed() => UnitEvent::BranchTable,
                     () = confirmation.progressed(), if !confirmation.is_settled() => {
                         UnitEvent::ListsConfirmed
@@ -1625,7 +1655,9 @@ pub(super) async fn run_processor_unit_with_relays(
                         claim,
                     )
                 );
-                if let Some(refused) = refused {
+                if let Some(refused) = refused
+                    && !retains_waiting_input
+                {
                     nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "an abandoned partition lookup, claim, handover, or catalog read refuses \

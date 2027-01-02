@@ -746,13 +746,17 @@ impl TestNode {
         self.run_takeover(unit).await;
     }
 
-    /// Runs one takeover pass of partition `unit`, as each of its scans does.
+    /// Runs one takeover pass of partition `unit`, retiring any already-finished forget worker
+    /// before looking for work, as the partition's maintenance does.
     async fn run_takeover(&self, unit: Unit) {
         let service = self.service(unit);
         let clock = self
             .runtime
             .domain_clock_lifecycle(&domain("default"))
             .assured("this node has the domain");
+        self.runtime
+            .finish_queued_partition_forgets_for_test(&service, &clock)
+            .await;
         self.runtime.claim_moved_keys(&service, &clock).await;
         self.runtime
             .finish_queued_partition_forgets_for_test(&service, &clock)

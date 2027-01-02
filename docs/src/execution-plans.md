@@ -700,8 +700,11 @@ schedule the domain runs:
   sends and through a correlator's timeouts, into relays of later stages. Where the error arms of a
   stopped part batch records for a relay whose owner leaves the node, the swap also waits until
   those records are in the relay.
-- A processor of a stage empties while it still serves, and ends once it holds nothing any more. It
-  then hands over its branches, with the rows that wait there for materialized state. A relay
+- A processor of a stage empties while it still serves, then hands over its branches and any rows
+  waiting there for materialized state. If recovery moves a lost partition holder, a compatible
+  local replacement also inherits the queued input that has yet to reach a branch task. This lets
+  the swap finish before that input can claim its key from the recovered holder. The previous task
+  still drains its branch queues, admitted work and flushes. A relay
   further down can be full because a reader takes nothing from it. When the processors have made no
   progress for as long as an entity gate may take (`ENTITY_GATE_DEADLINE`), and such a relay has let
   nothing through for that long either, the swap fails. Every processor of the stage goes on with

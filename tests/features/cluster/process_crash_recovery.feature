@@ -150,7 +150,13 @@ Feature: Real process crash recovery
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to the server process with host "guest-crash-{{test_id}}.example.com" path "/events"
+    Given client "before-crash" is connected to the server process
+    Then within "30s" client "before-crash" sees wasm_processor "counting_guest" section "counters" rows matching
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"count":1}}
+      {"branch":{"tenant":"beta"},"fields":{"count":1}}
+      """
+    When http payload is posted to the server process with host "guest-crash-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
