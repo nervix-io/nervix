@@ -158,7 +158,7 @@ Feature: A backup made while keys move holds every branch
       """
       <kind> <name> partition 4: owner=node-2 held=0 claiming=0 waiting=0 claimed=<claimed_during_capture>
       """
-    # Time enough for every takeover to run to its end between the two copies.
+    # Keep the late copy held while the early copy and the takeover state are in place.
     And the background CLI backup remains pending for "3s"
     When node "<late>" begins its copy for the backup of domain "{{domain}}"
     Then within "120s" the background CLI backup finishes
@@ -311,8 +311,9 @@ Feature: A backup made while keys move holds every branch
       | parametrizer | by_tenant | 1       | 0     | node-2 | node-1 | 0                      |
       | parametrizer | by_tenant | 1       | 0     | node-1 | node-2 | 1                      |
 
-    # The branches moved before the backup began, and only the rows are still on their way.
+    # The branches moved before the backup began. A relay claim already at the takeover barrier
+    # can install its row after the early copy and keeps the former row available for the late copy.
     Examples:
       | kind  | name     | staying | taken | early  | late   | claimed_during_capture |
-      | relay | profiles | 0       | 1     | node-2 | node-1 | 0                      |
+      | relay | profiles | 0       | 1     | node-2 | node-1 | 1                      |
       | relay | profiles | 0       | 1     | node-1 | node-2 | 1                      |
