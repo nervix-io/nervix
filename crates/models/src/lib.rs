@@ -371,9 +371,10 @@ pub use connector::{
 };
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
 pub use decimal_type::{
-    DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalRescaleRefusal,
-    DecimalScaleComparison, DecimalTextRefusal, DecimalType, DecimalUnscaledBytes, DecimalValue,
-    DecimalValueRefusal, DecimalWidth, i256,
+    DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalFixedPointScale,
+    DecimalRescaleRefusal, DecimalScaleComparison, DecimalTextRefusal, DecimalType,
+    DecimalUnscaledBytes, DecimalValue, DecimalValueRefusal, DecimalWidth, FixedPointBounds,
+    FixedPointScale, FixedPointScaleRefusal, FixedPointWriteRefusal, i256,
 };
 pub use domain_clock::{
     DomainAdmissionWindow, DomainClockAdvancement, DomainClockAuthority,
@@ -643,19 +644,20 @@ pub use state_table_position::{
     StateTableRowPosition, StateTableRowPositions,
 };
 pub use statement::{
-    AckWindow, AlterGenerator, AlterGeneratorError, AlterGeneratorOperation, AlterIngestor,
-    AlterIngestorError, AlterIngestorOperation, AlterParametrizer, AlterParametrizerError,
-    AlterParametrizerOperation, AlterTransportIngestorOperation, CodecBatchContainer,
-    CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig,
-    CodecWireFormat, CordonNode, CreateCodec, CreateDomain, CreateEndpoint, CreateGenerator,
-    CreateIngestor, CreateLookup, CreateParametrizer, CreateResource, CreateSignalingProtocol,
-    CreateStatement, CreateSubscription, CreateUser, CreateVhost, DeleteSubscription,
-    DescribeClient, DescribeCluster, DescribeCorrelator, DescribeDeduplicator, DescribeDomain,
-    DescribeEmitter, DescribeEndpoint, DescribeIngestor, DescribeJunction, DescribeLicense,
-    DescribeLookup, DescribeParametrizer, DescribePlacement, DescribeReingestor, DescribeRelay,
-    DescribeReorderer, DescribeResource, DescribeTransaction, DescribeUdf, DescribeWindowProcessor,
-    DomainConfig, DomainLifecycleCommand, DomainPace, DomainStartPoint, DomainState, DomainStatus,
-    DomainTick, DrainNode, DropModel, DropNode, DurationRounding, EmitterRetryPolicy, EndpointKind,
+    AckWindow, AlterCodec, AlterCodecError, AlterCodecOperation, AlterGenerator,
+    AlterGeneratorError, AlterGeneratorOperation, AlterIngestor, AlterIngestorError,
+    AlterIngestorOperation, AlterParametrizer, AlterParametrizerError, AlterParametrizerOperation,
+    AlterTransportIngestorOperation, CodecBatchContainer, CodecEncoding, CodecEncodingRule,
+    CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig, CodecWireFormat, CordonNode,
+    CreateCodec, CreateDomain, CreateEndpoint, CreateGenerator, CreateIngestor, CreateLookup,
+    CreateParametrizer, CreateResource, CreateSignalingProtocol, CreateStatement,
+    CreateSubscription, CreateUser, CreateVhost, DeleteSubscription, DescribeClient,
+    DescribeCluster, DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter,
+    DescribeEndpoint, DescribeIngestor, DescribeJunction, DescribeLicense, DescribeLookup,
+    DescribeParametrizer, DescribePlacement, DescribeReingestor, DescribeRelay, DescribeReorderer,
+    DescribeResource, DescribeTransaction, DescribeUdf, DescribeWindowProcessor, DomainConfig,
+    DomainLifecycleCommand, DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainTick,
+    DrainNode, DropModel, DropNode, DurationRounding, EmitterRetryPolicy, EndpointKind,
     EndpointType, IngestTimestampSource, InspectionFormat, LookupQuery, Model, ModelKind,
     NodeParametrization, PartitionSeed, ProtobufConfigKey, Relocation, RelocationMember,
     RelocationPreferenceOverride, RelocationPreferenceStrategy, RelocationSelection,
@@ -665,7 +667,8 @@ pub use statement::{
     SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
     SignalingWireFormat, StartDomain, StateInspectedProcessor, StateInspectionPageRequest,
     Statement, StopDomain, SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral,
-    UncordonNode, UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup,
+    UncordonNode, UniquelyKindedModel, UploadResource, VhostTlsResource, WireCodecKind,
+    WireSchemaLookup,
 };
 pub use sync_report::{
     PartitionSync, PartitionSyncOutcome, SyncCancellation, SyncCounts, SyncEnding, SyncFailure,

@@ -28,7 +28,8 @@ use arrow_buffer::BooleanBuffer;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
-    DecimalDigits, DecimalRescaleRefusal, DecimalType, DecimalValue, DecimalWidth, i256,
+    DecimalDigits, DecimalFixedPointScale, DecimalRescaleRefusal, DecimalType, DecimalValue,
+    DecimalWidth, FixedPointBounds, i256,
 };
 
 use super::{
@@ -265,7 +266,7 @@ fn whole_digits(digits: DecimalDigits) -> DecimalDigits {
 fn to_integer<S, T>(
     values: &PrimitiveArray<S>,
     value: impl Fn(S::Native) -> DecimalValue,
-    digits: DecimalDigits,
+    _digits: DecimalDigits,
 ) -> Converted
 where
     S: ArrowPrimitiveType,
@@ -273,9 +274,11 @@ where
     T::Native: TryFrom<i128>,
     TypedArray: From<PrimitiveArray<T>>,
 {
-    let whole = whole_digits(digits);
+    let bounds = FixedPointBounds::new(i128::MIN, i128::MAX);
     Converted::checked(Checked::<T>::of_values(values, |raw| {
-        let unscaled = value(raw).rescale(whole).ok()?.unscaled().to_i128()?;
-        T::Native::try_from(unscaled).ok()
+        let integer = value(raw)
+            .to_fixed_point(DecimalFixedPointScale::ZERO, bounds)
+            .ok()?;
+        T::Native::try_from(integer).ok()
     }))
 }

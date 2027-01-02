@@ -135,6 +135,7 @@ pub fn statement_parser<'src>()
         crate::placement::alter_placement_parser().map(Statement::AlterPlacement),
         crate::schema::alter_schema_parser().map(Statement::AlterSchema),
         crate::schema::alter_wire_schema_parser_any(),
+        crate::codec::alter_codec_parser().map(Statement::AlterCodec),
         crate::relay::alter_relay_parser().map(Statement::AlterRelay),
         crate::parametrizer::alter_parametrizer_parser().map(Statement::AlterParametrizer),
         crate::junction::alter_junction_parser().map(Statement::AlterJunction),

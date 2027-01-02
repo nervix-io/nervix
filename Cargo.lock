@@ -7353,6 +7353,7 @@ dependencies = [
  "error-stack",
  "itoa",
  "meticulous",
+ "nervix-decimal",
  "nervix-duration-interchange",
  "nervix-primitives",
  "nervix-simd-kernels",

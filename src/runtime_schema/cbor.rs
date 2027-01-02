@@ -30,11 +30,12 @@ use chrono::DateTime;
 use ciborium::value::Value;
 use ciborium_ll::{Decoder as CborDecoder, Header as CborHeader};
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_duration_interchange::{Form as DurationForm, WireValue, Written};
 use nervix_models::{
-    CborType, CodecEncodingRule, DecimalType, ParseAsType, WireSchemaStrictness, i256,
+    CborType, CodecEncodingRule, DecimalType, FixedPointBounds, FixedPointScale, ParseAsType,
+    WireSchemaStrictness, i256,
 };
 use serde::{
     Serialize, Serializer,
@@ -44,7 +45,7 @@ use serde::{
 use super::{
     ArrowCodecRow, ArrowCodecSequence, ArrowCodecValue, CborHeaderScanError, CodecContractError,
     CodecError, CompiledCodec, FieldDecodeError, FieldEncodeError, RuntimeRecordBatchBuilder,
-    RuntimeSchemaError, RuntimeValueLocationRef, append_wire_decimal,
+    RuntimeSchemaError, RuntimeValueLocationRef, append_fixed_point_decimal, append_wire_decimal,
     close_partial_fixed_size_list, close_partial_list, duration, sequence_element_data_type,
     typed_arrow_builder,
 };
@@ -62,6 +63,9 @@ struct CompiledCborWireField {
     optional: bool,
     /// The form a `DURATION` field, or each element of a list of them, takes in this wire type.
     duration: Option<DurationForm>,
+    /// Fixed-point wire scale for a `DECIMAL` field (or each element of a list of them) carried as
+    /// native CBOR integers.
+    fixed_point: Option<FixedPointScale>,
 }
 
 impl CompiledCborWireSchema {
@@ -92,12 +96,21 @@ impl CompiledCborWireSchema {
                         }
                         CborType::Boolean | CborType::Bytes | CborType::Decimal => None,
                     };
+                    let fixed_point = match field.ty {
+                        CborType::Integer | CborType::Array => rules.fixed_point_scale(name),
+                        CborType::Float
+                        | CborType::Boolean
+                        | CborType::Text
+                        | CborType::Bytes
+                        | CborType::Decimal => None,
+                    };
                     (
                         name.to_string(),
                         CompiledCborWireField {
                             ty: field.ty,
                             optional: field.optional,
                             duration,
+                            fixed_point,
                         },
                     )
                 })
@@ -109,6 +122,12 @@ impl CompiledCborWireSchema {
     fn duration_form(&self, field: &str) -> Option<DurationForm> {
         let wire_field = self.fields.get(field)?;
         wire_field.duration
+    }
+
+    /// The fixed-point scale declared for `field`, when carried as native CBOR integers.
+    fn fixed_point_scale(&self, field: &str) -> Option<FixedPointScale> {
+        let wire_field = self.fields.get(field)?;
+        wire_field.fixed_point
     }
 
     fn declares_decimal(&self, field: &str) -> bool {
@@ -300,7 +319,7 @@ pub(super) fn decode(
             ));
         }
         builder
-            .append_cbor_value(value, wire_field.duration)
+            .append_cbor_value(value, wire_field.duration, wire_field.fixed_point)
             .change_context_lazy(|| codec.parse_field(&field.name))?;
     }
     Ok(())
@@ -647,6 +666,7 @@ impl Serialize for CborRow<'_, '_> {
                 value,
                 duration: self.wire_schema.duration_form(&field.name),
                 decimal: self.wire_schema.declares_decimal(&field.name),
+                fixed_point: self.wire_schema.fixed_point_scale(&field.name),
                 refusal: self.refusal,
             };
             map.serialize_entry(&field.name, &value)?;
@@ -659,6 +679,7 @@ struct CborArrowValue<'a> {
     value: ArrowCodecValue<'a>,
     duration: Option<DurationForm>,
     decimal: bool,
+    fixed_point: Option<FixedPointScale>,
     refusal: RowRefusal<'a>,
 }
 
@@ -697,13 +718,25 @@ impl CborArrowValue<'_> {
         digits: DecimalType,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        if !self.decimal {
-            return Err(self.refuse(self.value.encode_failure(FieldEncodeError::DecimalWireType)));
-        }
         let decimal = self
             .value
             .decimal_value(digits)
             .map_err(|report| self.refuse::<S::Error>(report))?;
+        if let Some(scale) = self.fixed_point {
+            // Native CBOR major types 0 and 1 cover -2^64 ..= 2^64 - 1 without bignum tags.
+            let bounds = FixedPointBounds::new(!i128::from(u64::MAX), i128::from(u64::MAX));
+            let integer = match decimal.to_fixed_point(scale.digits_scale(), bounds) {
+                Ok(integer) => integer,
+                Err(refusal) => return Err(self.refuse(self.value.fixed_point_refusal(refusal))),
+            };
+            let native = ciborium::value::Integer::try_from(integer).verified(
+                "bounds restrict CBOR fixed-point integers to native major types 0 and 1",
+            );
+            return Value::Integer(native).serialize(serializer);
+        }
+        if !self.decimal {
+            return Err(self.refuse(self.value.encode_failure(FieldEncodeError::DecimalWireType)));
+        }
         let exponent = i16::from(digits.scale())
             .checked_neg()
             .assured("a decimal scale is at most 76");
@@ -750,6 +783,7 @@ impl Serialize for CborArrowValue<'_> {
                 CborArrowSequence {
                     sequence,
                     duration: self.duration,
+                    fixed_point: self.fixed_point,
                     refusal: self.refusal,
                 }
                 .serialize(serializer)
@@ -762,6 +796,7 @@ impl Serialize for CborArrowValue<'_> {
 struct CborArrowSequence<'a> {
     sequence: ArrowCodecSequence<'a>,
     duration: Option<DurationForm>,
+    fixed_point: Option<FixedPointScale>,
     refusal: RowRefusal<'a>,
 }
 
@@ -779,6 +814,7 @@ impl Serialize for CborArrowSequence<'_> {
                 },
                 duration: self.duration,
                 decimal: false,
+                fixed_point: self.fixed_point,
                 refusal: self.refusal,
             })?;
         }
@@ -873,6 +909,7 @@ pub(super) fn append_to_arrow(
     expected: &ArrowDataType,
     value: &Value,
     duration: Option<DurationForm>,
+    fixed_point: Option<FixedPointScale>,
     location: &RuntimeValueLocationRef<'_>,
 ) -> error_stack::Result<(), RuntimeSchemaError> {
     let incompatible = || {
@@ -934,6 +971,18 @@ pub(super) fn append_to_arrow(
             }
         ),
         ParseAsType::Decimal(digits) => {
+            if let Some(scale) = fixed_point {
+                let Value::Integer(integer) = value else {
+                    return Err(incompatible());
+                };
+                return append_fixed_point_decimal(
+                    builder,
+                    *digits,
+                    i128::from(*integer),
+                    scale,
+                    location,
+                );
+            }
             let Some((scale, coefficient)) = decimal_fraction(value) else {
                 return Err(incompatible());
             };
@@ -996,6 +1045,7 @@ pub(super) fn append_to_arrow(
                     element_expected,
                     value,
                     duration,
+                    fixed_point,
                     &element_location,
                 ) {
                     close_partial_fixed_size_list(builder, element, len.get().arch_into());
@@ -1024,6 +1074,7 @@ pub(super) fn append_to_arrow(
                     element_expected,
                     value,
                     duration,
+                    fixed_point,
                     &element_location,
                 ) {
                     close_partial_list(builder);

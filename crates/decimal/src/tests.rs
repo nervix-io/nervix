@@ -19,6 +19,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{
     Addition, BytesRefusal, DecimalDigits, DecimalValue, DecimalWidth, DigitsRefusal, Division,
+    FixedPointBounds, FixedPointScale, FixedPointScaleRefusal, FixedPointWriteRefusal,
     Multiplication, ProductRefusal, Remainder, RescaleRefusal, Rounding, RoundingRule, Signs,
     TextRefusal, Unscaled, ValueRefusal, i256,
 };
@@ -37,6 +38,77 @@ fn ten_to(exponent: u32) -> i256 {
     i256::from_i128(10)
         .checked_pow(exponent)
         .assured("the test powers are at most the 76th")
+}
+
+#[test]
+fn fixed_point_scales_and_conversions_keep_exact_digits_across_widths() {
+    assert_eq!(FixedPointScale::new(0).map(FixedPointScale::scale), Ok(0));
+    assert_eq!(FixedPointScale::new(76).map(FixedPointScale::scale), Ok(76));
+    assert_eq!(
+        FixedPointScale::new(77),
+        Err(FixedPointScaleRefusal::Scale { scale: 77 })
+    );
+
+    let d6_2 = digits(6, 2);
+    let d40_2 = digits(40, 2);
+    let s0 = FixedPointScale::new(0).assured("scale 0");
+    let s1 = FixedPointScale::new(1).assured("scale 1");
+    let s3 = FixedPointScale::new(3).assured("scale 3");
+    let i32_bounds = FixedPointBounds::new(i128::from(i32::MIN), i128::from(i32::MAX));
+    let cbor_bounds = FixedPointBounds::new(-i128::from(u64::MAX) - 1, i128::from(u64::MAX));
+
+    // Voltage example: 2307 at scale 1 -> 230.70 in DECIMAL<6, 2> -> 2307.
+    let volts = DecimalValue::from_fixed_point(2307, s1, d6_2).assured("2307 -> 230.70");
+    assert_eq!(volts.to_string(), "230.70");
+    assert_eq!(volts.to_fixed_point(s1, i32_bounds), Ok(2307));
+
+    // Zero, negative, scale 0, trailing-zero reduction from scale 3 -> scale 2.
+    assert_eq!(
+        DecimalValue::from_fixed_point(0, s1, d6_2)
+            .assured("zero")
+            .to_string(),
+        "0.00"
+    );
+    let neg = DecimalValue::from_fixed_point(-2307, s1, d6_2).assured("-230.70");
+    assert_eq!(neg.to_string(), "-230.70");
+    assert_eq!(neg.to_fixed_point(s1, i32_bounds), Ok(-2307));
+    assert_eq!(
+        DecimalValue::from_fixed_point(2307, s0, d6_2)
+            .assured("2307.00")
+            .to_string(),
+        "2307.00"
+    );
+    let reduced = DecimalValue::from_fixed_point(23070, s3, d6_2).assured("23.07");
+    assert_eq!(reduced.to_string(), "23.07");
+    assert_eq!(reduced.to_fixed_point(s3, i32_bounds), Ok(23070));
+
+    // Lossy read and lossy write are refused without rounding.
+    assert_eq!(
+        DecimalValue::from_fixed_point(23075, s3, d6_2),
+        Err(RescaleRefusal::LostDigit { scale: 2 })
+    );
+    let quarter = value(23075, 6, 2);
+    assert_eq!(
+        quarter.to_fixed_point(s1, i32_bounds),
+        Err(FixedPointWriteRefusal::LostDigit { scale: 1 })
+    );
+
+    // 256-bit decimal round trip and out-of-range emission.
+    let wide = DecimalValue::from_fixed_point(-i128::from(u64::MAX) - 1, s1, d40_2)
+        .assured("CBOR minimum integer fits DECIMAL<40, 2>");
+    assert_eq!(
+        wide.to_fixed_point(s1, cbor_bounds),
+        Ok(-i128::from(u64::MAX) - 1)
+    );
+    assert_eq!(
+        wide.to_fixed_point(s1, i32_bounds),
+        Err(FixedPointWriteRefusal::OutOfRange)
+    );
+    let huge = DecimalValue::new(ten_to(39), d40_2).assured("10^39 fits DECIMAL<40, 2>");
+    assert_eq!(
+        huge.to_fixed_point(s1, cbor_bounds),
+        Err(FixedPointWriteRefusal::OutOfRange)
+    );
 }
 
 #[test]

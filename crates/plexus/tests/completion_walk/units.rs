@@ -488,6 +488,7 @@ fn every_registered_filler_lexes() {
         "byte_size_literal",
         "decimal_precision",
         "decimal_scale",
+        "fixed_point_scale",
         "column_name",
         "config_key",
         "config_value",

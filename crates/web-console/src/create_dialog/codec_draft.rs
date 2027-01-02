@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use error_stack::Report;
 use nervix_models::{
     CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName,
-    CodecProtobufConfig, CodecWireFormat, CreateCodec, DurationRounding, FieldName, ModelKind,
-    NodeRef, RequestedResourceVersion, SchemaName, WireSchemaName,
+    CodecProtobufConfig, CodecWireFormat, CreateCodec, DurationRounding, FieldName,
+    FixedPointScale, ModelKind, NodeRef, RequestedResourceVersion, SchemaName, WireSchemaName,
 };
 use thiserror::Error;
 
@@ -250,6 +250,7 @@ impl CodecFormatDraft {
 pub(super) struct EncodingRuleDraft {
     pub(super) field: String,
     pub(super) encoding: CodecEncoding,
+    pub(super) fixed_point_scale: String,
 }
 
 impl Default for EncodingRuleDraft {
@@ -257,14 +258,23 @@ impl Default for EncodingRuleDraft {
         Self {
             field: String::new(),
             encoding: CodecEncoding::Rfc3339,
+            fixed_point_scale: "0".to_string(),
         }
     }
 }
 
 impl EncodingRuleDraft {
     /// Selects the rule of `encoding`'s kind, keeping the rounding word already chosen when that
-    /// rule takes one too, as a switch from `SECONDS ROUND` to `MILLIS` keeps `ROUND`.
+    /// rule takes one too, as a switch from `SECONDS ROUND` to `MILLIS` keeps `ROUND`, and keeping
+    /// a typed fixed-point scale across repeated clicks on `FIXED POINT`.
     pub(super) fn select_encoding(&mut self, encoding: CodecEncoding) {
+        if let Some(scale) = encoding.fixed_point_scale() {
+            if !self.encoding.takes_fixed_point_scale() {
+                self.fixed_point_scale = scale.to_string();
+                self.encoding = encoding;
+            }
+            return;
+        }
         self.encoding = match encoding.with_rounding(self.encoding.rounding()) {
             Some(rounded) => rounded,
             None => encoding,
@@ -275,6 +285,18 @@ impl EncodingRuleDraft {
     pub(super) fn select_rounding(&mut self, rounding: Option<DurationRounding>) {
         if let Some(rounded) = self.encoding.with_rounding(rounding) {
             self.encoding = rounded;
+        }
+    }
+
+    /// Updates the raw fixed-point scale text and, when valid (`0..=76`), updates the rule's
+    /// semantic scale.
+    pub(super) fn set_fixed_point_scale(&mut self, raw: String) {
+        self.fixed_point_scale = raw;
+        if self.encoding.takes_fixed_point_scale()
+            && let Ok(parsed) = self.fixed_point_scale.trim().parse::<u64>()
+            && let Ok(scale) = FixedPointScale::new(parsed)
+        {
+            self.encoding = CodecEncoding::FixedPoint { scale };
         }
     }
 }
@@ -419,10 +441,24 @@ impl CodecDraft {
                     field,
                 }));
             }
-            encoding_rules.push(CodecEncodingRule {
-                field,
-                encoding: rule.encoding,
-            });
+            let encoding = if rule.encoding.takes_fixed_point_scale() {
+                let parsed = rule
+                    .fixed_point_scale
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|cause| {
+                        Report::new(cause)
+                            .change_context(CodecDraftError::FixedPointScale { entry: index + 1 })
+                    })?;
+                let scale = FixedPointScale::new(parsed).map_err(|cause| {
+                    Report::new(cause)
+                        .change_context(CodecDraftError::FixedPointScale { entry: index + 1 })
+                })?;
+                CodecEncoding::FixedPoint { scale }
+            } else {
+                rule.encoding
+            };
+            encoding_rules.push(CodecEncodingRule { field, encoding });
         }
         Ok(CreateCodec {
             labels: Default::default(),
@@ -462,6 +498,8 @@ pub(super) enum CodecDraftError {
     Resource(#[from] ResourceDraftError),
     #[error("Encoding rule {entry} needs a field name")]
     EncodingField { entry: usize },
+    #[error("Encoding rule {entry} needs a fixed-point scale between 0 and 76")]
+    FixedPointScale { entry: usize },
     #[error("Field {field} has more than one encoding rule")]
     DuplicateEncodingField { field: FieldName },
     #[error("SYSLOG does not support field encoding rules")]
@@ -583,6 +621,10 @@ mod tests {
                                 Some(DurationRounding::Floor),
                             ]);
                             rule.select_rounding(rounding);
+                            if rule.encoding.takes_fixed_point_scale() {
+                                let scale = arbitrary.entropy().count(76);
+                                rule.set_fixed_point_scale(scale.to_string());
+                            }
                             draft.encoding_rules.push(rule);
                         }
                         if arbitrary.entropy().flag() {
@@ -698,6 +740,7 @@ mod tests {
         draft.encoding_rules.push(EncodingRuleDraft {
             encoding: CodecEncoding::Rfc3339,
             field: "created_at".to_string(),
+            ..EncodingRuleDraft::default()
         });
         let numbered = round_trip(&draft);
         assert!(numbered.contains("USING RESOURCE proto_bundle VERSION 7"));
@@ -750,9 +793,35 @@ mod tests {
             draft.encoding_rules.push(EncodingRuleDraft {
                 field: "payload".to_string(),
                 encoding: CodecEncoding::Base64,
+                ..EncodingRuleDraft::default()
             });
             assert!(round_trip(&draft).contains("ENCODE payload AS BASE64"));
         }
+    }
+
+    #[test]
+    fn fixed_point_encoding_validates_and_round_trips_scale() {
+        let mut draft = draft(CodecFormatKind::WireJson);
+        draft.select_wire_schema(&node(ModelKind::WireJsonSchema, "meter_wire"));
+        let mut rule = EncodingRuleDraft {
+            field: "voltage".to_string(),
+            ..EncodingRuleDraft::default()
+        };
+        rule.select_encoding(CodecEncoding::FixedPoint {
+            scale: nervix_models::FixedPointScale::ZERO,
+        });
+        rule.set_fixed_point_scale("1".to_string());
+        draft.encoding_rules.push(rule);
+        assert!(round_trip(&draft).contains("ENCODE voltage AS FIXED POINT 1"));
+
+        draft.encoding_rules[0].set_fixed_point_scale("77".to_string());
+        assert_eq!(
+            draft
+                .build()
+                .err()
+                .map(|error| error.current_context().clone()),
+            Some(CodecDraftError::FixedPointScale { entry: 1 })
+        );
     }
 
     #[test]

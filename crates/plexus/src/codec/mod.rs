@@ -17,15 +17,16 @@ mod wire;
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CodecEncoding, CodecEncodingRule, CreateCodec, CreateStatement, DurationRounding,
-    RequestedResourceVersion, SchemaName,
+    AlterCodec, CodecEncoding, CodecEncodingRule, CreateCodec, CreateStatement,
+    DecimalFixedPointScale, DurationRounding, FixedPointScale, RequestedResourceVersion,
+    SchemaName,
 };
 
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, field_ref, if_not_exists_clause,
-        into_parse_error, kw, lex_input, schema_ref, suggest_from, tok,
+        into_parse_error, kw, kw_phrase2, lex_input, schema_ref, suggest_from, tok,
     },
 };
 
@@ -48,9 +49,35 @@ fn duration_rounding<'src>()
     .or_not()
 }
 
+/// Nonnegative scale `n` in `FIXED POINT <n>`, validated against `0..=76`.
+fn fixed_point_scale<'src>()
+-> impl Parser<'src, &'src [Token], FixedPointScale, extra::Err<ParseError<'src>>> + Clone {
+    select! { Token::NumberLiteral(raw) => raw }
+        .labelled("fixed_point_scale")
+        .validate(|raw: String, extra, emitter| {
+            let refusal = match crate::parser_support::integer_literal::<u64>(&raw) {
+                Ok(scale) => match FixedPointScale::new(scale) {
+                    Ok(scale) => return scale,
+                    Err(refusal) => refusal.to_string(),
+                },
+                Err(_) => format!(
+                    "a fixed-point scale is a whole number from 0 to {}",
+                    DecimalFixedPointScale::MAX_SCALE
+                ),
+            };
+            emitter.emit(Rich::custom(
+                extra.span(),
+                format!("invalid FIXED POINT scale '{raw}': {refusal}"),
+            ));
+            FixedPointScale::ZERO
+        })
+        .boxed()
+}
+
 /// One encoding rule after `AS`. `ISO8601` and `NANOS` carry every duration exactly, so only the
-/// coarser units take a rounding word.
-fn encoding<'src>()
+/// coarser units take a rounding word. `FIXED POINT <n>` maps an integer wire representation to
+/// an exact `DECIMAL<p, s>` divided by `10^n`.
+pub(super) fn encoding<'src>()
 -> impl Parser<'src, &'src [Token], CodecEncoding, extra::Err<ParseError<'src>>> + Clone {
     choice((
         kw(Identifier::Rfc3339).to(CodecEncoding::Rfc3339),
@@ -66,6 +93,9 @@ fn encoding<'src>()
         kw(Identifier::Seconds)
             .ignore_then(duration_rounding())
             .map(|rounding| CodecEncoding::Seconds { rounding }),
+        kw_phrase2(Identifier::Fixed, Identifier::Point)
+            .ignore_then(fixed_point_scale())
+            .map(|scale| CodecEncoding::FixedPoint { scale }),
     ))
 }
 
@@ -140,6 +170,36 @@ pub fn parse_create_codec(
 
 pub fn suggest_create_codec(input: &str, cursor: usize) -> Vec<String> {
     suggest_from!(input, cursor, create_codec_parser())
+}
+
+pub fn alter_codec_parser<'src>()
+-> impl Parser<'src, &'src [Token], AlterCodec, extra::Err<ParseError<'src>>> + Clone {
+    wire::alter()
+}
+
+pub fn parse_alter_codec_tokens(tokens: &[Token]) -> Result<AlterCodec, Vec<ParseError<'_>>> {
+    let out = alter_codec_parser().then_ignore(end()).parse(tokens);
+    if out.has_errors() {
+        Err(out.into_errors())
+    } else {
+        Ok(out
+            .into_output()
+            .verified("has_errors returned false above, so this parse produced output"))
+    }
+}
+
+pub fn parse_alter_codec(input: &str) -> error_stack::Result<AlterCodec, ParseFromSourceError> {
+    let LexedInput {
+        source,
+        spanned_tokens,
+        tokens,
+    } = lex_input(input)?;
+    parse_alter_codec_tokens(&tokens)
+        .map_err(|errs| into_parse_error(source, &spanned_tokens, input.len(), errs))
+}
+
+pub fn suggest_alter_codec(input: &str, cursor: usize) -> Vec<String> {
+    suggest_from!(input, cursor, alter_codec_parser())
 }
 
 #[cfg(test)]

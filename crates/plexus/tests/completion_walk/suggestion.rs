@@ -33,6 +33,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     // the walk reaches what follows the type rather than the refusal of its digits.
     ("decimal_precision", "10"),
     ("decimal_scale", "2"),
+    ("fixed_point_scale", "1"),
     ("instance_count", "2"),
     ("instance_index", "0"),
     ("integer_literal", "1"),

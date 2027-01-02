@@ -431,8 +431,11 @@ fn ensure_supported_codec_encoding_rules(
         };
 
         // A rule on a list field governs its innermost scalar elements.
-        let expected = rule.encoding.internal_type();
-        if *schema_field.ty.innermost_element() != expected {
+        if !rule
+            .encoding
+            .matches_internal_type(schema_field.ty.innermost_element())
+        {
+            let expected = rule.encoding.expected_internal_type_name();
             return Err(Report::new(RegistryError::InvalidModel {
                 domain: domain.as_str().to_string(),
                 identifier: identifier.as_str().to_string(),
@@ -549,12 +552,22 @@ impl WireTypeBinding for JsonType {
         encoding: Option<CodecEncoding>,
     ) -> Option<WireBindingRefusal> {
         if ty.holds_decimal() {
-            let expected = if ty.list_depth() == 0 {
-                Self::Number
-            } else {
-                Self::Array
+            if ty.list_depth() > 0 {
+                return match self {
+                    Self::Array => match encoding {
+                        None | Some(CodecEncoding::FixedPoint { .. }) => None,
+                        Some(_) => Some(WireBindingRefusal::EncodingRequired(
+                            RequiredEncoding::FixedPoint,
+                        )),
+                    },
+                    _ => Some(WireBindingRefusal::JsonDecimal(Self::Array)),
+                };
+            }
+            return match self {
+                Self::Number => encoding.map(WireBindingRefusal::EncodingRefused),
+                Self::Integer => required_encoding(encoding, RequiredEncoding::FixedPoint),
+                _ => Some(WireBindingRefusal::JsonDecimal(Self::Number)),
             };
-            return (*self != expected).then_some(WireBindingRefusal::JsonDecimal(expected));
         }
         match self {
             Self::String => text_refusal(ty, encoding),
@@ -603,9 +616,20 @@ impl WireTypeBinding for CborType {
             },
             Self::Bytes => native_bytes_refusal(ty, encoding),
             Self::Float => number_refusal(ty, encoding, ty_is_float(ty)),
-            Self::Integer => number_refusal(ty, encoding, ty_is_integer(ty)),
+            Self::Integer => {
+                if matches!(ty, ParseAsType::Decimal(_)) {
+                    return required_encoding(encoding, RequiredEncoding::FixedPoint);
+                }
+                number_refusal(ty, encoding, ty_is_integer(ty))
+            }
             Self::Boolean => refused_unless(*ty == ParseAsType::Bool),
-            Self::Decimal => refused_unless(matches!(ty, ParseAsType::Decimal(_))),
+            Self::Decimal => match (ty, encoding) {
+                (ParseAsType::Decimal(_), None) => None,
+                (ParseAsType::Decimal(_), Some(encoding)) => {
+                    Some(WireBindingRefusal::EncodingRefused(encoding))
+                }
+                _ => Some(WireBindingRefusal::Type),
+            },
             Self::Array => {
                 if ty.list_depth() == 0 {
                     return Some(WireBindingRefusal::Type);
@@ -618,7 +642,10 @@ impl WireTypeBinding for CborType {
                     ParseAsType::Duration => {
                         required_encoding(encoding, RequiredEncoding::AnyDuration)
                     }
-                    ParseAsType::Decimal(_) => Some(WireBindingRefusal::Type),
+                    ParseAsType::Decimal(_) => match encoding {
+                        Some(CodecEncoding::FixedPoint { .. }) => None,
+                        _ => Some(WireBindingRefusal::Type),
+                    },
                     _ => None,
                 }
             }
@@ -660,7 +687,12 @@ fn avro_item_refusal(
         | (AvroType::Long, ParseAsType::I64)
         | (AvroType::Float, ParseAsType::F32)
         | (AvroType::Double, ParseAsType::F64) => None,
-        (AvroType::Decimal(wire), ParseAsType::Decimal(internal)) if wire == internal => None,
+        (AvroType::Decimal(wire), ParseAsType::Decimal(internal)) if wire == internal => {
+            encoding.map(WireBindingRefusal::EncodingRefused)
+        }
+        (AvroType::Int | AvroType::Long, ParseAsType::Decimal(_)) => {
+            required_encoding(encoding, RequiredEncoding::FixedPoint)
+        }
         // A DURATION counts 64 bits of nanoseconds, so of AVRO's numbers only the 64-bit `long`
         // and `double` carry one; `int` and `float` would narrow it.
         (AvroType::Long | AvroType::Double, ParseAsType::Duration) => {
@@ -724,6 +756,8 @@ enum RequiredEncoding {
     DurationCount,
     /// Any duration rule, for the elements of an array that declares no item type.
     AnyDuration,
+    /// `FIXED POINT <scale>`, for an integer wire type carrying an exact `DECIMAL`.
+    FixedPoint,
 }
 
 impl RequiredEncoding {
@@ -731,7 +765,8 @@ impl RequiredEncoding {
         match self {
             Self::Rule(rule) => declared == rule,
             Self::DurationCount => declared.counts_units(),
-            Self::AnyDuration => declared.internal_type() == ParseAsType::Duration,
+            Self::AnyDuration => declared.is_duration(),
+            Self::FixedPoint => declared.takes_fixed_point_scale(),
         }
     }
 }
@@ -742,6 +777,7 @@ impl fmt::Display for RequiredEncoding {
             Self::Rule(rule) => write!(formatter, "{rule}"),
             Self::DurationCount => formatter.write_str("NANOS, MICROS, MILLIS or SECONDS"),
             Self::AnyDuration => formatter.write_str("ISO8601, NANOS, MICROS, MILLIS or SECONDS"),
+            Self::FixedPoint => formatter.write_str("FIXED POINT <scale>"),
         }
     }
 }
@@ -1714,10 +1750,14 @@ mod tests {
 
     #[test]
     fn avro_array_items_bind_the_elements_their_scalar_fields_bind_at_every_depth() {
+        let fixed_point = CodecEncoding::FixedPoint {
+            scale: nervix_models::FixedPointScale::new(2).assured("valid fixed-point scale"),
+        };
         let encodings = [
             None,
             Some(CodecEncoding::Rfc3339),
             Some(CodecEncoding::Base64),
+            Some(fixed_point),
         ];
         let digits = nervix_models::DecimalType::new(10, 2).assured("valid example digits");
         for item in AvroType::scalar_variants()
@@ -1770,7 +1810,7 @@ mod tests {
         };
         for (wire, internal, needed) in [
             (JsonType::String, &decimal, "number"),
-            (JsonType::Integer, &decimal, "number"),
+            (JsonType::Boolean, &decimal, "number"),
             (JsonType::Number, &list, "array"),
         ] {
             let error = CodecBindingCase::new(WireCase::Json(wire), internal.clone(), None)
@@ -1782,6 +1822,149 @@ mod tests {
                 "{error:#}"
             );
         }
+        let missing_rule = CodecBindingCase::new(WireCase::Json(JsonType::Integer), decimal, None)
+            .validate()
+            .expect_err("a JSON integer carrying a decimal requires a FIXED POINT rule");
+        assert!(
+            matches!(
+                missing_rule.current_context(),
+                RegistryError::IncompatibleSchema { reason, .. }
+                    if reason.contains(
+                        "json field 'value' needs ENCODE value AS FIXED POINT <scale> for its DECIMAL<40, 4> value"
+                    )
+            ),
+            "{missing_rule:#}"
+        );
+    }
+
+    #[test]
+    fn fixed_point_binding_matrix_matches_exact_integer_contracts() {
+        let scale = nervix_models::FixedPointScale::new(1).assured("valid fixed-point scale");
+        let rule = Some(CodecEncoding::FixedPoint { scale });
+        let narrow = ParseAsType::Decimal(
+            nervix_models::DecimalType::new(6, 2).assured("valid 128-bit decimal"),
+        );
+        let wide = ParseAsType::Decimal(
+            nervix_models::DecimalType::new(40, 2).assured("valid 256-bit decimal"),
+        );
+        for decimal in [&narrow, &wide] {
+            let list = listed(decimal, 1);
+            let nested = listed(decimal, 2);
+
+            // Accepted bindings across JSON, CBOR, and AVRO (scalar and nested lists).
+            for (wire, internal) in [
+                (WireCase::Json(JsonType::Integer), decimal.clone()),
+                (WireCase::Json(JsonType::Array), list.clone()),
+                (WireCase::Json(JsonType::Array), nested.clone()),
+                (WireCase::Cbor(CborType::Integer), decimal.clone()),
+                (WireCase::Cbor(CborType::Array), list.clone()),
+                (WireCase::Cbor(CborType::Array), nested.clone()),
+                (WireCase::Avro(AvroType::Int), decimal.clone()),
+                (WireCase::Avro(AvroType::Long), decimal.clone()),
+                (WireCase::Avro(avro_array(&AvroType::Int, 1)), list.clone()),
+                (WireCase::Avro(avro_array(&AvroType::Long, 1)), list.clone()),
+                (
+                    WireCase::Avro(avro_array(&AvroType::Long, 2)),
+                    nested.clone(),
+                ),
+            ] {
+                CodecBindingCase::new(wire.clone(), internal.clone(), rule)
+                    .validate()
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "expected fixed-point binding {wire:?} <-> {internal:?} to pass: \
+                             {err:#}"
+                        )
+                    });
+            }
+
+            // Missing FIXED POINT rule on integer wire fields is refused with EncodingRequired.
+            for (wire, internal, expected_fragment) in [
+                (
+                    WireCase::Json(JsonType::Integer),
+                    decimal.clone(),
+                    "needs ENCODE value AS FIXED POINT <scale>",
+                ),
+                (
+                    WireCase::Cbor(CborType::Integer),
+                    decimal.clone(),
+                    "needs ENCODE value AS FIXED POINT <scale>",
+                ),
+                (
+                    WireCase::Avro(AvroType::Int),
+                    decimal.clone(),
+                    "needs ENCODE value AS FIXED POINT <scale>",
+                ),
+                (
+                    WireCase::Avro(AvroType::Long),
+                    decimal.clone(),
+                    "needs ENCODE value AS FIXED POINT <scale>",
+                ),
+                (
+                    WireCase::Avro(avro_array(&AvroType::Int, 1)),
+                    list.clone(),
+                    "needs ENCODE value AS FIXED POINT <scale>",
+                ),
+            ] {
+                let err = CodecBindingCase::new(wire, internal, None)
+                    .validate()
+                    .expect_err(
+                        "integer wire field carrying DECIMAL without FIXED POINT must fail",
+                    );
+                let rendered = format!("{err:#}");
+                assert!(rendered.contains(expected_fragment), "{rendered}");
+            }
+
+            // Native decimal wire fields refuse FIXED POINT.
+            let digits = match decimal {
+                ParseAsType::Decimal(digits) => *digits,
+                _ => unreachable!(),
+            };
+            for (wire, internal) in [
+                (WireCase::Json(JsonType::Number), decimal.clone()),
+                (WireCase::Cbor(CborType::Decimal), decimal.clone()),
+                (WireCase::Avro(AvroType::Decimal(digits)), decimal.clone()),
+                (
+                    WireCase::Avro(avro_array(&AvroType::Decimal(digits), 1)),
+                    list.clone(),
+                ),
+            ] {
+                let err = CodecBindingCase::new(wire, internal, rule)
+                    .validate()
+                    .expect_err("native decimal wire field must refuse FIXED POINT");
+                let rendered = format!("{err:#}");
+                assert!(rendered.contains("does not apply"), "{rendered}");
+            }
+
+            // Non-integer wire types refuse FIXED POINT.
+            for wire in [
+                WireCase::Json(JsonType::String),
+                WireCase::Cbor(CborType::Float),
+                WireCase::Cbor(CborType::Text),
+                WireCase::Avro(AvroType::Float),
+                WireCase::Avro(AvroType::Double),
+                WireCase::Avro(AvroType::String),
+            ] {
+                let err = CodecBindingCase::new(wire, decimal.clone(), rule)
+                    .validate()
+                    .expect_err("non-integer wire field must refuse FIXED POINT");
+                assert!(
+                    matches!(
+                        err.current_context(),
+                        RegistryError::IncompatibleSchema { .. }
+                    ),
+                    "{err:#}"
+                );
+            }
+        }
+
+        // FIXED POINT on a non-DECIMAL internal field fails validation.
+        let non_decimal_err =
+            CodecBindingCase::new(WireCase::Json(JsonType::Integer), ParseAsType::I64, rule)
+                .validate()
+                .expect_err("FIXED POINT on I64 must fail");
+        let rendered = format!("{non_decimal_err:#}");
+        assert!(rendered.contains("DECIMAL"), "{rendered}");
     }
 
     #[test]

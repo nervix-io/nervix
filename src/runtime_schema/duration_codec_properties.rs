@@ -342,7 +342,10 @@ fn unit_count(encoding: CodecEncoding) -> Option<UnitCount> {
         CodecEncoding::Micros { .. } => Unit::Microseconds,
         CodecEncoding::Millis { .. } => Unit::Milliseconds,
         CodecEncoding::Seconds { .. } => Unit::Seconds,
-        CodecEncoding::Iso8601 | CodecEncoding::Rfc3339 | CodecEncoding::Base64 => return None,
+        CodecEncoding::Iso8601
+        | CodecEncoding::Rfc3339
+        | CodecEncoding::Base64
+        | CodecEncoding::FixedPoint { .. } => return None,
     };
     let rounding = encoding.rounding().map(|rounding| match rounding {
         DurationRounding::Round => Rounding::HalfAwayFromZero,

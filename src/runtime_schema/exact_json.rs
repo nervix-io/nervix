@@ -83,17 +83,31 @@ pub(super) fn decode_wire(
             continue;
         };
         if field.ty.holds_decimal() {
-            if !decimal_wire_kind(wire_field.ty, value_kind(value)) {
-                return Err(codec.field_decode_failure(
-                    &field.name,
-                    FieldDecodeError::WireType {
-                        expected: wire_field.ty,
-                        found: value_kind(value),
-                    },
-                ));
+            if let Some(fixed_point) = wire_field.fixed_point {
+                if !fixed_point_wire_kind(wire_field.ty, value) {
+                    return Err(codec.field_decode_failure(
+                        &field.name,
+                        FieldDecodeError::WireType {
+                            expected: wire_field.ty,
+                            found: value_kind(value),
+                        },
+                    ));
+                }
+                append_decimal(builder, value, Some(fixed_point))
+                    .change_context_lazy(|| codec.parse_field(&field.name))?;
+            } else {
+                if !decimal_wire_kind(wire_field.ty, value_kind(value)) {
+                    return Err(codec.field_decode_failure(
+                        &field.name,
+                        FieldDecodeError::WireType {
+                            expected: wire_field.ty,
+                            found: value_kind(value),
+                        },
+                    ));
+                }
+                append_decimal(builder, value, None)
+                    .change_context_lazy(|| codec.parse_field(&field.name))?;
             }
-            append_decimal(builder, value)
-                .change_context_lazy(|| codec.parse_field(&field.name))?;
         } else {
             decode_wire_field(codec, field, wire_field, value, decoder, builder)?;
         }
@@ -106,6 +120,27 @@ fn decimal_wire_kind(wire: JsonType, kind: JsonValueKind) -> bool {
         (wire, kind),
         (JsonType::Number, JsonValueKind::Number) | (JsonType::Array, JsonValueKind::Array)
     )
+}
+
+fn fixed_point_wire_kind(wire: JsonType, value: &RawValue) -> bool {
+    match wire {
+        JsonType::Integer => parse_json_integer_i128(value).is_some(),
+        JsonType::Array => value_kind(value) == JsonValueKind::Array,
+        _ => false,
+    }
+}
+
+/// Parses an exact JSON 64-bit signed or unsigned integer (`i64::MIN..=u64::MAX`), refusing
+/// floats, exponents, and non-numbers.
+fn parse_json_integer_i128(raw: &RawValue) -> Option<i128> {
+    if value_kind(raw) != JsonValueKind::Number {
+        return None;
+    }
+    let text = raw.get();
+    if let Ok(value) = serde_json::from_str::<i64>(text) {
+        return Some(i128::from(value));
+    }
+    serde_json::from_str::<u64>(text).ok().map(i128::from)
 }
 
 fn present<'a>(
@@ -183,7 +218,7 @@ pub(super) fn decode_transformed(
             continue;
         };
         if field.ty.holds_decimal() {
-            append_decimal(builder, value)
+            append_decimal(builder, value, None)
                 .change_context_lazy(|| codec.parse_field(&field.name))?;
         } else {
             let value =
@@ -199,11 +234,12 @@ pub(super) fn decode_transformed(
 fn append_decimal(
     builder: &mut RuntimeRecordBatchBuilder,
     value: &RawValue,
+    fixed_point: Option<FixedPointScale>,
 ) -> error_stack::Result<(), RuntimeSchemaError> {
     let column = builder.next_field_index()?;
     let field = &builder.fields[column];
     let location = RuntimeValueLocationRef::CodecField { field: &field.name };
-    let value = read_decimal(value, &field.ty, &location)?;
+    let value = read_decimal(value, &field.ty, fixed_point, &location)?;
     append_runtime_value_to_arrow(
         builder.builders[column].as_mut(),
         &field.ty,
@@ -217,18 +253,37 @@ fn append_decimal(
 fn read_decimal(
     raw: &RawValue,
     ty: &ParseAsType,
+    fixed_point: Option<FixedPointScale>,
     location: &RuntimeValueLocationRef<'_>,
 ) -> error_stack::Result<RuntimeValue, RuntimeSchemaError> {
     match ty {
-        ParseAsType::Decimal(digits) if value_kind(raw) == JsonValueKind::Number => {
-            let value =
-                DecimalValue::read(raw.get(), digits.digits()).change_context_lazy(|| {
-                    RuntimeSchemaError::WireDecimal {
-                        location: location.to_runtime_location(),
-                        digits: *digits,
-                    }
+        ParseAsType::Decimal(digits) => {
+            if let Some(wire_scale) = fixed_point {
+                let Some(integer) = parse_json_integer_i128(raw) else {
+                    return Err(Report::new(mismatch(raw, ty, location)));
+                };
+                let value = DecimalValue::from_fixed_point(
+                    integer,
+                    wire_scale.digits_scale(),
+                    digits.digits(),
+                )
+                .change_context_lazy(|| RuntimeSchemaError::WireDecimal {
+                    location: location.to_runtime_location(),
+                    digits: *digits,
                 })?;
-            Ok(RuntimeValue::Decimal(Box::new(value)))
+                Ok(RuntimeValue::Decimal(Box::new(value)))
+            } else if value_kind(raw) == JsonValueKind::Number {
+                let value =
+                    DecimalValue::read(raw.get(), digits.digits()).change_context_lazy(|| {
+                        RuntimeSchemaError::WireDecimal {
+                            location: location.to_runtime_location(),
+                            digits: *digits,
+                        }
+                    })?;
+                Ok(RuntimeValue::Decimal(Box::new(value)))
+            } else {
+                Err(Report::new(mismatch(raw, ty, location)))
+            }
         }
         ParseAsType::Array { element, len } => {
             let values = list_values(raw, ty, location)?;
@@ -242,12 +297,20 @@ fn read_decimal(
                 ));
             }
             Ok(RuntimeValue::Array(read_elements(
-                values, element, location,
+                values,
+                element,
+                fixed_point,
+                location,
             )?))
         }
         ParseAsType::Vec { element } => {
             let values = list_values(raw, ty, location)?;
-            Ok(RuntimeValue::Vec(read_elements(values, element, location)?))
+            Ok(RuntimeValue::Vec(read_elements(
+                values,
+                element,
+                fixed_point,
+                location,
+            )?))
         }
         _ => Err(Report::new(mismatch(raw, ty, location))),
     }
@@ -279,6 +342,7 @@ fn list_values<'a>(
 fn read_elements(
     values: Vec<&RawValue>,
     ty: &ParseAsType,
+    fixed_point: Option<FixedPointScale>,
     location: &RuntimeValueLocationRef<'_>,
 ) -> error_stack::Result<Vec<RuntimeValue>, RuntimeSchemaError> {
     let mut decoded = Vec::with_capacity(values.len());
@@ -287,7 +351,7 @@ fn read_elements(
             parent: location,
             index,
         };
-        decoded.push(read_decimal(value, ty, &location)?);
+        decoded.push(read_decimal(value, ty, fixed_point, &location)?);
     }
     Ok(decoded)
 }
