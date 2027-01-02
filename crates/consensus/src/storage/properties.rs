@@ -154,6 +154,27 @@ fn password_credential_work_refuses_inconsistent_recovered_policy_and_users() {
     }
 }
 
+/// A generated revision whose input repeats the same generated username keeps `users` and
+/// `user_accounts` in bijection and recovers equal to itself.
+#[test]
+fn generated_state_with_repeated_usernames_preserves_user_account_bijection() {
+    let bytes = vec![0xffu8; STATE_INPUT_BYTES];
+    let mut arbitrary = Arbitrary::new(&bytes, Domain::Vocabulary);
+    let state = state_machine(&mut arbitrary);
+    assert!(
+        state.users.len() > 0,
+        "uniform 0xff input generates at least one user"
+    );
+    let keyspace = StateKeyspace::open();
+    keyspace
+        .store(&StateMachineData::default(), &state)
+        .assured("a bounded generated revision fits its batch reservation");
+    let recovered = keyspace
+        .recover()
+        .assured("a revision the production batch stored recovers");
+    assert_eq!(recovered, state);
+}
+
 /// A generated revision stored into an empty keyspace recovers equal to itself, and a second
 /// revision stored as the changes from the first, replacing and removing records, recovers equal
 /// to the second.
