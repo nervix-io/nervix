@@ -541,8 +541,24 @@ fn every_kind_reading_state(policy: &MaterializedStatePolicy) -> ActiveGraph {
 }
 
 #[test]
-fn a_required_wait_lets_a_processor_gather_input_without_a_limit() {
+fn a_required_wait_holds_at_most_one_batch_from_the_largest_input() {
     let without = memory(EVERY_KIND);
+    let expected_limit = |kind: ModelKind, name: &str| match (kind, name) {
+        (ModelKind::Junction, "forward") => mebibytes(2),
+        (ModelKind::Junction, "unlimited") => {
+            without_limit(UnlimitedHolding::CollectWithoutMaxBatchSize)
+        }
+        (ModelKind::Correlator, "pairs") => mebibytes(3),
+        (ModelKind::Inferencer, "stateless" | "stateful") => HoldingLimit::Bytes(0),
+        (
+            ModelKind::Deduplicator
+            | ModelKind::Reorderer
+            | ModelKind::WindowProcessor
+            | ModelKind::WasmProcessor,
+            _,
+        ) => mebibytes(1),
+        other => panic!("unexpected processor in EVERY_KIND: {other:?}"),
+    };
     for (policy, waits) in [
         (MaterializedStatePolicy::RequiredWait, true),
         (MaterializedStatePolicy::RequiredSkip, false),
@@ -564,8 +580,10 @@ fn a_required_wait_lets_a_processor_gather_input_without_a_limit() {
                     held(
                         PlannedHoldingKind::WaitingInput,
                         per_branch_of("by_tenant"),
-                        without_limit(UnlimitedHolding::NoLimitToDeclare),
-                    )
+                        expected_limit(plan.node().kind, plan.node().identifier.as_str()),
+                    ),
+                    "{:?}",
+                    plan.node()
                 );
                 waiting.insert(plan.node().kind.as_str());
             }
@@ -593,6 +611,81 @@ fn a_required_wait_lets_a_processor_gather_input_without_a_limit() {
             "a reingestor and an emitter take no more input while a batch waits: {policy:?}"
         );
     }
+}
+
+#[test]
+fn a_required_wait_bounds_waiting_input_across_multiple_and_unbounded_inputs() {
+    let memory = memory(
+        "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 10 EVICT LRU;
+         CREATE RELAY small SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY large SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY unbounded SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE RELAY profiles SCHEMA orders PARAMETRIZED BY by_tenant
+           WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+         CREATE RELAY out SCHEMA orders PARAMETRIZED BY by_tenant;
+         CREATE HTTP ENDPOINT INGESTOR writer FROM ingress MODE NO ACK
+           ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING order_codec
+           TO small INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+             FLUSH EACH 1s MAX BATCH SIZE 1MiB
+           TO large INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+             FLUSH EACH 1s MAX BATCH SIZE 4MiB
+           TO unbounded INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+             FLUSH IMMEDIATE;
+         CREATE JUNCTION multi_bounded FROM small, large PARAMETRIZED BY by_tenant
+           USING MATERIALIZED STATE profiles REQUIRED WAIT
+           TO out INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+         CREATE JUNCTION multi_unbounded FROM small, unbounded PARAMETRIZED BY by_tenant
+           USING MATERIALIZED STATE profiles REQUIRED WAIT
+           TO out INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+         CREATE JUNCTION collected_bounded FROM unbounded COLLECT FOR 100ms MAX BATCH SIZE 2MiB
+           PARAMETRIZED BY by_tenant
+           USING MATERIALIZED STATE profiles REQUIRED WAIT
+           TO out INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+         CREATE CORRELATOR corr_mixed
+           LEFT FROM small COLLECT FOR 100ms MAX BATCH SIZE 2MiB
+           RIGHT FROM unbounded
+           CORRELATE BY SCHEMA order_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME \
+         1m
+           ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant
+           USING MATERIALIZED STATE profiles REQUIRED WAIT
+           TO out SET tenant = left.tenant, id = left.id, amount = right.amount
+             FLUSH EACH 1s MAX BATCH SIZE 1MiB;",
+    );
+    let waiting_limit = |kind: ModelKind, name: &str| {
+        plan(&memory, kind, name)
+            .holdings()
+            .iter()
+            .find(|holding| holding.kind == PlannedHoldingKind::WaitingInput)
+            .unwrap_or_else(|| panic!("{kind:?} {name} has WaitingInput"))
+            .limit
+            .clone()
+    };
+    assert_eq!(
+        waiting_limit(ModelKind::Junction, "multi_bounded"),
+        mebibytes(4)
+    );
+    assert_eq!(
+        waiting_limit(ModelKind::Junction, "multi_unbounded"),
+        HoldingLimit::Unlimited {
+            known_bytes: MIB,
+            because: UnlimitedHolding::WrittenWithoutLimit {
+                writer: node(ModelKind::Ingestor, "writer"),
+            },
+        }
+    );
+    assert_eq!(
+        waiting_limit(ModelKind::Junction, "collected_bounded"),
+        mebibytes(2)
+    );
+    assert_eq!(
+        waiting_limit(ModelKind::Correlator, "corr_mixed"),
+        HoldingLimit::Unlimited {
+            known_bytes: 2 * MIB,
+            because: UnlimitedHolding::WrittenWithoutLimit {
+                writer: node(ModelKind::Ingestor, "writer"),
+            },
+        }
+    );
 }
 
 /// Which holding of a node of `kind` counts `state`, or `None` for a state a plan leaves out. The

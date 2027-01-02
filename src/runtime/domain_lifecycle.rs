@@ -187,6 +187,22 @@ impl DomainClockPublication {
         }
         self.stopping() != DomainStopping::Nowhere && self.stop_emitters == StoppingEmitters::Rest
     }
+
+    /// Whether the domain's work comes to rest on this node: paused, stopping, stopped, or its
+    /// node saves what it holds to stop.
+    pub(super) fn comes_to_rest(&self) -> bool {
+        if self.node_save != DomainStopping::Nowhere {
+            return true;
+        }
+        match self.task_state.as_ref().map(|state| &state.status) {
+            Some(
+                nervix_models::DomainStatus::Paused
+                | nervix_models::DomainStatus::Stopping
+                | nervix_models::DomainStatus::Stopped,
+            ) => true,
+            Some(nervix_models::DomainStatus::Running) | None => false,
+        }
+    }
 }
 
 impl DomainClockLifecycle {
@@ -348,6 +364,13 @@ impl DomainClock {
         self.inner.emitters_rest.subscribe()
     }
 
+    /// Follows whether the domain's work comes to rest on this node (paused, stopping, stopped, or
+    /// saving). The value the follower reads first is the current one, and every change after that
+    /// read wakes it.
+    pub(in crate::runtime) fn follow_comes_to_rest(&self) -> watch::Receiver<bool> {
+        self.inner.comes_to_rest.subscribe()
+    }
+
     /// Whether the domain holds its intake: a pause holds it until the domain resumes, and a stop
     /// until the stop ends or is called off. The work already admitted runs on either way.
     pub(in crate::runtime) fn holds_intake(&self) -> bool {
@@ -376,18 +399,7 @@ impl DomainClockLifecycle {
     /// Whether the domain's work comes to rest on this node, so nothing new may begin that is not
     /// part of that: the domain pauses, stops or is stopped, or its node saves what it holds to stop.
     fn comes_to_rest(&self) -> bool {
-        let publication = self.inner.published.load();
-        if publication.node_save != DomainStopping::Nowhere {
-            return true;
-        }
-        match publication.task_state.as_ref().map(|state| &state.status) {
-            Some(
-                nervix_models::DomainStatus::Paused
-                | nervix_models::DomainStatus::Stopping
-                | nervix_models::DomainStatus::Stopped,
-            ) => true,
-            Some(nervix_models::DomainStatus::Running) | None => false,
-        }
+        self.inner.published.load().comes_to_rest()
     }
 }
 

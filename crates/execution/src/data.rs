@@ -365,6 +365,8 @@ pub struct QuiesceScope {
 struct ScopeState {
     /// How many quiesces hold the scope now.
     engaged: AtomicUsize,
+    /// Wakes waiters whenever [`Self::engaged`] crosses between zero and non-zero.
+    changed: Notify,
     /// The node's held memory, whose waiting requests an engagement serves.
     memory: Option<HeldMemory>,
 }
@@ -383,6 +385,7 @@ impl QuiesceScope {
         Self {
             inner: Arc::new(ScopeState {
                 engaged: AtomicUsize::new(0),
+                changed: Notify::new(),
                 memory,
             }),
         }
@@ -414,13 +417,27 @@ impl QuiesceScope {
     /// Hold the scope for one quiesce until the returned engagement is dropped. The first
     /// engagement serves the waiting requests the scope now lets through.
     pub fn engage(&self) -> QuiesceEngagement {
-        if self.inner.mark_engaged()
-            && let Some(memory) = &self.inner.memory
-        {
-            memory.total().scope_engaged();
+        if self.inner.mark_engaged() {
+            if let Some(memory) = &self.inner.memory {
+                memory.total().scope_engaged();
+            }
+            self.inner.changed.notify_waiters();
         }
         QuiesceEngagement {
             scope: self.clone(),
+        }
+    }
+
+    /// Resolves once [`Self::is_engaged`] differs from `was_engaged`, or immediately when it
+    /// already does. Registers before reading so no transition is missed.
+    pub async fn wait_engaged_change(&self, was_engaged: bool) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let changed = self.inner.changed.notified();
+            if self.is_engaged() != was_engaged {
+                return;
+            }
+            changed.await;
         }
     }
 }
@@ -442,7 +459,9 @@ impl Drop for QuiesceEngagement {
     fn drop(&mut self) {
         // Each engagement added one to the count when it was handed out and takes back only that
         // one, so the count never passes zero.
-        self.scope.inner.engaged.fetch_sub(1, Ordering::AcqRel);
+        if self.scope.inner.engaged.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.scope.inner.changed.notify_waiters();
+        }
     }
 }
 

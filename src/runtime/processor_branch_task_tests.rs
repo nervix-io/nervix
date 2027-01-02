@@ -2120,21 +2120,39 @@ mod waiting_for_required_state {
     }
 
     /// A branch reads the state its parked messages wait for again as what it waits on changes, one
-    /// message at a time, and a read can wait for the node that holds the state. The message still waits while
-    /// it is read for, so a drop that arrives then releases it as done and counts it, exactly as it
-    /// does the message behind it.
+    /// message at a time, and a read can wait for the node that holds the state. The message still
+    /// waits while it is read for, so a drop that arrives then releases it as done and counts it,
+    /// exactly as it does a second message behind it in `pending_materialized` (for example,
+    /// drained there during a quiesce).
     #[nervix_primitives::test]
     async fn a_drop_releases_the_message_whose_state_the_branch_is_reading_again() {
         let branch = WaitingBranch::start().await;
         let read_for = branch.hand(1).await;
-        let behind = branch.hand(2).await;
         let faults = &branch.runtime.inner.fault_injection;
+        timeout(
+            PROMPTLY,
+            faults.wait_for_materialized_waits(&branch.node(), 1),
+        )
+        .await
+        .expect("the first message parks on the absent setting");
+        // A second message stays in the relay while intake is paused; engaging quiesce drains it
+        // into `pending_materialized` behind the first so the drop exercises two parked messages.
+        let behind = branch.hand(2).await;
+        let counters = branch.runtime.unit_quiesce_counters(
+            &branch.domain,
+            NodeUnitRef::new(
+                NodeRef::new(ModelKind::Junction, branch.junction.clone()),
+                Unit::SINGLE,
+            ),
+        );
+        let quiesce = counters.engage_quiesce();
         timeout(
             PROMPTLY,
             faults.wait_for_materialized_waits(&branch.node(), 2),
         )
         .await
-        .expect("both messages park on the absent setting");
+        .expect("quiesce drains the second message behind the first parked message");
+        drop(quiesce);
         branch.slow_reads(NEVER);
         // A revision the domain installs can move the state the messages wait for.
         branch.runtime.announce_installed_revision(&branch.domain);
@@ -2181,5 +2199,405 @@ mod waiting_for_required_state {
                 "a message discarded while it waits is released as done"
             );
         }
+    }
+}
+
+mod required_wait_intake_tests {
+    //! Owner tests for per-branch `REQUIRED WAIT` intake pause, command responsiveness, lifecycle
+    //! draining and re-pausing, and the Shuttle race between an arriving materialized row and the
+    //! branch's decision to stop reading.
+
+    use nervix_models::{MaterializedStateDependency, MaterializedStatePolicy, SchemaFingerprint};
+
+    use super::*;
+    use crate::{
+        runtime::{MaterializedRelayStateOriginator, RuntimeState, RuntimeStatePlacement},
+        runtime_ack::AckOutcome,
+    };
+
+    const PROMPTLY: Duration = Duration::from_secs(10);
+
+    struct RequiredWaitJunctionFixture {
+        runtime: Runtime,
+        domain: DomainName,
+        junction: ModelName,
+        incoming: ProcessorFeed,
+        outgoing: RelayRuntimeFanIn,
+        counters: Arc<NodeQuiesceCounters>,
+        originator: MaterializedRelayStateOriginator,
+        _reads: UnitRelays,
+        task: ProcessorBranchTask,
+    }
+
+    impl RequiredWaitJunctionFixture {
+        async fn start() -> Self {
+            let runtime = Runtime::default();
+            let domain = domain("default");
+            install_unpaced_test_domain(&runtime, &domain);
+            let junction = named::<ModelName>("enrich");
+            let input = named::<RelayName>("incoming");
+            let output = named::<RelayName>("outgoing");
+            let settings = named::<RelayName>("settings");
+            publish_state_identity(&runtime, &domain, ModelKind::Relay, &settings);
+
+            let state_schema = test_schema(&[("limit_value", ParseAsType::I64)]);
+            let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+                domain: domain.clone(),
+                state: RuntimeState::MaterializedRelay {
+                    schema: SchemaFingerprint::from_digest([7; 32]),
+                },
+                kind: ModelKind::Relay,
+                identifier: ModelName::from(&settings),
+                unit: Unit::SINGLE,
+                branch_key: None,
+            };
+            let mut assignment = runtime.replicated_materialized_stream_state(
+                placement,
+                state_schema.arrow_schema(),
+                None,
+                Vec::new(),
+                None,
+            );
+            let originator = assignment.originator.take().assured("local origination");
+
+            let outgoing_services = Arc::new(RelayBoundaryServices::new(
+                RelayBoundaryFanout::unparametrized_with_capacity(nonzero!(16usize)),
+                &RemoteRuntimeConsumers::default(),
+                None,
+                RelayPartitioning::Whole,
+                runtime.domain_ack_root_tracker(&domain),
+            ));
+            let outgoing_reader =
+                NodeRef::new(ModelKind::Emitter, named::<ModelName>("downstream"));
+            let outgoing = outgoing_services
+                .fanout
+                .register_reader(&outgoing_reader, AckMode::Attached);
+
+            let specs = HashMap::from_iter([(
+                settings.clone(),
+                RuntimeMaterializedRelaySpec::new(
+                    state_schema.arrow_schema(),
+                    VmSchemaSensitivity::default(),
+                    ResolvedParametrization::unparametrized(),
+                ),
+            )]);
+            let reads_map =
+                runtime.materialized_relay_publications(&domain, &specs, &HashMap::default());
+            let routing = runtime
+                .inner
+                .domain_routings
+                .get(&domain)
+                .assured("the test domain publishes its routing")
+                .clone();
+            routing.store(StdArc::new(DomainRoutingSnapshot {
+                relay_schemas: HashMap::from_iter([(
+                    output.clone(),
+                    test_schema(&[("value", ParseAsType::I64)]),
+                )]),
+                relay_services: HashMap::from_iter([(output.clone(), outgoing_services.clone())]),
+                relay_parametrizations: HashMap::from_iter([(
+                    output.clone(),
+                    ResolvedParametrization::unparametrized(),
+                )]),
+                materialized_stream_specs: specs,
+                materialized_stream_reads: reads_map,
+                ..DomainRoutingSnapshot::default()
+            }));
+
+            let mut template = junction_branch_template(junction.as_str(), input.as_str());
+            template.relays.insert(
+                output.clone(),
+                RelayProcessorRelayTemplate {
+                    services: outgoing_services,
+                },
+            );
+            let proc_template = template
+                .processors
+                .get_mut(&junction)
+                .assured("the junction fixture declares its processor");
+            proc_template.materialized_state = vec![MaterializedStateDependency {
+                relay: settings.clone(),
+                policy: MaterializedStatePolicy::RequiredWait,
+            }];
+            proc_template.operation = RelayProcessorOperationTemplate::Junction {
+                output_routes: RelayProcessorOutputsTemplate {
+                    routes: vec![RelayProcessorOutputTemplate {
+                        output_relay: output.clone(),
+                        construction: nervix_models::RouteConstruction {
+                            inherit: Some(nervix_models::Inheritance::All),
+                            ..nervix_models::RouteConstruction::default()
+                        },
+                        flush_policy: None,
+                        compiled_program: None,
+                    }],
+                },
+            };
+
+            let task = PreparedProcessorBranch::prepare(
+                ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+                &template,
+                None,
+                ProcessorBranchLifetime::Appeared,
+                1,
+                BranchWasmGeneration::Recorded,
+                &RetainedStateOpening::OnNodeExecutor,
+            )
+            .await
+            .assured("the junction branch builds")
+            .start(VecDeque::new(), None);
+            let incoming = ProcessorFeed::unparametrized(&runtime, &domain, &input, 1);
+            let counters = runtime.unit_quiesce_counters(&domain, template.owner.clone());
+            let reads = UnitRelays::read_by_one_branch(
+                vec![incoming.input(&template.owner)],
+                counters.clone(),
+                &task,
+            );
+            Self {
+                runtime,
+                domain,
+                junction,
+                incoming,
+                outgoing,
+                counters,
+                originator,
+                _reads: reads,
+                task,
+            }
+        }
+
+        async fn publish_setting(&mut self) {
+            let row = test_runtime_row([("limit_value".to_string(), RuntimeValue::I64(42))]);
+            self.runtime
+                .apply_materialized_stream_records(&mut self.originator, &None, [row])
+                .await
+                .assured("the materialized row publishes");
+        }
+
+        async fn wait_parked(&self, expected: usize) {
+            let deadline = Instant::now() + PROMPTLY;
+            while self.counters.parked_work() < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {expected} parked items (saw {})",
+                    self.counters.parked_work()
+                );
+                nervix_primitives::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn recv_values(&mut self, count: usize) -> Vec<i64> {
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                let batch = self
+                    .outgoing
+                    .recv()
+                    .await
+                    .assured("downstream receives the released batch");
+                values.push(value_of(&batch));
+                batch.ack_success();
+            }
+            values
+        }
+
+        async fn stop(self) {
+            stop_processor_branch_task(
+                &self.domain,
+                self.junction.clone(),
+                &None,
+                &self.task,
+                ProcessorBranchStopMode::Detach,
+                TaskStopWait::Finish {
+                    report_after: PROMPTLY,
+                },
+            )
+            .await;
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn required_wait_stops_reading_keeps_commands_responsive_and_resumes_in_order() {
+        let mut fixture = RequiredWaitJunctionFixture::start().await;
+        let (ack1, c1) = AckSet::root();
+        fixture.incoming.publish(valued_batch(None, 1, ack1)).await;
+        fixture.wait_parked(1).await;
+
+        // Second batch fills the capacity-1 relay channel and is NOT read by the paused branch.
+        let (ack2, c2) = AckSet::root();
+        fixture.incoming.publish(valued_batch(None, 2, ack2)).await;
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            fixture.counters.parked_work(),
+            1,
+            "the branch must stop reading once a batch is parked on REQUIRED WAIT"
+        );
+
+        // Third batch experiences backpressure on the full relay channel.
+        let (ack3, c3) = AckSet::root();
+        let incoming3 = fixture.incoming.clone();
+        let publish3 = incoming3.publish(valued_batch(None, 3, ack3));
+        let mut publish3 = std::pin::pin!(publish3);
+        assert!(
+            timeout(Duration::from_millis(100), &mut publish3)
+                .await
+                .is_err(),
+            "third batch must wait under backpressure while the branch does not read"
+        );
+
+        // Commands remain responsive while intake is paused.
+        let (inspect_tx, inspect_rx) = oneshot::channel();
+        fixture
+            .task
+            .commands
+            .send(ProcessorBranchCommand::Inspect {
+                response: inspect_tx,
+            })
+            .await
+            .expect("command channel stays open");
+        let _ = timeout(PROMPTLY, inspect_rx)
+            .await
+            .expect("Inspect answers promptly while intake is paused")
+            .expect("Inspect returns a view");
+
+        // Arriving materialized state wakes the branch, releases backpressure, and delivers 1,2,3
+        // in arrival order.
+        fixture.publish_setting().await;
+        timeout(PROMPTLY, publish3)
+            .await
+            .expect("backpressure lifts once the required row arrives");
+        let received = timeout(PROMPTLY, fixture.recv_values(3))
+            .await
+            .expect("all three batches leave in order");
+        assert_eq!(received, vec![1, 2, 3]);
+        for completion in [c1, c2, c3] {
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+        }
+        fixture.stop().await;
+    }
+
+    #[nervix_primitives::test]
+    async fn required_wait_drains_on_quiesce_and_domain_rest_then_pauses_again() {
+        let mut fixture = RequiredWaitJunctionFixture::start().await;
+        let (ack1, c1) = AckSet::root();
+        fixture.incoming.publish(valued_batch(None, 1, ack1)).await;
+        fixture.wait_parked(1).await;
+
+        // Batch 2 stays unread in the relay until quiesce engages.
+        let (ack2, c2) = AckSet::root();
+        fixture.incoming.publish(valued_batch(None, 2, ack2)).await;
+        nervix_primitives::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fixture.counters.parked_work(), 1);
+
+        let quiesce = fixture.counters.engage_quiesce();
+        fixture.wait_parked(2).await;
+        drop(quiesce);
+
+        // Once quiesce ends, backpressure resumes: batch 3 stays unread in the relay.
+        let (ack3, c3) = AckSet::root();
+        fixture.incoming.publish(valued_batch(None, 3, ack3)).await;
+        nervix_primitives::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            fixture.counters.parked_work(),
+            2,
+            "intake re-pauses after quiesce ends"
+        );
+
+        // A domain pause/save (`comes_to_rest`) drains batch 3 into `pending_materialized`.
+        let clock = fixture
+            .runtime
+            .domain_clock_lifecycle(&fixture.domain)
+            .expect("domain clock exists");
+        clock.mark_node_saving(DomainStopping::EveryNode);
+        fixture.wait_parked(3).await;
+        clock.mark_node_saving(DomainStopping::Nowhere);
+
+        // Once rest ends, backpressure resumes again: batch 4 stays unread in the relay.
+        let (ack4, c4) = AckSet::root();
+        fixture.incoming.publish(valued_batch(None, 4, ack4)).await;
+        nervix_primitives::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            fixture.counters.parked_work(),
+            3,
+            "intake re-pauses once domain rest ends"
+        );
+
+        fixture.publish_setting().await;
+        let received = timeout(PROMPTLY, fixture.recv_values(4))
+            .await
+            .expect("all four batches leave once in arrival order");
+        assert_eq!(received, vec![1, 2, 3, 4]);
+        for completion in [c1, c2, c3, c4] {
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+        }
+        fixture.stop().await;
+    }
+
+    #[cfg(feature = "shuttle")]
+    pub(super) async fn run_shuttle_arriving_row_race() {
+        let mut fixture = RequiredWaitJunctionFixture::start().await;
+        let incoming = fixture.incoming.clone();
+        let runtime = fixture.runtime.clone();
+        let mut originator = fixture.originator;
+        let (ack1, c1) = AckSet::root();
+        let (ack2, c2) = AckSet::root();
+        let (ack3, c3) = AckSet::root();
+
+        let sender = nervix_primitives::task::spawn(async move {
+            incoming.publish(valued_batch(None, 1, ack1)).await;
+            incoming.publish(valued_batch(None, 2, ack2)).await;
+            incoming.publish(valued_batch(None, 3, ack3)).await;
+        });
+        let publisher = nervix_primitives::task::spawn(async move {
+            let row = test_runtime_row([("limit_value".to_string(), RuntimeValue::I64(42))]);
+            runtime
+                .apply_materialized_stream_records(&mut originator, &None, [row])
+                .await
+                .assured("the materialized row publishes");
+        });
+
+        let mut received = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let batch = fixture
+                .outgoing
+                .recv()
+                .await
+                .assured("the branch never sleeps while its state is present");
+            received.push(value_of(&batch));
+            batch.ack_success();
+        }
+        assert_eq!(received, vec![1, 2, 3]);
+        sender.await.assured("sender completes");
+        publisher.await.assured("state publisher completes");
+        for completion in [c1, c2, c3] {
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+        }
+        stop_processor_branch_task(
+            &fixture.domain,
+            fixture.junction.clone(),
+            &None,
+            &fixture.task,
+            ProcessorBranchStopMode::Detach,
+            TaskStopWait::Finish {
+                report_after: PROMPTLY,
+            },
+        )
+        .await;
+    }
+}
+
+#[cfg(feature = "shuttle")]
+mod required_wait_intake_shuttle {
+    use super::*;
+
+    /// The production processor branch task (`run_processor_branch_task`, `ParkedRows`,
+    /// `RequiredWaitIntakeGate`, `UnitRelays`, and `ReplicatedMaterializedRelayState`) runs while
+    /// an arriving materialized row races the branch's decision to park batch 1 and stop reading
+    /// batches 2 and 3. Under every explored interleaving, the branch never sleeps while its state
+    /// is present and delivers all three batches once in arrival order.
+    #[test]
+    fn shuttle_arriving_row_racing_intake_pause_never_sleeps_with_state_present() {
+        nervix_model_harness::shuttle::check_interleavings(|| {
+            shuttle::future::block_on(required_wait_intake_tests::run_shuttle_arriving_row_race());
+        });
     }
 }
