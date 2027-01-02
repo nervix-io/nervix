@@ -1683,7 +1683,11 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
         }
         let name = user.name.clone();
         let replaced = state.credential_revision().revision().checked_sub(1);
-        let _ = state.install_new_user(user);
+        if state.users.contains_key(&name) {
+            state.replace_existing_user(user);
+        } else {
+            let _ = state.install_new_user(user);
+        }
         if let Some(replaced) = replaced
             && arbitrary.entropy().flag()
         {

@@ -4085,7 +4085,7 @@ Feature: Ingestor rate limits
       CREATE RABBITMQ QUEUE INGESTOR limited
         FROM rabbit_main QUEUE 'rate_rabbit_restart_{{test_id}}'
         MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 2 PER 10s BURST 2 PAUSE
+        RATE LIMIT 2 PER 40s BURST 2 PAUSE
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -4115,6 +4115,167 @@ Feature: Ingestor rate limits
       "seq":4
       """
     And RabbitMQ envelope queue "rate_rabbit_restart_{{test_id}}" holds 0 ready messages
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A Pulsar ingestor with SKIP acknowledges skipped messages and empties the subscription
+    Given Pulsar is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Pulsar messages are rapidly published to topic "rate_pulsar_skip_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      {"seq":4}
+      {"seq":5}
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE PULSAR CLIENT pulsar_main CONFIG {
+        addr = '{{pulsar_addr}}', max_message_size = 1048576
+      };
+      CREATE PULSAR TOPIC INGESTOR skipped_pulsar
+        FROM pulsar_main TOPIC 'rate_pulsar_skip_{{test_id}}'
+        SUBSCRIPTION 'rate_pulsar_skip_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
+        TYPE FAILOVER
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        RATE LIMIT 1 PER 1h BURST 2 SKIP
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "skipped_pulsar" on the leader node contains
+      """
+      rate limit: 1 PER 1h BURST 2 SKIP
+      """
+    And within "30s" DESCRIBE INGESTOR "skipped_pulsar" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 3
+      """
+    And within "30s" Pulsar subscription "rate_pulsar_skip_{{test_id}}" of topic "rate_pulsar_skip_{{test_id}}" holds 0 unacknowledged messages
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":1
+      "seq":2
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: Redis PubSub with SKIP drops excess messages and counts them as throttled
+    Given Redis is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG {
+        addr = '{{redis_addr}}',
+        max_message_size = '1048576',
+        idle_timeout_ms = '30000'
+      };
+      CREATE REDIS PUBSUB INGESTOR limited_redis
+        FROM redis_main CHANNEL 'rate_redis_skip_{{test_id}}' MODE NO ACK
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
+        ON QUIESCE DROP DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then Redis channel "rate_redis_skip_{{test_id}}" eventually has 1 subscribers
+    When Redis message is published to channel "rate_redis_skip_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    And Redis message is published to channel "rate_redis_skip_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    And Redis message is published to channel "rate_redis_skip_{{test_id}}"
+      """
+      {"seq":3}
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited_redis" on the leader node contains
+      """
+      rate limit: 1 PER 1h BURST 1 SKIP
+      """
+    And within "30s" DESCRIBE INGESTOR "limited_redis" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 2
+      """
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":1
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: WebSockets connection with SKIP drops excess frames and counts them as throttled
+    Given a WebSocket declaration peer verifies upgrade headers and sends text and binary frames
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (user_id I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE WEBSOCKETS CLIENT ws_main CONFIG { endpoint = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CONNECTION INGESTOR limited_ws
+        FROM ws_main HEADERS { 'authorization' = 'Bearer fixture' }
+        MODE NO ACK
+        RATE LIMIT 1 PER 1h BURST 1 SKIP
+        ON QUIESCE DROP DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited_ws" on the leader node contains
+      """
+      ready: true
+      """
+    When the WebSocket lifecycle peer sends its payload
+    Then within "30s" DESCRIBE INGESTOR "limited_ws" on the leader node contains
+      """
+      rate limit: 1 PER 1h BURST 1 SKIP
+      """
+    And within "30s" DESCRIBE INGESTOR "limited_ws" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 1
+      """
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "user_id":42
+      """
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
