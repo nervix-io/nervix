@@ -1520,6 +1520,103 @@ Feature: Changing a running parametrizer's partition count
     And the relay subscription does not receive a payload within "2s"
     And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{leader}}" reports no partition transition
 
+  Scenario: A surviving server resumes a moved branch whose input waits for the failed holder
+    Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And entity gate deadline is configured as "1h"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a state-counting WASM reset graph with 4 parametrizer partitions is running
+    # Partition 1 holds beta's guest state. Partition 0 has no saved guest to recover. Giving it
+    # a fresh guest changes its state generation, so the schedule also replaces the other units.
+    # Recovering the downstream relay makes the swap drain the old processor before it starts
+    # the new one.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER RELAY counted_input_events SET CAPACITY 2;
+      CREATE RELAY tenant_activity SCHEMA counted_input_event PARAMETRIZED BY by_tenant;
+      CREATE HTTP ENDPOINT tenant_activity_ingress ON edge PATH '/tenant-activity';
+      CREATE HTTP ENDPOINT INGESTOR tenant_activity_source FROM tenant_activity_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING counted_input_codec
+        TO tenant_activity INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      RELOCATE WASM PROCESSOR counting_guest PARTITION 0, WASM PROCESSOR counting_guest PARTITION 1
+        ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE RELAY counted_events PARTITION 1 ONTO NODE node-3 IGNORE PREFERENCES;
+      """
+    And http payload is posted to node "node-2" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    Then within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
+    When these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-3;
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      RELOCATE RELAY counted_input_events PARTITION 5, WASM PROCESSOR counting_guest PARTITION 5
+        ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    # This separate stream moves beta's entry in the parametrizer's table while the old server
+    # is up. It sends nothing to the WASM processor, which still keeps beta's guest state there.
+    And http payload is posted to node "node-2" with host "wasm-reset-{{test_id}}.example.com" path "/tenant-activity"
+      """
+      {"tenant":"beta","sequence":0}
+      """
+    Then cluster observability metric "nervix_messages_total" with labels eventually totals 1
+      """
+      domain="{{domain}}"
+      target_kind="RELAY"
+      direction="received"
+      relay="tenant_activity"
+      partition="5"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      previous partitions: 4
+      wasm_processor counting_guest partition 1: owner=node-3 held=1 claiming=0 waiting=0 claimed=0
+      """
+    When these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION after_takeover TO counted_events;
+      """
+    Given the first forced recovery publication is paused
+    When node "node-3" is stopped
+    # The holding partition is gone. The two records reach the claimant while its server is still
+    # on the preceding plan, so they cannot use the recovered state until the next plan applies.
+    And http payload is posted to node "node-2" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "30s" node "node-2" observability metric "nervix_messages_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      target_kind="RELAY"
+      direction="received"
+      relay="counted_input_events"
+      partition="5"
+      """
+    When http payload is posted to node "node-2" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    Then within "30s" node "node-2" observability metric "nervix_messages_total" with labels eventually reaches at least 2
+      """
+      domain="{{domain}}"
+      target_kind="RELAY"
+      direction="received"
+      relay="counted_input_events"
+      partition="5"
+      """
+    And the first forced recovery publication reaches its pause
+    When the first forced recovery publication is released
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+    And the relay subscription does not receive a payload within "2s"
+    And within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have published revision 3
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+
   Scenario: Every key that moved to a new partition keeps its replicated state when the partition's only owner is lost for good
     # The branch lists are never saved on a cadence here: what a replica holds of a moved key reached
     # it because the key moved.

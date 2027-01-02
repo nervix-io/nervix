@@ -376,8 +376,9 @@ Feature: Recorded moves of runtime units
     When leadership is transferred to node "node-3"
     Then node "node-3" eventually reports raft state "Leader"
     Given client "leader_check" is connected to node "node-3"
-    When client "leader_check" executes these Plexus commands
+    Then within "20s" client "leader_check" completes these Plexus statements
       """
+      CREATE USER leader_writable_check WITH PASSWORD 'created-password';
       SHOW CLUSTER STATUS;
       """
     Given the leader refuses the next relocation commit in domain "{{domain}}" as a leader whose lease lapsed

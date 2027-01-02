@@ -305,6 +305,22 @@ jq -e '.at_fault.keys_pending == "4" and (.held_at_fault | map(.held) | unique) 
        and (.metrics.keys_claimed_total | map(.value) | add) == 3 and .retirement_logs[0].epoch == 2' \
     "${tmp_dir}/transition-result.json" >/dev/null \
     || fail "the transition verdict misread its evidence: $(jq -c '{at_fault, held_at_fault}' "${tmp_dir}/transition-result.json")"
+mkdir -p "${tmp_dir}/logs-takeover"
+printf '%s\n' "${retirement_line}" >"${tmp_dir}/logs-takeover/nervix-1.log"
+for stall in \
+    'relay dispatch gate fence did not complete before the local node swap deadline' \
+    'a processor this change ends still holds work and has made no progress' \
+    "wasm_processor 'chaos_counter' cannot end on this node yet: relay 'chaos_enriched' further down let nothing through for as long as one batch may take, so the rows still held here have nowhere to go"; do
+    printf '2026-12-14T10:00:30.000000000Z  WARN %s\n' "${stall}" >"${tmp_dir}/logs-takeover/nervix-2.log"
+    expect_failure 'a takeover that used the entity gate deadline even though the transition retired' \
+        'a takeover stalled' "${tmp_dir}/transition-result.json" \
+        transition_verdict "${tmp_dir}/at-fault.txt" "${tmp_dir}/retired.txt" "${tmp_dir}/metrics" \
+        "${tmp_dir}/transition.json" "${tmp_dir}/logs-takeover"
+done
+printf '2026-12-14T09:59:30.000000000Z  WARN %s\n' "${stall}" >"${tmp_dir}/logs-takeover/nervix-2.log"
+expect_pass 'a stall before the holder was lost does not invalidate the takeover' \
+    transition_verdict "${tmp_dir}/at-fault.txt" "${tmp_dir}/retired.txt" "${tmp_dir}/metrics" \
+    "${tmp_dir}/transition.json" "${tmp_dir}/logs-takeover"
 describe 4 0 >"${tmp_dir}/at-fault-claimed.txt"
 expect_failure 'a fault after a holding unit gave its key away' 'did not land inside the transition' \
     "${tmp_dir}/transition-result.json" \

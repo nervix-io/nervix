@@ -93,6 +93,7 @@ fn a_processor_is_empty_only_once_it_is_done_with_what_was_queued() {
                 owner,
                 counters,
                 tenure,
+                keeps_waiting_input: false,
                 _told: None,
             }],
         };
@@ -210,6 +211,7 @@ fn a_processor_is_empty_only_once_its_guest_let_go_of_its_last_batch(letting_go:
                 owner,
                 counters,
                 tenure,
+                keeps_waiting_input: false,
                 _told: None,
             }],
         };
@@ -230,6 +232,97 @@ fn a_processor_is_empty_only_once_its_guest_let_go_of_its_last_batch(letting_go:
 #[test]
 fn shuttle_a_processor_is_empty_only_once_it_is_done_with_what_was_queued() {
     check_random_and_pct(a_processor_is_empty_only_once_it_is_done_with_what_was_queued);
+}
+
+/// A local replacement keeps a batch once it returns from an ending branch to the unit's queue.
+/// The pre-handoff drain must see it while the branch still has it, and wake when ownership
+/// changes even though the number of unread batches stays the same.
+#[test]
+fn shuttle_a_swap_can_keep_unread_input_once_the_branch_gives_it_back() {
+    check_random_and_pct(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain("default");
+            let incoming = named::<RelayName>("incoming");
+            let mut nodes = test_event_relays(&["incoming", "result"]);
+            nodes.push(test_junction("ends", "incoming", "result"));
+            install_test_domain_execution(
+                &runtime,
+                &domain,
+                nodes,
+                DomainRoutingSnapshot::default(),
+            );
+            let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero!(1_usize));
+            runtime.inner.relay_boundary_fanouts.insert(
+                DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, incoming.clone()),
+                fanout.clone(),
+            );
+            let owner = NodeUnitRef::new(
+                NodeRef::new(ModelKind::Junction, named::<ModelName>("ends")),
+                Unit::SINGLE,
+            );
+            let input = fanout.register_branch_readers(&owner.node, AckMode::Attached, owner.unit);
+            let branch = input.attach(input.part_of(&None, 1).assured("the relay has one part"));
+            let counters = runtime.unit_quiesce_counters(&domain, owner.clone());
+            let registered = NodeQuiesceInputs::register(
+                counters.clone(),
+                vec![(incoming.clone(), input.backlog())],
+            );
+            runtime
+                .ingest_stream_boundary_message(
+                    &domain,
+                    &incoming,
+                    &test_services_of(fanout),
+                    &quiesce_test_batch(),
+                )
+                .await
+                .assured("the relay has room for one batch");
+
+            let work = counters.clone();
+            let returning = nervix_primitives::task::spawn(async move {
+                registered.retain_waiting_input(true);
+                assert_eq!(
+                    work.queued_for_handoff(),
+                    1,
+                    "the branch still has the batch"
+                );
+                drop(branch);
+                (registered, input)
+            });
+            let (tenure, _told) = watch::channel(UnitTenure::LeavesWaitingInput);
+            let leaving = LeavingUnits {
+                units: vec![LeavingUnit {
+                    owner,
+                    counters: counters.clone(),
+                    tenure,
+                    keeps_waiting_input: true,
+                    _told: None,
+                }],
+            };
+            let emptied = runtime
+                .flush_until_empty(&domain, &leaving, &[])
+                .await
+                .assured("nothing else keeps the unit from emptying");
+            assert_eq!(emptied, Emptying::Emptied);
+            let (registered, input) = returning.await.assured(CHECK_TASK_JOINS);
+            assert_eq!(
+                counters.queued(),
+                1,
+                "the replacement still has the batch to read"
+            );
+            drop(registered);
+            let mut successor =
+                input.attach(input.part_of(&None, 1).assured("the same part stays"));
+            let RelayTryRecv::Batch((batch, _)) = successor.try_recv_with_quiesce(None) else {
+                panic!("the successor takes the returned batch");
+            };
+            batch.ack_success();
+            assert!(matches!(
+                successor.try_recv_with_quiesce(None),
+                RelayTryRecv::Empty
+            ));
+        });
+    });
 }
 
 #[test]

@@ -1554,6 +1554,9 @@ mode and over its client's transport, states `ON LOST IN FLIGHT`, and that no ot
 If the public docs do not establish a requested capability, say it is not documented as supported
 instead of inventing syntax.
 
+For cluster user workflows, directory authority, immutable account identity, session cutoff, and
+bootstrap retirement, read [Cluster Users](../../../docs/src/cluster-users.md) and
+[Cluster User Management](../../../docs/src/cluster-user-management.md).
 For password creation policy, read [Node Settings → Password Creation Policy](../../../docs/src/node-settings.md#password-creation-policy)
 and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#password-credentials).
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
