@@ -57,6 +57,7 @@ use super::{
     backup_capture_fence::{BackupCaptureFence, BackupPublication},
     branch_lru_state::{LifecycleBranches, NativeBranchLifecycle, write_branch_lru_snapshot},
     kafka_offset_state::{KafkaOffsetPositions, NativeKafkaOffsets, write_offset_payload},
+    processor_branch_events::CheckpointsWithoutLiveState,
     state_store::{
         RuntimePersistenceError, StoredPlacement,
         checkpoint_reader::{AlignedCheckpoint, ListedCheckpoint},
@@ -523,7 +524,9 @@ impl Runtime {
     pub(crate) async fn checkpoint_backup_branch_lifecycles(
         &self,
         domain: &DomainName,
+        quiesced: bool,
         primaries: &ahash::HashSet<NodeUnitRef>,
+        mut checkpointing: impl FnMut(Option<&NodeUnitRef>) + Send,
     ) -> OwnershipHandoffResult<()> {
         let local_node_id = {
             let dispatcher = self.inner.remote_dispatcher.load();
@@ -556,61 +559,86 @@ impl Runtime {
         drop(execution);
 
         for member in entities {
-            let entity = &member.node;
             nervix_primitives::task::consume_budget().await;
-            let snapshot = if entity.kind == ModelKind::Parametrizer {
-                self.checkpoint_parametrizer_partition(
-                    &DomainNodeRef::node_in(domain.clone(), entity.kind, entity.identifier.clone()),
-                    member.unit,
-                )
+            checkpointing(Some(&member));
+            self.checkpoint_backup_branch_lifecycle(domain, quiesced, &member)
                 .await
-                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
-            } else if entity.kind.is_processor() {
-                let commands = {
-                    let execution = self.inner.executions.get(domain).ok_or_else(|| {
-                        OwnershipHandoffError::checkpoint(format!(
-                            "domain '{}' has no execution during backup checkpoint",
-                            domain.as_str()
-                        ))
-                    })?;
-                    let task = execution.node_tasks.get(&member).ok_or_else(|| {
-                        OwnershipHandoffError::checkpoint(format!(
-                            "{} '{}' has no local task during backup checkpoint",
-                            entity.kind.as_str(),
-                            entity.identifier.as_str()
-                        ))
-                    })?;
-                    task.commands.clone()
-                };
+                .change_context_lazy(|| OwnershipHandoffError::BackupCheckpoint {
+                    domain: domain.clone(),
+                    member,
+                })?;
+        }
+        checkpointing(None);
+        Ok(())
+    }
+
+    async fn checkpoint_backup_branch_lifecycle(
+        &self,
+        domain: &DomainName,
+        quiesced: bool,
+        member: &NodeUnitRef,
+    ) -> OwnershipHandoffResult<()> {
+        let entity = &member.node;
+        let snapshot = if entity.kind == ModelKind::Parametrizer {
+            self.checkpoint_parametrizer_partition(
+                &DomainNodeRef::node_in(domain.clone(), entity.kind, entity.identifier.clone()),
+                member.unit,
+            )
+            .await
+            .change_context_lazy(|| {
+                OwnershipHandoffError::Checkpoint(
+                    "parametrizer registry could not be checkpointed".to_string(),
+                )
+            })?
+        } else if entity.kind.is_processor() {
+            let (commands, reads) = {
+                let execution = self.inner.executions.get(domain).ok_or_else(|| {
+                    OwnershipHandoffError::checkpoint(format!(
+                        "domain '{}' has no execution during backup checkpoint",
+                        domain.as_str()
+                    ))
+                })?;
+                let task = execution.node_tasks.get(member).ok_or_else(|| {
+                    OwnershipHandoffError::checkpoint(format!(
+                        "{} '{}' has no local task during backup checkpoint",
+                        entity.kind.as_str(),
+                        entity.identifier.as_str()
+                    ))
+                })?;
+                (task.commands.clone(), task.reads.clone())
+            };
+            if quiesced && CheckpointsWithoutLiveState::of(entity.kind).backup_cut {
+                ScheduledNodeTask::backup_lifecycle_via(&reads).await?
+            } else {
                 ScheduledNodeTask::checkpoint_via(&commands, UnitCheckpointPurpose::BackupCut)
                     .await?
-            } else {
-                self.checkpoint_entrypoint_branch_lifecycle(domain, entity, member.unit)
-                    .await?
-                    .ok_or_else(|| {
-                        OwnershipHandoffError::checkpoint(format!(
-                            "{} '{}' has no branch lifecycle during backup checkpoint",
-                            entity.kind.as_str(),
-                            entity.identifier.as_str()
-                        ))
-                    })?
-            };
-            let placement = self
-                .run_state_placement_for_unit(
-                    domain,
-                    RuntimeStateKind::BranchLru,
-                    entity.kind,
-                    entity.identifier.clone(),
-                    member.unit,
-                    None,
-                )
-                .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
-                    kind: entity.kind,
-                    identifier: entity.identifier.clone(),
-                })?;
-            self.persist_branch_lru_snapshot(placement, snapshot)
-                .change_context(OwnershipHandoffError::Persistence)?;
-        }
+            }
+        } else {
+            self.checkpoint_entrypoint_branch_lifecycle(domain, entity, member.unit)
+                .await?
+                .ok_or_else(|| {
+                    OwnershipHandoffError::checkpoint(format!(
+                        "{} '{}' has no branch lifecycle during backup checkpoint",
+                        entity.kind.as_str(),
+                        entity.identifier.as_str()
+                    ))
+                })?
+        };
+        let placement = self
+            .run_state_placement_for_unit(
+                domain,
+                RuntimeStateKind::BranchLru,
+                entity.kind,
+                entity.identifier.clone(),
+                member.unit,
+                None,
+            )
+            .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
+                kind: entity.kind,
+                identifier: entity.identifier.clone(),
+            })?;
+        self.persist_branch_lru_snapshot(placement, snapshot)
+            .change_context(OwnershipHandoffError::Persistence)?;
         Ok(())
     }
 

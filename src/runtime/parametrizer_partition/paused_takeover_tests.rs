@@ -18,7 +18,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{pin::pin, time::Duration};
+use std::{collections::BTreeMap, pin::pin, time::Duration};
 
 use ahash::HashSet;
 use futures_util::FutureExt as _;
@@ -32,13 +32,13 @@ use super::{
     tests::{at, ordered, tenant},
     transition_tests::{
         HANG_GUARD, KeyToMove, TestNode, changed_epoch, direct, first_epoch, let_others_wait,
-        moved_tenants, parametrizer_node, scheduled,
+        moved_tenants, parametrizer_node, scheduled, with_partition_on,
     },
     *,
 };
 use crate::runtime::{
     branch_lru_state::decode_branch_lru_snapshot,
-    test_fixtures::{domain, install_test_domain_status},
+    test_fixtures::{SilentOwner, domain, install_test_domain_status, unpaced_domain_state},
 };
 
 /// How often a partition of a node with default settings scans its branches and takes keys over.
@@ -345,11 +345,10 @@ async fn a_pause_without_a_copy_holds_no_key_back() {
     }
 }
 
-/// A partition is taking three keys over when its node begins its copy. The copy waits for the key
-/// in hand, never for the whole round: with many keys, that would hold the domain's input for as
-/// long as the round lasts.
+/// A partition is taking keys over when its node begins its copy. The copy proceeds while the
+/// claim is waiting on another partition, which keeps the branch for its own copy.
 #[nervix_primitives::test]
-async fn a_takeover_under_way_ends_with_its_current_key_when_its_node_begins_its_copy() {
+async fn a_backup_copies_a_registry_while_a_takeover_waits_for_its_former_partition() {
     let (from, to) = (direct(4), direct(8));
     let (holder, claimant) = (Unit::partition(1), Unit::partition(5));
     let keys = moved_tenants(from, holder, to, claimant)
@@ -371,24 +370,17 @@ async fn a_takeover_under_way_ends_with_its_current_key_when_its_node_begins_its
     let pause_and_copy = async {
         let_others_wait().await;
         node.pause_and_begin_copy();
-        node.copied_branches(claimant).await
-    };
-    let answer = async {
-        let_others_wait().await;
-        let_others_wait().await;
+        let copied = node.copied_branches(claimant).await;
         drop(busy);
+        copied
     };
-    let ((), first, ()) = timeout(HANG_GUARD, async {
-        tokio::join!(node.take_keys_over(claimant), pause_and_copy, answer)
+    let ((), first) = timeout(HANG_GUARD, async {
+        tokio::join!(node.take_keys_over(claimant), pause_and_copy)
     })
     .await
-    .assured("the copy waits only for the key in hand");
+    .assured("the copy can finish before the former partition answers");
 
-    assert_eq!(
-        first.len(),
-        1,
-        "the copy waited for more than the key in hand: {first:?}"
-    );
+    assert!(first.is_empty(), "the first copy preceded the takeover");
     assert_eq!(
         node.copied_branches(holder).await,
         keys,
@@ -401,8 +393,7 @@ async fn a_takeover_under_way_ends_with_its_current_key_when_its_node_begins_its
     assert_eq!(node.copied_branches(claimant).await, keys);
 }
 
-/// Once a node has begun its copy, its partitions begin no takeover. The copy and a takeover take the
-/// same turn, so the copy would wait for one that began first.
+/// Once a node has begun its copy, its partitions begin no new maintenance takeover.
 #[nervix_primitives::test]
 async fn no_takeover_begins_while_a_node_copies_the_paused_domain() {
     let (node, moving) = KeyToMove::start().await;
@@ -413,6 +404,60 @@ async fn no_takeover_begins_while_a_node_copies_the_paused_domain() {
     node.take_keys_over(moving.claimant)
         .now_or_never()
         .assured("a partition that takes nothing over waits for no turn");
+}
+
+/// Looking for keys to move must leave the registry available to the backup. A former owner that
+/// has not answered a catalog request has not released a key in that request.
+#[nervix_primitives::test]
+async fn a_capture_finishes_while_a_former_partition_has_not_answered_its_catalog() {
+    let runtime = Runtime::default();
+    let mut former_owner = SilentOwner::beside(&runtime).await;
+    former_owner.lose_graphs();
+    former_owner.come_back();
+    runtime.sync_domains(&BTreeMap::from([(
+        domain("default"),
+        unpaced_domain_state("default"),
+    )]));
+    let node = TestNode { runtime };
+    let from = direct(4);
+    let to = direct(8);
+    let former = Unit::partition(0);
+    let claimant = Unit::partition(4);
+    let first = with_partition_on(
+        scheduled(&first_epoch(from)),
+        former,
+        former_owner.node.clone(),
+    );
+    node.apply(&first).await;
+    let epoch = changed_epoch(from, to);
+    let grown = with_partition_on(scheduled(&epoch), former, former_owner.node.clone());
+    node.apply(&grown).await;
+    node.activate().await;
+
+    former_owner.silence_claims();
+    let before = former_owner.times_asked_about_catalogs();
+    let mut takeover = pin!(node.take_keys_over(claimant));
+    timeout(HANG_GUARD, async {
+        nervix_primitives::select! {
+            () = former_owner.until_asked_about_another_catalog(before) => {}
+            () = &mut takeover => panic!("the former partition has yet to answer the catalog"),
+        }
+    })
+    .await
+    .assured("maintenance asks for the former partition's catalog");
+
+    node.pause_and_begin_copy();
+    let copy = async {
+        let copied = node.copied_branches(claimant).await;
+        former_owner.answer_claims();
+        copied
+    };
+    let ((), copied) = timeout(HANG_GUARD, async { tokio::join!(takeover, copy) })
+        .await
+        .assured(
+            "the backup can copy the registry before the former partition answers the catalog",
+        );
+    assert!(copied.is_empty(), "the unanswered catalog moved no key");
 }
 
 /// A partition has taken over a key when its node begins its copy. Its separate forget worker may

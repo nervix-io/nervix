@@ -87,7 +87,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Writing Rust WASM guests with the SDK | `Rust WASM Guest SDK` |
 
 For the memory stateful steps keep, use the private and shared resident counts in
-[State Inspection](../../../../docs/src/state-inspection.md#resident-memory). For a node-wide
+[State Tables](../../../../docs/src/state-inspection.md#resident-memory). For a node-wide
 reading, use the `state` holder in `DESCRIBE CLUSTER` or `SHOW NODES`. A row slice can keep a
 whole input allocation alive. Each step reports the backing it retains and the physical node
 total counts each allocation once.
@@ -98,7 +98,7 @@ directly. It is an architecture chapter and is outside the curated Plexus index.
 
 For how a `SHOW ... STATE` read is answered (the order of its rows, seeks, owner routing,
 continuations, refusals, bounds and sensitivity) and how a `DELETE ... STATE` or
-`UPDATE ... STATE` runs, read [State Inspection](https://docs.nervix.io/state-inspection.html)
+`UPDATE ... STATE` runs, read [State Tables](https://docs.nervix.io/state-inspection.html)
 directly. It is an architecture chapter and is outside the curated Plexus index.
 
 For native application graphs, endpoint ownership, Arrow/credit limits, ACK boundaries, ALTER,

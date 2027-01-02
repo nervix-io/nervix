@@ -3,13 +3,13 @@ Feature: A backup made while keys move holds every branch
   over from the partitions of the previous count, with or without a record, and materialized relays
   take the rows over in the same way. A backup's pause stops the records, not the change. The nodes
   copy their state one beside the other, never at one instant, so a key could change nodes between
-  two copies. Such a key is in at least one of them, with its row: a restore knows every branch that
-  existed when the pause began, and the change goes on once the domain runs again.
+  two copies. The archive keeps one copy of every branch and its state, and the change goes on once
+  the domain runs again.
 
   # Eight partitions leave "eta" and "gamma" where they are and move "xi" from partition 0 to 4,
   # "beta" from 1 to 5, "lambda" from 2 to 6 and "kappa" from 3 to 7. node-1 runs every unit of the
   # first count and node-2 every unit the change adds, so every key that moves changes nodes.
-  Scenario Outline: A restored domain keeps every key, when <kind> "<name>" takes its keys over after one node made its copy and before the other
+  Scenario Outline: A paused backup saves each key once when <kind> "<name>" takes keys over between the copies of <early> and <late>
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And branch expiration scan interval is configured as "100ms"
     And the production sticky scheduler is configured
@@ -147,18 +147,26 @@ Feature: A backup made while keys move holds every branch
       parametrizer by_tenant partition 6: owner=node-2 held=0 claiming=0 waiting=0 claimed=<taken>
       parametrizer by_tenant partition 7: owner=node-2 held=0 claiming=0 waiting=0 claimed=<taken>
       """
-    Given node "node-1" will wait before its copy for a backup of domain "{{domain}}"
-    And node "node-2" is watched for its copy for a backup of domain "{{domain}}"
+    Given node "<late>" will wait before its copy for a backup of domain "{{domain}}"
+    And node "<early>" is watched for its copy for a backup of domain "{{domain}}"
     Then the current leader node is saved as placeholder "leader"
     When the CLI begins backing up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "moving.nvxb" in the background
-    Then node "node-1" waits before its copy for the backup of domain "{{domain}}"
-    And node "node-2" has made its copy for the backup of domain "{{domain}}"
+    Then node "<late>" waits before its copy for the backup of domain "{{domain}}"
+    And node "<early>" has made its copy for the backup of domain "{{domain}}"
     When the takeovers of moved keys by <kind> "<name>" go on
-    # Time enough for every takeover to run to its end between the two copies.
-    Then the background CLI backup remains pending for "3s"
-    When node "node-1" begins its copy for the backup of domain "{{domain}}"
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      <kind> <name> partition 4: owner=node-2 held=0 claiming=0 waiting=0 claimed=<claimed_during_capture>
+      """
+    # Keep the late copy held while the early copy and the takeover state are in place.
+    And the background CLI backup remains pending for "3s"
+    When node "<late>" begins its copy for the backup of domain "{{domain}}"
     Then within "120s" the background CLI backup finishes
     And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    When the CLI describes backup archive "moving.nvxb" as json
+    Then the described backup holds 6 "branch_lifecycle" entries of "by_tenant" across all partitions
+    And the described backup holds 6 "materialized_relay" entries of "profiles" across all partitions
+    And the described backup has exactly 6 "deduplicator" state sections
     # The domain runs again: it still knows every record, and the change goes on to its end. The
     # commands that cordoned node-1 ended the session of the first subscription.
     When these Plexus commands are executed on the leader node
@@ -299,10 +307,13 @@ Feature: A backup made while keys move holds every branch
     # The parametrizer's partitions take the branches over; the deduplicator's state stays with the
     # partition that has it until a record needs it.
     Examples:
-      | kind         | name      | staying | taken |
-      | parametrizer | by_tenant | 1       | 0     |
+      | kind         | name      | staying | taken | early  | late   | claimed_during_capture |
+      | parametrizer | by_tenant | 1       | 0     | node-2 | node-1 | 0                      |
+      | parametrizer | by_tenant | 1       | 0     | node-1 | node-2 | 1                      |
 
-    # The branches moved before the backup began, and only the rows are still on their way.
+    # The branches moved before the backup began. A relay claim already at the takeover barrier
+    # can install its row after the early copy and keeps the former row available for the late copy.
     Examples:
-      | kind  | name     | staying | taken |
-      | relay | profiles | 0       | 1     |
+      | kind  | name     | staying | taken | early  | late   | claimed_during_capture |
+      | relay | profiles | 0       | 1     | node-2 | node-1 | 1                      |
+      | relay | profiles | 0       | 1     | node-1 | node-2 | 1                      |

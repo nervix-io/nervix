@@ -996,7 +996,7 @@ semaphore under the processor's `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS
 buffer limit, state-read memory admission and the read's deadline. A scan never changes guest state,
 never holds up the live guest, delivers no timeouts, and refuses `nervix_request_state_reset`. The
 scanned state reflects the branch's newest save in memory, which lags the live instance by at most
-the callback in progress. [State Inspection](./state-inspection.md) describes the unified table read.
+the callback in progress. [State Tables](./state-inspection.md) describes the unified table read.
 
 For `DELETE WASM PROCESSOR <processor> STATE <table> [WHERE ...] [CANCEL AFTER ...]` and
 `UPDATE WASM PROCESSOR <processor> STATE <table> SET ... [WHERE ...] [CANCEL AFTER ...]`, Nervix

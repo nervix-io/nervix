@@ -1343,9 +1343,55 @@ pub(in crate::runtime) struct ProcessorPlanBindingContext<'a> {
     pub previous: &'a HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
 }
 
+/// The plans a node has published for some of its processors.
+///
+/// A change replaces the units of a processor one at a time. Until it has replaced the last one,
+/// the node has plans of the new definition beside plans of the one that ends. The table they come
+/// from has another order in every process, and that order must not decide what the node prepares.
+struct EarlierPlans<'a> {
+    by_processor: HashMap<NodeRef, Vec<&'a StdArc<PublishedProcessorPlan>>>,
+}
+
+impl<'a> EarlierPlans<'a> {
+    /// The plans among `published` of the processors that `specs` define.
+    fn of(
+        specs: &[Arc<ParametrizedProcessorNodeSpec>],
+        published: &'a HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
+    ) -> Self {
+        let mut by_processor = HashMap::with_capacity(specs.len());
+        for spec in specs {
+            let processor = NodeRef::new(spec.spec.kind, spec.spec.processor.clone());
+            by_processor.insert(processor, Vec::new());
+        }
+        for (owner, plan) in published {
+            if let Some(plans) = by_processor.get_mut(&owner.node) {
+                plans.push(plan);
+            }
+        }
+        Self { by_processor }
+    }
+
+    /// The first plan of `processor`, in the order of the units, that was prepared for the
+    /// definition `spec`. Its unit may be one that the processor no longer has.
+    fn prepared_for(
+        &mut self,
+        processor: &NodeRef,
+        spec: &ParametrizedProcessorNodeSpec,
+    ) -> Option<&'a StdArc<PublishedProcessorPlan>> {
+        let plans = self.by_processor.get_mut(processor)?;
+        plans.sort_unstable_by_key(|plan| plan.template.owner.unit);
+        plans
+            .iter()
+            .copied()
+            .find(|plan| spec.reuses_prepared_revision(Some(&plan.source)))
+    }
+}
+
 /// Binds the node-local artifacts for every locally installed processor before their complete map
 /// is published. An unchanged specification reuses the exact published allocation, including all
-/// prepared VM and WASM artifacts it owns.
+/// prepared VM and WASM artifacts it owns. The units of a processor share what was prepared for
+/// their definition, so a node prepares a definition once, also when it binds each unit by a call
+/// of its own.
 pub(in crate::runtime) async fn bind_published_processor_plans(
     specs: &[Arc<ParametrizedProcessorNodeSpec>],
     context: ProcessorPlanBindingContext<'_>,
@@ -1364,12 +1410,7 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
         unit: selected_unit,
         previous,
     } = context;
-    let mut prepared = HashMap::<NodeRef, StdArc<PublishedProcessorPlan>>::default();
-    for (owner, plan) in previous {
-        prepared
-            .entry(owner.node.clone())
-            .or_insert_with(|| plan.clone());
-    }
+    let mut earlier = None;
     let mut plans = HashMap::with_capacity(specs.len());
     for spec in specs {
         nervix_primitives::task::consume_budget().await;
@@ -1377,6 +1418,7 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
         let node = nodes.get(&identity).verified(
             "processor definitions and node placements come from the same execution revision",
         );
+        let mut prepared = None;
         for unit in node.units.keys().copied() {
             nervix_primitives::task::consume_budget().await;
             if selected_unit.is_some_and(|selected| selected != unit)
@@ -1388,8 +1430,13 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
             let unit_revision = ProcessorUnitRevision::of(node, unit)?;
             let partition_transition = partition_claims::UnitPartitionTransition::of(node, unit);
             let branch_share = processor_unit_branch_share(spec, node, unit);
-            if let Some(published) = previous.get(&owner)
-                && spec.reuses_prepared_revision(Some(&published.source))
+            let own = match previous.get(&owner) {
+                Some(published) if spec.reuses_prepared_revision(Some(&published.source)) => {
+                    Some(published)
+                }
+                _ => None,
+            };
+            if let Some(published) = own
                 && published.unit_revision == unit_revision
                 && published.template.partition_transition == partition_transition
                 && published.template.branch_max_branches == branch_share
@@ -1397,9 +1444,17 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
                 plans.insert(owner, published.clone());
                 continue;
             }
-            let template = if let Some(programs) = prepared.get(&identity)
-                && spec.reuses_prepared_revision(Some(&programs.source))
-            {
+            if prepared.is_none() {
+                prepared = match own {
+                    Some(published) => Some(published.clone()),
+                    None => {
+                        let earlier =
+                            earlier.get_or_insert_with(|| EarlierPlans::of(specs, previous));
+                        earlier.prepared_for(&identity, spec).cloned()
+                    }
+                };
+            }
+            let template = if let Some(programs) = &prepared {
                 let mut template = programs.template.as_ref().clone();
                 template.owner = owner.clone();
                 template.revision = ProcessorPlanRevision::new();
@@ -1458,7 +1513,7 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
                 unit_revision,
                 template: StdArc::new(template),
             });
-            prepared.insert(identity.clone(), published.clone());
+            prepared = Some(published.clone());
             plans.insert(owner, published);
         }
     }

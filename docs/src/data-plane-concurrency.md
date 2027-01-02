@@ -1343,9 +1343,12 @@ release that fails leaves the key's branch where it was. While a step runs, the 
   `a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input` holds a
   reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
 
-A checkpoint visits every branch, so it waits for every running step and runs alone, and the loop
-looks at no waiting batch until it ends. One that a planned move asks for visits only branches that
-move [still wants](#ownership-handoff-drain-before-freeze). The removal of branches holds that look
+A checkpoint that needs live state visits every branch, so it waits for every running step and runs
+alone, and the loop looks at no waiting batch until it ends. A paused backup that needs only the
+processor's branch lifecycles reads them beside the unit's commands. The former unit's capture
+preserves a moving branch whose installation has yet to reach the new unit. A planned move's
+checkpoint visits only branches that move [still wants](#ownership-handoff-drain-before-freeze).
+The removal of branches holds that look
 back until the branches it stops have stopped. Branches that read go on reading meanwhile. A stop,
 a handoff or a drop, and the end of the domain's clock, wait for every running step and are handled
 once they have ended, while the loop keeps answering reads: a step's branch is never cut short by
@@ -1412,7 +1415,9 @@ nothing in the loop and run there.
 
 Each branch reads its own part of every input relay on its own task, so a full or busy branch holds
 back only its own senders and never stops the unit's loop from answering commands or looking after
-other branches.
+other branches. The owner test `a_full_branch_leaves_its_unit_answering_lifecycle_commands` holds
+one branch's input full while a batch waits for room in it and checks that the unit answers a
+partition-move release for another branch meanwhile.
 
 A processor branch's task answers its commands beside the event it runs: a batch, a tick, a retry of
 messages parked on materialized state, a force flush, or a checkpoint's own work. It takes its
@@ -1420,7 +1425,7 @@ processor out for the event, drives the event as a future and takes its commands
 waits, as the unit's loop does beside an attempt; the event runs alone while it makes progress.
 
 - An inspection of a reorderer or a correlator is answered at once, from the ready copy of what the
-  branch held as the event began ([State Inspection](./state-inspection.md#concurrency)). It never
+  branch held as the event began ([State Tables](./state-inspection.md#concurrency)). It never
   waits for the event's wait for a worker or for memory, and never sees part of the event.
 - A checkpoint that publishes nothing from the live state is answered at once: a junction's, and the
   backup cut of a reorderer or a correlator, whose held rows a backup leaves out, of an inferencer,
@@ -3001,7 +3006,7 @@ succeeds the task asks the guest to save its computation state, publishes the re
 branch's newest save, and releases the acknowledgements the callback held back. The branch runs its
 next callback at once: the replicas and the disk receive the newest save afterwards, as
 [Periodically snapshotted branch state](#periodically-snapshotted-branch-state) describes. A
-recreated instance, a write, a guest-state description and a backup retain the published buffer
+recreated instance, a write, a guest state-table scan and a backup retain the published buffer
 rather than copying it. Input buffered by the guest host and ACK tokens remain
 execution state and are never included in a guest save. See
 [WASM State And Recovery](./wasm-state.md#the-save) for the stages of a save.
@@ -5294,12 +5299,13 @@ read the registry, to admit the released lifetime, to tell its followers and to 
 partition forgot the key. So an owner goes on answering claims, places and reports while its own
 claim waits, and two partitions that claim from each other both finish, as when a count grows from
 four to six and keys move both ways. Whatever replaces a partition's service or ends it, and a copy
-of the registry for a planned move or a backup, takes the turn before the owner, so none of them
-meets a half-done claim of that partition. A maintenance pass keeps the turn for all its keys. It
-ends after the key in hand once its node begins a quiesced backup's copy, which needs the turn. An
-installation that leaves the partition with its owner takes the owner alone. So does a node that
-puts back the branch limit and the idle lifetime that a failed schedule set on such a partition.
-Neither waits for the answer of another partition. A claim under way can wait for that answer as
+of the registry for a planned move or a live backup, takes the turn before the owner. A paused
+backup copies the registry under the owner lock alone. The capture hold makes the former unit
+keep a key whose claim has yet to install it, so that exchange can run beside the checkpoint.
+A maintenance pass keeps the turn for all its keys and stops after the key in hand once its
+node starts a paused backup's copy. An installation that leaves the partition with its owner
+takes the owner alone. So does a node that puts back the branch limit and the idle lifetime that
+a failed schedule set on such a partition. A claim under way can wait for another partition as
 long as the other partition's node cannot be reached, and the rest of the schedule, other domains
 included, would wait for that node too. The claim ends in the same owner, which it reads anew at
 each step.
@@ -5930,9 +5936,9 @@ claimant's own node has stored the key.
   a replica lacks the key, the holder is told to keep its copy.
 - **A materialized relay's unit** waits for the revision of its rows that holds the claimed one. The
   rows that one save stored share this wait and its requests.
-- **A partition of the parametrizer** waits for the revision of its registry that names the key, but
-  never in place: a record can wait for the claim, and a backup needs the turn the claim holds. So
-  the partition looks once. If a replica lacks the registry, the partition goes on owing the forget.
+- **A partition of the parametrizer** checks once for the revision of its registry that names the
+  key. A record may be waiting for the claim, and a live backup or planned move may need the turn.
+  If a replica lacks the registry, the partition goes on owing the forget.
   Its maintenance waits for the replicas beside its ticks and asks as soon as they have the
   registry.
 
@@ -9783,7 +9789,7 @@ memory-ordering or delivery guarantee.
 
 ## State Table Reads
 
-[State Inspection](./state-inspection.md) describes the statements that read state and what they
+[State Tables](./state-inspection.md) describes the statements that read and change state and what they
 guarantee. This section owns how a node reads the state of a unit beside the work that changes it:
 page by page for `SHOW ... STATE`, and as counts for `DESCRIBE`.
 

@@ -498,7 +498,7 @@ the identity; public backup archives carry only its source UUID as display metad
 The boundary's symmetric operations serve storage encryption and the sealing of state inspection
 continuations. The node's local key provider, `nervix-storage-keys`, was their first consumer.
 [Storage Keys](storage-keys.md) owns the operator's key document, the replacement rules, the
-derivation input and the metadata authority, and [State Inspection](state-inspection.md#sealing)
+derivation input and the metadata authority, and [State Tables](state-inspection.md#sealing)
 owns the continuation's fixed input, associated data and layout; this section owns how the
 boundary's operations behave.
 
