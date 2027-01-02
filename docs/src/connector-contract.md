@@ -463,7 +463,9 @@ sees. These rules hold for it, and for a client that later obtains its credentia
   when it is dropped, and neither its type nor the request that carries it prints it.
 - **Each step is recorded once** through `EmitterHost::begin_sign_in`, which yields one
   [sign-in attempt](./metrics-and-observability.md#sign-in-attempts). Dropping the attempt unanswered
-  records it as transient.
+  records it as transient. The composition of an emitter whose client signs in creates the metric
+  children with `register_sign_in` before it leases the client. A request only records through them,
+  so one without them ends the process.
 
 The credential of the first step may only go to the identity service, and the credential of the
 second only to the store. The declaration therefore decides where such a client may connect:

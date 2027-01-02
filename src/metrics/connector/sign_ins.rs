@@ -104,17 +104,18 @@ pub(super) struct SignInMetrics {
 }
 
 impl SignInMetrics {
-    /// The children of every step and outcome, all at zero when this creates them.
+    /// Creates the children of every step and outcome at zero. Another start of the emitter finds
+    /// the ones it has.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "the starting emitter resolves its children; later requests find them"
+            reason = "a starting emitter whose client signs in resolves its children"
         )
     )]
-    fn steps(&self) -> &SignInSteps {
-        if let Some(steps) = self.steps.get() {
-            return steps;
+    fn create(&self) {
+        if self.steps.get().is_some() {
+            return;
         }
         let steps = SignInSteps {
             machine_identity: self.step(SignInStep::MachineIdentity),
@@ -122,10 +123,18 @@ impl SignInMetrics {
         };
         self.steps
             .set(steps)
-            .discarded("a concurrent caller kept its handles to the same children first");
+            .discarded("a concurrent start kept its handles to the same children first");
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(recurring, reason = "selects one of the retained steps")
+    )]
+    fn of(&self, step: SignInStep) -> &StepMetrics {
         self.steps
             .get()
-            .verified("this caller or a concurrent one set the children just above")
+            .assured("the host creates the children before it leases the client that signs in")
+            .of(step)
     }
 
     #[cfg_attr(
@@ -231,7 +240,7 @@ impl EmitterInteractionMetrics {
         )
     )]
     pub(crate) fn register_sign_in(&self) {
-        self.series.sign_ins.steps();
+        self.series.sign_ins.create();
     }
 
     #[cfg_attr(
@@ -247,7 +256,7 @@ impl EmitterInteractionMetrics {
         outcome: SignInOutcome,
         elapsed: Duration,
     ) {
-        let metrics = self.series.sign_ins.steps().of(step);
+        let metrics = self.series.sign_ins.of(step);
         metrics.counter(outcome).inc();
         metrics.duration.observe(elapsed.as_secs_f64());
     }
@@ -354,13 +363,16 @@ mod tests {
             Duration::from_secs(2),
         );
 
-        let steps = handle.series.sign_ins.steps();
-        assert_eq!(steps.machine_identity.succeeded.get(), 1);
-        assert_eq!(steps.machine_identity.transient.get(), 0);
-        assert_eq!(steps.machine_identity.duration.get_sample_sum(), 0.25);
-        assert_eq!(steps.service_account.misconfigured.get(), 1);
-        assert_eq!(steps.service_account.succeeded.get(), 0);
-        assert_eq!(steps.service_account.duration.get_sample_count(), 1);
-        assert_eq!(steps.service_account.duration.get_sample_sum(), 2.0);
+        let machine_identity = handle.series.sign_ins.of(SignInStep::MachineIdentity);
+        assert_eq!(machine_identity.succeeded.get(), 1);
+        assert_eq!(machine_identity.transient.get(), 0);
+        assert_eq!(machine_identity.duration.get_sample_sum(), 0.25);
+        // A later start of the emitter goes on with what it counted so far.
+        handle.register_sign_in();
+        let service_account = handle.series.sign_ins.of(SignInStep::ServiceAccount);
+        assert_eq!(service_account.misconfigured.get(), 1);
+        assert_eq!(service_account.succeeded.get(), 0);
+        assert_eq!(service_account.duration.get_sample_count(), 1);
+        assert_eq!(service_account.duration.get_sample_sum(), 2.0);
     }
 }
