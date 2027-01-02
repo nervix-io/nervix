@@ -17,9 +17,10 @@
 
 use std::time::Duration;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{SignInOutcome, SignInStep};
 use nervix_primitives::sync::blocking::OnceLock;
+use nervix_recovery::Discarded as _;
 use prometheus::{
     Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts, Registry,
 };
@@ -112,10 +113,19 @@ impl SignInMetrics {
         )
     )]
     fn steps(&self) -> &SignInSteps {
-        self.steps.get_or_init(|| SignInSteps {
+        if let Some(steps) = self.steps.get() {
+            return steps;
+        }
+        let steps = SignInSteps {
             machine_identity: self.step(SignInStep::MachineIdentity),
             service_account: self.step(SignInStep::ServiceAccount),
-        })
+        };
+        self.steps
+            .set(steps)
+            .discarded("a concurrent caller kept its handles to the same children first");
+        self.steps
+            .get()
+            .verified("this caller or a concurrent one set the children just above")
     }
 
     #[cfg_attr(
@@ -249,7 +259,6 @@ impl EmitterInteractionMetrics {
     nervix::layer(harness, reason = "tests the production sign-in metric owner")
 )]
 mod tests {
-    use meticulous::ResultExt as _;
     use nervix_models::{
         BigQueryEmitterEntity, ClusterNodeName, DomainName, EmitterEntityKind, EmitterName, Unit,
     };

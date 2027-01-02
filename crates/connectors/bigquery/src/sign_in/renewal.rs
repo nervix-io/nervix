@@ -175,13 +175,9 @@ impl TokenRenewal {
         match &*latest {
             Some(ExchangeEnding::Granted(token)) => {
                 // A token that came during the wait serves even when it is already due, because
-                // the next exchange would bring no better one.
-                let serves = if ended_meanwhile {
-                    refused != Some(token.mark.number)
-                } else {
-                    token.mark.is_usable(refused, actual_utc_now())
-                };
-                if serves {
+                // the next exchange would bring no better one. It is never the refused one, which
+                // this emitter had before it asked.
+                if ended_meanwhile || token.mark.is_usable(refused, actual_utc_now()) {
                     return Ok(token.clone());
                 }
             }

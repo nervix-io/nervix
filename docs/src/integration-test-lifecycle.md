@@ -3695,6 +3695,12 @@ returns the generated stream's name. The fixture retains that observation and se
 the requested `_default` resource. The repeated two-row append yields four rows. The second case
 sends the writer descriptor once across two requests and checks the exact stored rows by SQL.
 
+The emulator serves an append beside every other request. With its default database settings the two
+can each hold what the other waits for. An append is then refused, or the emulator answers nothing
+any more. The fixture therefore gives the database a name with `_txlock=immediate`, so that a
+transaction takes its turn when it begins. The contract writes to three tables while it looks them
+up and queries them, and requires every answer and every row.
+
 The contract records emulator-specific behavior. The pinned image reports an offset of two for
 each two-row append without a request offset and returns a null member inside a present empty record
 on the tested protobuf path. The SQL cases separately verify absent, empty and nonempty lists. A

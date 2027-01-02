@@ -18,7 +18,8 @@ docker compose -f "${chaos_dir}/compose.bigquery.yaml" --profile bigquery config
         .services["bigquery-emulator"] as $emulator_config |
         .services.bigquery as $proxy_config |
         ($emulator_config.image == $emulator and $proxy_config.image == $proxy)
-        and ($emulator_config.command == ["--project", "nervix-test"])
+        and ($emulator_config.command == ["--project", "nervix-test",
+            "--database", "/tmp/nervix-test.db?_txlock=immediate&unused="])
         and ($emulator_config.ports == null)
         and ($emulator_config.networks | keys == ["bigquery-private"])
         and ($proxy_config.networks | keys == ["bigquery-private", "chaos"])

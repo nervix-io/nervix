@@ -7,7 +7,13 @@ services:
   bigquery-emulator:
     image: ${CHAOS_BIGQUERY_EMULATOR_IMAGE:?load the BigQuery image pins first}
     profiles: [bigquery]
-    command: [--project, nervix-test]
+    # The database's name also makes an append and every other request take turns. Without that they
+    # can wait for each other for good, as the Rust fixture's DATABASE explains.
+    command:
+      - --project
+      - nervix-test
+      - --database
+      - /tmp/nervix-test.db?_txlock=immediate&unused=
     labels: *bigquery-labels
     networks:
       - bigquery-private

@@ -652,7 +652,7 @@ impl FrontState {
             return self.rest_refusal(Service::BigQuery, &refusal);
         }
         self.rest.relay_lookup(path).await.unwrap_or_else(|error| {
-            self.violation(format!("the local BigQuery service failed: {error}"));
+            self.violation(format!("the local BigQuery service failed: {error:?}"));
             empty(StatusCode::BAD_GATEWAY)
         })
     }

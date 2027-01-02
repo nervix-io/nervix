@@ -511,7 +511,8 @@ Packaged-image runs that need a BigQuery service can source `scripts/chaos/fixtu
 call `prepare_bigquery_fixture` with the run's artifact directory, and add
 `scripts/chaos/compose.bigquery.yaml` with the `bigquery` profile. The helper reads the same image
 pins as the [Rust test dependency](./integration-test-lifecycle.md#bigquery) and creates a disposable
-authority for the proxy. The proxy presents a certificate for `bigquery` and `127.0.0.1`. Nodes on
+authority for the proxy. The Compose file starts the emulator with the same database settings as
+that dependency. The proxy presents a certificate for `bigquery` and `127.0.0.1`. Nodes on
 the run network use `https://bigquery:9050` for REST and `https://bigquery:9060` for Storage Write.
 The authority also signs `google.pem`, a certificate for Google's own host names, with which a
 [bigquery-renewal](#bigquery-renewal) run answers nodes that sign in to BigQuery.

@@ -82,9 +82,9 @@ impl BigQueryTableEmitterPlan {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::task::Poll;
+    use std::pin::pin;
 
-    use futures::FutureExt as _;
+    use futures_util::FutureExt as _;
     use nervix_connector::HostServiceError;
     use nervix_models::{BatchMessageLimit, EmitterBatchPolicy};
     use nonzero_ext::nonzero;
@@ -187,8 +187,8 @@ mod tests {
             .assured("the host leased the second emitter the same places");
         let held = archive_places.client().acquire().await;
         {
-            let mut waiting = Box::pin(mirror_places.checkout(mirror_places.client().acquire()));
-            assert!(matches!(futures::poll!(waiting.as_mut()), Poll::Pending));
+            let mut waiting = pin!(mirror_places.checkout(mirror_places.client().acquire()));
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
             let wait = runtime
                 .pool_wait(&mirror.registry_key())
                 .assured("the emitter that finds no place free publishes its wait");

@@ -6,12 +6,14 @@
 
 use std::io;
 
+use futures_util::future::{try_join_all, try_join3};
 use googleapis_tonic_google_cloud_bigquery_storage_v1::google::cloud::bigquery::storage::v1::{
     AppendRowsRequest, ProtoRows, ProtoSchema,
     append_rows_request::{ProtoData, Rows},
     append_rows_response::Response,
 };
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_primitives::task::consume_budget;
 use nervix_test_environment::bigquery::{Fixture, PROJECT, REQUEST_TIMEOUT, RestClient, authorize};
 use prost::Message as _;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, Value as ProtoValue};
@@ -19,10 +21,11 @@ use prost_types::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
     field_descriptor_proto::{Label, Type},
 };
+use reqwest::Method;
 use serde_json::{Value, json};
 use tonic::Request;
 
-use super::rest::{create_table, query};
+use super::rest::{create_table, json_response, query};
 
 const MOMENT: i64 = 1_760_000_000_123_456;
 const DECIMAL: &str = "123456789012345678901.123456789";
@@ -152,7 +155,9 @@ pub fn append(
     }
 }
 
-async fn append_twice(fixture: &Fixture, requests: [AppendRowsRequest; 2]) -> io::Result<()> {
+/// Send appends of two rows each on one stream and wait until every one is confirmed.
+async fn append_all(fixture: &Fixture, requests: Vec<AppendRowsRequest>) -> io::Result<()> {
+    let count = requests.len();
     let mut client = fixture.writer().await?;
     let mut request = Request::new(futures_util::stream::iter(requests));
     request.set_timeout(REQUEST_TIMEOUT);
@@ -162,12 +167,13 @@ async fn append_twice(fixture: &Fixture, requests: [AppendRowsRequest; 2]) -> io
         .await
         .map_err(io::Error::other)?
         .into_inner();
-    for _ in 0..2 {
+    for _ in 0..count {
+        consume_budget().await;
         let frame = replies
             .message()
             .await
             .map_err(io::Error::other)?
-            .assured("the pinned emulator confirms both appends");
+            .assured("the pinned emulator confirms every append");
         assert!(frame.row_errors.is_empty());
         let Some(Response::AppendResult(result)) = frame.response else {
             return Err(io::Error::new(
@@ -240,8 +246,58 @@ pub async fn default_stream(
         } else {
             append(&name, None, encoded.clone())
         };
-        append_twice(fixture, [first, second]).await?;
+        append_all(fixture, vec![first, second]).await?;
         verify_rows(reader, dataset, table).await?;
     }
     Ok(())
+}
+
+/// Writers, lookups and queries that reach the service at the same time all get their answer.
+pub async fn work_at_the_same_time(
+    fixture: &Fixture,
+    setup: &RestClient,
+    reader: &RestClient,
+    dataset: &str,
+) -> io::Result<()> {
+    const TABLES: [&str; 3] = ["busy_first", "busy_second", "busy_third"];
+    const ROUNDS: usize = 5;
+
+    let schema = descriptor();
+    let encoded = rows(&schema);
+    let mut writers = Vec::new();
+    for table in TABLES {
+        consume_budget().await;
+        create_table(setup, dataset, table, columns()).await?;
+        let stream = fixture.prepare_default_stream(dataset, table).await?;
+        let request = append(&stream.name, Some(schema.clone()), encoded.clone());
+        writers.push(append_all(fixture, vec![request; ROUNDS]));
+    }
+    let lookups = async {
+        for table in TABLES.repeat(ROUNDS) {
+            consume_budget().await;
+            let path = ["datasets", dataset, "tables", table];
+            json_response(reader.request(Method::GET, &path)).await?;
+        }
+        Ok(())
+    };
+    let queries = async {
+        for table in TABLES.repeat(ROUNDS) {
+            consume_budget().await;
+            count_rows(reader, dataset, table).await?;
+        }
+        Ok(())
+    };
+    try_join3(try_join_all(writers), lookups, queries).await?;
+    for table in TABLES {
+        consume_budget().await;
+        let stored = count_rows(reader, dataset, table).await?;
+        assert_eq!(stored, json!((2 * ROUNDS).to_string()), "{table}");
+    }
+    Ok(())
+}
+
+async fn count_rows(reader: &RestClient, dataset: &str, table: &str) -> io::Result<Value> {
+    let sql = format!("SELECT COUNT(*) FROM `{PROJECT}.{dataset}.{table}`");
+    let reply = query(reader, &sql).await?;
+    Ok(reply["rows"][0]["f"][0]["v"].clone())
 }

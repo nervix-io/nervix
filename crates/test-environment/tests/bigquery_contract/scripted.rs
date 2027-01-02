@@ -224,10 +224,73 @@ impl RestExamples {
                 RestBody::Empty => {
                     assert!(response.bytes().await.map_err(io::Error::other)?.is_empty())
                 }
+                RestBody::EndsConnection(_) => panic!("every example is answered"),
             }
         }
         Ok(())
     }
+}
+
+/// A step can end a connection instead of answering its request. The client finds the text of that
+/// ending in its error, and its next request opens another connection and gets the next answer.
+#[nervix_primitives::test]
+async fn bigquery_rest_peer_ends_a_connection_with_its_text() {
+    let mut environment =
+        DependencyEnvironment::new("bigquery-ended-connection", ContainerMode::Ephemeral);
+    let result = ended_connection(&mut environment).await;
+    let shutdown = environment.shutdown().await;
+    result.assured("the scripted ending and the answer after it must agree");
+    shutdown.assured("the scripted REST environment cleans up");
+}
+
+async fn ended_connection(environment: &mut DependencyEnvironment) -> io::Result<()> {
+    const TEXT: &str = "too many readings";
+    let answer = || {
+        RestExamples::reply(
+            Method::GET,
+            "/tables/readings",
+            Some(SYNTHETIC_AUTHORIZATION),
+            StatusCode::OK,
+            json!({"id": "readings"}),
+        )
+    };
+    let steps = vec![
+        RestStep {
+            response: RestBody::EndsConnection(TEXT),
+            ..answer()
+        },
+        answer(),
+    ];
+    let peer = environment.start_bigquery_peer(steps, Vec::new()).await?;
+    let client = Client::builder()
+        .no_proxy()
+        .tls_certs_only([
+            reqwest::Certificate::from_pem(peer.authority()).map_err(io::Error::other)?
+        ])
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(io::Error::other)?;
+    let table = peer
+        .origin()
+        .join("/tables/readings")
+        .map_err(io::Error::other)?;
+    let request = || {
+        client
+            .get(table.clone())
+            .header(reqwest::header::AUTHORIZATION, SYNTHETIC_AUTHORIZATION)
+            .send()
+    };
+    let ended = request()
+        .await
+        .expect_err("the peer ends the connection instead of answering");
+    assert!(format!("{ended:?}").contains(TEXT), "{ended:?}");
+    let answered = request().await.map_err(io::Error::other)?;
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert_eq!(
+        answered.json::<Value>().await.map_err(io::Error::other)?,
+        json!({"id": "readings"})
+    );
+    peer.close().await
 }
 
 #[nervix_primitives::test]

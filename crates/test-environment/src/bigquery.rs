@@ -56,6 +56,12 @@ const CONFIGURATION_FILES: &[&[u8]] = &[
     IMAGE_PINS.as_bytes(),
     NGINX_CONFIG,
 ];
+/// The emulator's database file, and how its transactions take turns. The emulator serves an append
+/// beside its other requests, and by default the two can each hold what the other waits for, after
+/// which nothing gets an answer again. With `_txlock` a transaction takes its turn when it begins.
+/// The emulator adds a shared cache to this name, which brings that wait back, so the last
+/// parameter swallows the addition.
+const DATABASE: &str = "/tmp/nervix-test.db?_txlock=immediate&unused=";
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -119,7 +125,7 @@ impl DependencyEnvironment {
                     pins.emulator
                         .request()
                         .with_network((network.as_str(), [EMULATOR_ROLE]))
-                        .with_cmd(["--project", PROJECT])
+                        .with_cmd(["--project", PROJECT, "--database", DATABASE])
                         .with_startup_timeout(STARTUP_TIMEOUT)
                 },
             )
