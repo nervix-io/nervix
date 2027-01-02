@@ -186,7 +186,7 @@ fn literal_equalities(condition: &Expression) -> impl Iterator<Item = LiteralEqu
     collect_conjuncts(condition, &mut conjuncts);
     conjuncts.into_iter().filter_map(|conjunct| {
         let Expression::Binary {
-            operator: BinaryOperator::Equal | BinaryOperator::IsNotDistinctFrom,
+            operator: BinaryOperator::Equal,
             left,
             right,
         } = conjunct

@@ -68,8 +68,8 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               urgent = input.priority IN (CAST::< I32 >(1), -CAST::< I32 >(1), CAST::< I32 >(2)),
               within_limits = input.weight BETWEEN input.low AND input.high,
               outside_band = input.weight NOT BETWEEN 10.0 AND 20.0,
-              same_region = input.region IS NOT DISTINCT FROM input.home_region,
-              moved = input.region IS DISTINCT FROM input.home_region,
+              same_region = input.region = input.home_region,
+              moved = input.region != input.home_region,
               zero_or_half = PARSE::< F64 >(input.reading) IN (0.0, 1.5),
               catalogued = input.code IN (
                 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009,
@@ -142,7 +142,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           WHERE input.weight BETWEEN 1.0 AND 50.0
           FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION routed_parcels_subscription TO routed_parcels
-        WHERE input.carrier IS DISTINCT FROM input.preferred
+        WHERE input.carrier != input.preferred
           AND input.status IN (
             'open', 'held', 'queued', 'sorted', 'loaded', 'staged', 'scanned', 'weighed',
             'labelled', 'sealed', 'cleared', 'boarded', 'departed', 'arrived', 'transferred',
@@ -539,14 +539,14 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               amount = input.weight
           FLUSH IMMEDIATE;
       """
-    And these Plexus commands fail with "binary operator IsDistinctFrom requires matching operand types, found Utf8 and Int64"
+    And these Plexus commands fail with "binary operator NotEq requires matching operand types, found Utf8 and Int64"
       """
       CREATE JUNCTION mismatched_distinct
         FROM samples
         UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
-              flag = input.region IS DISTINCT FROM 1,
+              flag = input.region != 1,
               amount = input.weight
           FLUSH IMMEDIATE;
       """

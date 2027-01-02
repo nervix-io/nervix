@@ -1620,10 +1620,6 @@ pub enum BinaryOp {
     LtEq,
     And,
     Or,
-    /// `IS DISTINCT FROM`: never null, and true unless both operands are null or both are equal.
-    IsDistinctFrom,
-    /// `IS NOT DISTINCT FROM`: never null, and true when both operands are null or both are equal.
-    IsNotDistinctFrom,
 }
 
 pub(crate) fn spanned<T>(inner: T, span: Span) -> SpannedNode<T> {

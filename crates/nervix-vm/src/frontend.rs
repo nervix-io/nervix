@@ -1733,8 +1733,6 @@ pub(crate) fn lower_result(
                 ModelBinaryOperator::LessThanOrEqual => BinaryOp::LtEq,
                 ModelBinaryOperator::And => BinaryOp::And,
                 ModelBinaryOperator::Or => BinaryOp::Or,
-                ModelBinaryOperator::IsDistinctFrom => BinaryOp::IsDistinctFrom,
-                ModelBinaryOperator::IsNotDistinctFrom => BinaryOp::IsNotDistinctFrom,
             },
             left: Box::new(lower_expression_with_span(left, scope_policy, span)?),
             right: Box::new(lower_expression_with_span(right, scope_policy, span)?),

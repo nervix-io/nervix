@@ -204,9 +204,9 @@ fn decimals_of_any_digits_compare_by_their_numbers() {
     let compiled = compile(
         "SET equal = input.price = input.wide, unequal = input.price != input.coarse, greater = \
          input.price > input.coarse, at_most = input.wide <= input.price, differs = input.price \
-         IS DISTINCT FROM input.wide, same = input.price IS NOT DISTINCT FROM input.other, within \
-         = input.price BETWEEN input.coarse AND input.wide, below = input.coarse < input.wide, \
-         none = input.price IN (), only_null = input.price IN (NULL)",
+         != input.wide, same = input.price = input.other, within = input.price BETWEEN \
+         input.coarse AND input.wide, below = input.coarse < input.wide, none = input.price IN \
+         (), only_null = input.price IN (NULL)",
         &input,
         vec![
             field("equal", DataType::Boolean),
@@ -435,7 +435,7 @@ fn an_operator_refuses_a_decimal_beside_another_kind_of_number() {
     for source in [
         "SET result = input.price > input.amount",
         "SET result = input.count = input.price",
-        "SET result = input.wide IS DISTINCT FROM input.count",
+        "SET result = input.wide != input.count",
     ] {
         let message = refusal(source, DataType::Boolean);
         assert!(

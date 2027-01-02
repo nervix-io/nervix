@@ -833,10 +833,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     Documents](../../../docs/src/filter-map-functions.md#json-documents) for the reads and [Result
     Types Of Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals) for the types
     a total can return;
-  - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
+  - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
-    `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
-    ordinary name;
+    `input.end` and `udf::case(...)` need none; `is`, `distinct`, and statement keywords such as
+    `from`, `to`, `on`, or `by` are ordinary names;
   - `AND`, `OR`, and `coalesce` evaluate every operand, so only an `IF` or `CASE` arm shields an
     operand that can fail, such as a division by a field that can be zero;
   - an optional result (`TRY_CAST`, `TRY_PARSE`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`,

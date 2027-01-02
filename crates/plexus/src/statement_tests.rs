@@ -1882,10 +1882,10 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 UNPARAMETRIZED
                 TO routed
                     SET within = input.weight BETWEEN 1.0 AND 50.0,
-                        moved = input.carrier IS DISTINCT FROM input.preferred,
+                        moved = input.carrier != input.preferred,
                         capped = clamp(greatest(input.weight, 0.0), 1.0, least(input.limit, 50.0))
                     WHERE input.weight NOT BETWEEN 60.0 AND 70.0
-                        AND input.carrier IS NOT DISTINCT FROM 'dhl'
+                        AND input.carrier = 'dhl'
                     FLUSH IMMEDIATE;
         "#,
         None,
@@ -1893,9 +1893,9 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
             "input.status NOT IN ('void', 'test')",
             "input.id IN () OR lower(input.id) IN ('a', 'b')",
             "within = input.weight BETWEEN 1.0 AND 50.0",
-            "moved = input.carrier IS DISTINCT FROM input.preferred",
+            "moved = input.carrier != input.preferred",
             "capped = clamp(greatest(input.weight, 0.0), 1.0, least(input.limit, 50.0))",
-            "input.weight NOT BETWEEN 60.0 AND 70.0 AND input.carrier IS NOT DISTINCT FROM 'dhl'",
+            "input.weight NOT BETWEEN 60.0 AND 70.0 AND input.carrier = 'dhl'",
         ]
     )]
 #[case::correlator_input_collection(

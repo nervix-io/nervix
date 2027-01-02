@@ -184,7 +184,7 @@ in total`.
 - **Reading one.** Text, the CLI, the web console, `SHOW … STATE` and the JSON text of a row show
   a decimal in its canonical form: every digit of its scale written, no exponent, a leading `-`
   below zero and no negative zero, so `DECIMAL<10, 2>` values read `19.90`, `-0.05` and `0.00`.
-- **Comparing.** `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN` and `IN`
+- **Comparing.** `=`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN`
   compare decimals of any digits by their numbers, so `19.9` of a `DECIMAL<10, 1>` equals `19.90`
   of a `DECIMAL<40, 4>`, across both storage widths. `CASE`, `IF`, `coalesce`, `nullif`,
   `greatest`, `least` and `clamp` take one exact decimal type. A decimal and a number of another

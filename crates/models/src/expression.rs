@@ -633,12 +633,6 @@ pub enum BinaryOperator {
     LessThanOrEqual,
     And,
     Or,
-    /// `IS DISTINCT FROM`: inequality under which two nulls are equal and a null differs from
-    /// every value.
-    IsDistinctFrom,
-    /// `IS NOT DISTINCT FROM`: equality under which two nulls are equal and a null differs from
-    /// every value.
-    IsNotDistinctFrom,
 }
 
 /// Whether a membership test holds when the operand is an element of its set, `IN`, or when it is

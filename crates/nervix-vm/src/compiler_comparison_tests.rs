@@ -88,9 +88,9 @@ fn every_test_is_boolean_and_every_extremum_keeps_its_operand_type() {
         ),
         ("input.weight BETWEEN 1.0 AND 2.0", DataType::Boolean),
         ("input.status NOT BETWEEN 'a' AND 'm'", DataType::Boolean),
-        ("input.region IS DISTINCT FROM 'eu'", DataType::Boolean),
-        ("input.active IS NOT DISTINCT FROM FALSE", DataType::Boolean),
-        ("input.raw IS DISTINCT FROM input.raw", DataType::Boolean),
+        ("input.region != 'eu'", DataType::Boolean),
+        ("input.active = FALSE", DataType::Boolean),
+        ("input.raw != input.raw", DataType::Boolean),
         (
             "greatest(input.weight, 1.5, input.optional_weight)",
             DataType::Float64,
@@ -121,14 +121,8 @@ fn nullability_follows_each_test_and_extremum() {
         ("input.weight BETWEEN 1.0 AND 2.0", DataType::Boolean),
         ("input.region = NULL", DataType::Boolean),
         ("NULL != input.region", DataType::Boolean),
-        (
-            "input.region IS DISTINCT FROM input.region",
-            DataType::Boolean,
-        ),
-        (
-            "input.optional_weight IS NOT DISTINCT FROM 1.0",
-            DataType::Boolean,
-        ),
+        ("input.region != input.region", DataType::Boolean),
+        ("input.optional_weight = 1.0", DataType::Boolean),
         // One required argument makes an extremum required, since null arguments are skipped.
         (
             "greatest(input.optional_weight, input.weight)",
@@ -222,14 +216,14 @@ fn operands_outside_each_signature_are_rejected_when_the_program_is_compiled() {
              Int64 and Int64",
         ),
         (
-            "input.region IS DISTINCT FROM 1",
+            "input.region != 1",
             "type_mismatch",
-            "binary operator IsDistinctFrom requires matching operand types, found Utf8 and Int64",
+            "binary operator NotEq requires matching operand types, found Utf8 and Int64",
         ),
         (
-            "input.tags IS NOT DISTINCT FROM input.tags",
+            "input.tags = input.tags",
             "unsupported_binary",
-            "operator IsNotDistinctFrom is not valid for List",
+            "operator Eq is not valid for List",
         ),
         (
             "CASE input.tags WHEN NULL THEN TRUE ELSE FALSE END",
@@ -298,7 +292,7 @@ fn every_test_and_extremum_keeps_the_sensitivity_of_its_operands() {
             "input.weight BETWEEN input.secret AND 2.0",
             DataType::Boolean,
         ),
-        ("input.secret IS DISTINCT FROM 1.0", DataType::Boolean),
+        ("input.secret != 1.0", DataType::Boolean),
         ("greatest(input.weight, input.secret)", DataType::Float64),
         ("least(input.secret)", DataType::Float64),
         ("clamp(input.weight, 0.0, input.secret)", DataType::Float64),

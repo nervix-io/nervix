@@ -47,7 +47,7 @@ Feature: Decimal values
               cheaper = input.price < input.notional,
               same = input.price = input.notional,
               within = input.price BETWEEN input.floor AND input.notional,
-              differs = input.floor IS DISTINCT FROM input.price,
+              differs = input.floor != input.price,
               higher = greatest(input.price, coalesce(input.floor, input.price)),
               fallback = coalesce(input.floor, input.price),
               chosen = IF input.price > input.notional THEN input.notional ELSE NULL END,

@@ -33,7 +33,7 @@ const FUNCTIONS: [&str; 22] = [
     "log",
 ];
 
-const BINARY_OPERATORS: [BinaryOperator; 15] = [
+const BINARY_OPERATORS: [BinaryOperator; 13] = [
     BinaryOperator::Add,
     BinaryOperator::Subtract,
     BinaryOperator::Multiply,
@@ -47,8 +47,6 @@ const BINARY_OPERATORS: [BinaryOperator; 15] = [
     BinaryOperator::LessThanOrEqual,
     BinaryOperator::And,
     BinaryOperator::Or,
-    BinaryOperator::IsDistinctFrom,
-    BinaryOperator::IsNotDistinctFrom,
 ];
 
 /// Every form of [`Expression`], so a coverage check can ask the generator for each one.

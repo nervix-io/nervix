@@ -344,7 +344,7 @@ mod tests {
         for source in [
             "CREATE JUNCTION j FROM trips WHERE end > 0 UNPARAMETRIZED TO routed INHERIT ALL \
              FLUSH IMMEDIATE;",
-            "CREATE JUNCTION j FROM trips UNPARAMETRIZED TO routed SET from = input.from FLUSH \
+            "CREATE JUNCTION j FROM trips UNPARAMETRIZED TO routed SET in = input.in FLUSH \
              IMMEDIATE;",
             "CREATE JUNCTION j FROM trips UNPARAMETRIZED TO routed INHERIT all, to FLUSH \
              IMMEDIATE;",
@@ -354,6 +354,41 @@ mod tests {
                 "{source} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn is_distinct_and_from_name_bare_fields_in_a_junction_and_alter() {
+        let create = "CREATE JUNCTION j FROM trips UNPARAMETRIZED TO routed INHERIT is, distinct, \
+                      from SET is = input.code = NULL, distinct = input.code != input.expected, \
+                      from = input.code WHERE is OR distinct FLUSH IMMEDIATE;";
+        let parsed = parse_create_junction(create).expect("bare is/distinct/from must parse");
+        let rendered = nervix_models::Model::<u64>::Junction(parsed.body.clone())
+            .to_canonical_plexus()
+            .expect("canonical junction must render");
+        assert!(
+            rendered.contains("INHERIT is, distinct, from"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("is = input.code = NULL"), "{rendered}");
+        assert!(
+            rendered.contains("distinct = input.code != input.expected"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("from = input.code"), "{rendered}");
+        assert!(!rendered.contains("`is`"), "{rendered}");
+        assert!(!rendered.contains("`distinct`"), "{rendered}");
+        assert!(!rendered.contains("`from`"), "{rendered}");
+        assert_eq!(
+            parse_create_junction(&rendered).expect("canonical junction must reparse"),
+            parsed
+        );
+
+        let alter = "ALTER JUNCTION j REPLACE ROUTE TO routed SET is = input.code = NULL, \
+                     distinct = input.code != input.expected, from = input.code FLUSH IMMEDIATE;";
+        assert!(
+            crate::client_statement::parse_client_statement(alter).is_ok(),
+            "ALTER with bare is/distinct/from must parse"
+        );
     }
 
     #[test]

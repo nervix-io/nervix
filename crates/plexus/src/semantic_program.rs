@@ -434,15 +434,6 @@ fn operator_ladder<'src>(
         tok(Token::LtEq).to(BinaryOperator::LessThanOrEqual),
         tok(Token::Gt).to(BinaryOperator::GreaterThan),
         tok(Token::Lt).to(BinaryOperator::LessThan),
-        kw_phrase([Identifier::Is, Identifier::Distinct, Identifier::From])
-            .to(BinaryOperator::IsDistinctFrom),
-        kw_phrase([
-            Identifier::Is,
-            Identifier::Not,
-            Identifier::Distinct,
-            Identifier::From,
-        ])
-        .to(BinaryOperator::IsNotDistinctFrom),
     ));
     let membership_operator = choice((
         kw(Identifier::In).to(MembershipOperator::In),
@@ -1476,36 +1467,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_null_safe_equality_as_a_comparison() {
-        assert_eq!(
-            parse_expression(
-                "input.region IS DISTINCT FROM input.home OR input.region is not distinct from \
-                 'eu'"
-            )
-            .expect("distinctness must parse"),
-            binary(
-                BinaryOperator::Or,
-                binary(
-                    BinaryOperator::IsDistinctFrom,
-                    field("region"),
-                    field("home"),
-                ),
-                binary(
-                    BinaryOperator::IsNotDistinctFrom,
-                    field("region"),
-                    string("eu"),
-                ),
-            )
-        );
-    }
-
-    #[test]
     fn comparisons_fold_left_across_every_comparison_form() {
         assert_eq!(
-            parse_expression("input.a = input.b IN (TRUE) IS DISTINCT FROM FALSE")
+            parse_expression("input.a = input.b IN (TRUE) != FALSE")
                 .expect("chained comparisons must parse"),
             binary(
-                BinaryOperator::IsDistinctFrom,
+                BinaryOperator::NotEqual,
                 Expression::Membership {
                     operator: MembershipOperator::In,
                     operand: Box::new(binary(BinaryOperator::Equal, field("a"), field("b"))),
@@ -1519,10 +1486,6 @@ mod tests {
     #[test]
     fn rejects_incomplete_comparison_phrases() {
         for source in [
-            "input.region IS DISTINCT input.home",
-            "input.region IS NOT input.home",
-            "input.region IS NULL",
-            "input.region DISTINCT FROM input.home",
             "input.region NOT 'eu'",
             "input.region NOT",
             "input.code IN 1",
@@ -1539,7 +1502,7 @@ mod tests {
 
     #[test]
     fn comparison_keywords_name_fields_only_after_a_scope_or_between_backticks() {
-        for keyword in ["in", "between", "is", "distinct", "from"] {
+        for keyword in ["in", "between"] {
             assert_eq!(
                 parsed(&format!("input.{keyword} = 1")),
                 binary(BinaryOperator::Equal, field(keyword), integer(1)),
@@ -1553,6 +1516,18 @@ mod tests {
                 parsed(&format!("`{keyword}` = 1")),
                 binary(BinaryOperator::Equal, bare_field(keyword), integer(1)),
                 "`{keyword}` names a bare field"
+            );
+        }
+        for name in ["is", "distinct", "from"] {
+            assert_eq!(
+                parsed(&format!("{name} = 1")),
+                binary(BinaryOperator::Equal, bare_field(name), integer(1)),
+                "{name} names a bare field"
+            );
+            assert_eq!(
+                parsed(&format!("input.{name} = 1")),
+                binary(BinaryOperator::Equal, field(name), integer(1)),
+                "input.{name} names a scoped field"
             );
         }
         assert!(parse_expression("input.inbound IN (input.from_unix)").is_ok());
@@ -2058,7 +2033,7 @@ mod tests {
             "TRY_CAST::<ARRAY<F64, 64, 2>>(input.matrix)",
             "CAST::<VEC<ARRAY<U8, 2>>>(TRY_CAST::<VEC<VEC<I32>>>(input.matrix))",
             "CAST::<STRING>(nth(CAST::<ARRAY<DATETIME, 2>>(input.pair), 0))",
-            "CAST::<VEC<I64>>(input.left) IS NOT DISTINCT FROM CAST::<VEC<I64>>(input.right)",
+            "CAST::<VEC<I64>>(input.left) = CAST::<VEC<I64>>(input.right)",
             "CASE WHEN input.flag THEN CAST::<ARRAY<BYTES, 1>>(input.raw) END",
         ] {
             let expression = parsed(source);
@@ -2185,13 +2160,11 @@ mod tests {
     #[test]
     fn keywords_of_expression_forms_read_alike_at_every_entry_point() {
         assert_eq!(
-            read_at_every_entry_point(
-                "input.a is not distinct from 1 OR input.b IS DISTINCT FROM 2"
-            ),
+            read_at_every_entry_point("input.a = 1 OR input.b != 2"),
             Some(binary(
                 BinaryOperator::Or,
-                binary(BinaryOperator::IsNotDistinctFrom, field("a"), integer(1)),
-                binary(BinaryOperator::IsDistinctFrom, field("b"), integer(2)),
+                binary(BinaryOperator::Equal, field("a"), integer(1)),
+                binary(BinaryOperator::NotEqual, field("b"), integer(2)),
             ))
         );
         for predicate in [
@@ -2201,8 +2174,10 @@ mod tests {
             "if input.flag then 1 else 2 end > 0",
             "TRY_PARSE::<I64>(input.raw) IN (1, 2) AND input.c NOT IN ()",
             "JSON_EXISTS(input.doc, '$.a') AND json_value::<i64>(input.doc, '$.n') > \
-             Try_Json_Value::<VEC<I64>>(input.doc, '$.m') IS NOT DISTINCT FROM NULL",
+             Try_Json_Value::<VEC<I64>>(input.doc, '$.m') = NULL",
             "udf::mask(input.a) = input.b",
+            "is = input.code = NULL AND distinct != from",
+            "is(input.a) = distinct(from)",
         ] {
             assert!(
                 read_at_every_entry_point(predicate).is_some(),
@@ -2280,9 +2255,6 @@ mod tests {
             "end",
             "in",
             "between",
-            "is",
-            "distinct",
-            "from",
             "udf",
         ];
         for keyword in reserved {

@@ -361,7 +361,7 @@ Operators bind in this order, tightest first:
 | 2 | Unary `-` and `NOT` | Repeat, the innermost applying first. `- -x` is `-(-x)`. |
 | 3 | `*`, `/`, `%` | From the left |
 | 4 | `+`, `-` | From the left |
-| 5 | `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `[NOT] IN (...)`, `[NOT] BETWEEN ... AND ...` | From the left |
+| 5 | `=`, `!=`, `<`, `<=`, `>`, `>=`, `[NOT] IN (...)`, `[NOT] BETWEEN ... AND ...` | From the left |
 | 6 | `AND` | From the left |
 | 7 | `OR` | From the left |
 
@@ -378,15 +378,17 @@ arguments of a call, the elements of an `IN` set, and the elements of `[...]`.
 
 These words are reserved in expressions: `WHERE`, `SET`, `INHERIT`, `ALL`, `EXCEPT`, `LEAK`,
 `SENSITIVE`, `INVOKE`, `CAST`, `TRY_CAST`, `PARSE`, `TRY_PARSE`, `JSON_VALUE`, `TRY_JSON_VALUE`, `JSON_EXISTS`, `AND`, `OR`,
-`NOT`, `TRUE`, `FALSE`, `NULL`, `IF`, `CASE`, `WHEN`, `THEN`, `ELSE`, `END`, `IN`, `BETWEEN`, `IS`,
-`DISTINCT`, `FROM`, and `UDF`. Wherever a keyword could stand, a reserved word reads as that
+`NOT`, `TRUE`, `FALSE`, `NULL`, `IF`, `CASE`, `WHEN`, `THEN`, `ELSE`, `END`, `IN`, `BETWEEN`, and
+`UDF`. Wherever a keyword could stand, a reserved word reads as that
 keyword, so a bare field, a call, or a `SET`, `DEFAULT` or `INHERIT` field named with one is written
 between backticks: `` SET `end` = input.end ``. After a field scope such as `input.` and after
-`udf::`, no keyword can stand, so the name is written as it is: `input.end`, `left.from` and
+`udf::`, no keyword can stand, so the name is written as it is: `input.end`, `left.in` and
 `udf::case(input.value)` read without backticks.
 
-Every other word, including a statement keyword such as `to`, `on`, `by`, or `max`, is an ordinary
-name wherever an expression writes one: `SET to = input.to` writes a field named `to`.
+Every other word, including `is`, `distinct`, and statement keywords such as `from`, `to`, `on`,
+`by`, or `max`, is an ordinary name wherever an expression writes one: `SET is = input.code = NULL,
+distinct = input.code != input.expected, from = input.code` writes fields named `is`, `distinct`,
+and `from`.
 
 Inside an expression, a name between backticks may hold any character a name may, such as `-`, `~`,
 `.`, or a leading digit, which a bare word cannot: `` input.`user-id` ``. Canonical Plexus, as
@@ -504,7 +506,6 @@ declared types must have the same exact type. A bare `NULL` can appear on either
 | `42` and `42` | `TRUE` | `FALSE` |
 | `42` and `7` | `FALSE` | `TRUE` |
 
-`IS NOT DISTINCT FROM` and `IS DISTINCT FROM` give the same answers as `=` and `!=`, respectively.
 A simple `CASE`, `IN`, `NOT IN`, `nullif(a, b)`, and constructed processor keys (deduplicator,
 reorderer, and correlator keys) all use this same equality rule. Use the
 [array and vector functions](#array-and-vector-functions) to compare elements of `ARRAY` and `VEC`
@@ -545,7 +546,7 @@ The ordering comparisons `<`, `<=`, `>`, and `>=` accept two numeric, `STRING`, 
 duration orders before a longer one. An ordering comparison with a null operand returns null.
 
 Decimals are the one exception to the exact-type rule of comparisons: `=`, `!=`, `<`, `<=`, `>`,
-`>=` and `IS [NOT] DISTINCT FROM` compare two decimals of any digits by their numbers, exactly, so
+and `>=` compare two decimals of any digits by their numbers, exactly, so
 `19.9` of a `DECIMAL<10, 1>` equals `19.90` of a `DECIMAL<40, 4>`. Both operands must be
 decimals. When the comparison contains a written integer or float, the diagnostic suggests
 reading its original digits with `PARSE::<DECIMAL<p, s>>('…')`.
@@ -557,7 +558,7 @@ See [Decimals](schemas-and-codecs.md#decimals).
   NaN, so `=` is false, `!=` is true, and every ordering comparison with NaN is false.
   `0.0` and `-0.0` are equal.
 
-`IN`, `BETWEEN`, and `IS [NOT] DISTINCT FROM` bind like the comparison operators and group from the
+`IN` and `BETWEEN` bind like the comparison operators and group from the
 left with them, so `a = b IN (TRUE)` tests whether `a = b` is in the set. Unary `NOT` binds more
 tightly than any comparison, so `NOT x IN (1, 2)` negates `x` before testing it; write
 `x NOT IN (1, 2)` or `NOT (x IN (1, 2))` instead. See [Operator Precedence](#operator-precedence).
@@ -2738,7 +2739,7 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `duration_floor`, `duration_ceil`, `duration_round` | `I64` | [Durations As Whole Units](#durations-as-whole-units) |
 | `to_duration` | `DURATION` | [Durations As Whole Units](#durations-as-whole-units) |
 | `AND`, `OR`, `NOT` | `BOOL` | [Logical Operators](#logical-operators) |
-| `=`, `!=`, `IS [NOT] DISTINCT FROM` | required `BOOL` | [Comparison And Equality](#comparison-and-equality) |
+| `=`, `!=` | required `BOOL` | [Comparison And Equality](#comparison-and-equality) |
 | `<`, `<=`, `>`, `>=` | `BOOL` | [Comparison And Equality](#comparison-and-equality) |
 | `[NOT] IN (...)` | `BOOL` | [Sets](#sets) |
 | `[NOT] BETWEEN ... AND ...` | `BOOL` | [Ranges](#ranges) |
