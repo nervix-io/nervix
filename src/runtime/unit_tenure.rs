@@ -78,7 +78,7 @@ impl UnitTenure {
     pub(in crate::runtime) fn ends_and_update(unit: &mut watch::Receiver<Self>) -> bool {
         match *unit.borrow_and_update() {
             Self::Stays => false,
-            Self::Leaves | Self::LeavesStateBehind => true,
+            Self::Leaves | Self::LeavesWaitingInput | Self::LeavesStateBehind => true,
         }
     }
 
