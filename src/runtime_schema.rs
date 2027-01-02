@@ -69,9 +69,10 @@ use nervix_duration_interchange::{Form as DurationForm, Iso8601, WireValue, Writ
 use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError, JaqStreamingFormat};
 use nervix_models::{
     AvroType, CborType, CodecEncodingRule, CodecJaqTransformations, CodecName, CreateCodec,
-    DecimalType, DecimalValue, DecimalWidth, DurationValue, JsonType, ModelName, ParseAsType,
-    PayloadSizeLimit, RemoteDecimal, RemoteRuntimeElementValue, RemoteRuntimeRecordMetadata,
-    RemoteRuntimeValue, ResolvedCodecWireFormat, Timestamp, WireSchemaStrictness, i256,
+    DecimalType, DecimalValue, DecimalWidth, DurationValue, FixedPointBounds, FixedPointScale,
+    FixedPointWriteRefusal, JsonType, ModelName, ParseAsType, PayloadSizeLimit, RemoteDecimal,
+    RemoteRuntimeElementValue, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
+    ResolvedCodecWireFormat, Timestamp, WireSchemaStrictness, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_wasm::{WasmProcessorField, WasmProcessorSchema, WasmProcessorType};
@@ -109,6 +110,8 @@ mod duration;
 #[cfg(test)]
 mod duration_codec_properties;
 mod exact_json;
+#[cfg(test)]
+mod fixed_point_codec_properties;
 #[cfg(test)]
 pub(crate) mod generated_batches;
 mod held_claims;
@@ -360,6 +363,9 @@ struct CompiledJsonWireField<T> {
     optional: bool,
     /// The form a `DURATION` field, or each element of a list of them, takes in this wire type.
     duration: Option<DurationForm>,
+    /// Fixed-point wire scale for a `DECIMAL` field (or each element of a list of them) carried as
+    /// JSON integers.
+    fixed_point: Option<FixedPointScale>,
 }
 
 #[derive(Debug, Clone)]
@@ -369,6 +375,9 @@ struct CompiledAvroWireField {
     position: usize,
     /// The form a `DURATION` field, or each element of a list of them, takes in this wire type.
     duration: Option<DurationForm>,
+    /// Fixed-point wire scale for a `DECIMAL` field (or each element of a list of them) carried as
+    /// Avro `int` or `long`.
+    fixed_point: Option<FixedPointScale>,
 }
 
 /// One relay payload: an Arrow batch and nothing beside it.
@@ -832,6 +841,10 @@ pub(crate) enum FieldEncodeError {
     /// schemaful codec.
     #[error("the DURATION field has no encoding rule")]
     DurationRuleMissing,
+    /// The decimal cannot be written as an exact fixed-point integer; the conversion's refusal
+    /// lies beneath.
+    #[error("the DECIMAL does not fit its FIXED POINT rule")]
+    FixedPointWrite,
 }
 
 impl CompiledSchema {
@@ -2447,6 +2460,7 @@ impl RuntimeRecordBatchBuilder {
         &mut self,
         value: &ciborium::value::Value,
         duration: Option<DurationForm>,
+        fixed_point: Option<FixedPointScale>,
     ) -> error_stack::Result<(), RuntimeSchemaError> {
         let index = self.next_field_index()?;
         let field = &self.fields[index];
@@ -2458,6 +2472,7 @@ impl RuntimeRecordBatchBuilder {
             expected,
             value,
             duration,
+            fixed_point,
             &location,
         )?;
         self.next_column += 1;
@@ -2489,6 +2504,7 @@ impl RuntimeRecordBatchBuilder {
         &mut self,
         value: &AvroValue,
         duration: Option<DurationForm>,
+        fixed_point: Option<FixedPointScale>,
     ) -> error_stack::Result<(), RuntimeSchemaError> {
         let index = self.next_field_index()?;
         let field = &self.fields[index];
@@ -2498,6 +2514,7 @@ impl RuntimeRecordBatchBuilder {
             &field.ty,
             value,
             duration,
+            fixed_point,
             &location,
         )?;
         self.next_column += 1;
@@ -3863,12 +3880,17 @@ fn compile_json_wire_schema(
                 JsonType::Array => rules.duration_form(name, duration::DurationWire::Untyped),
                 JsonType::Boolean => None,
             };
+            let fixed_point = match field.ty {
+                JsonType::Integer | JsonType::Array => rules.fixed_point_scale(name),
+                JsonType::Number | JsonType::String | JsonType::Boolean => None,
+            };
             (
                 name.to_string(),
                 CompiledJsonWireField {
                     ty: field.ty,
                     optional: field.optional,
                     duration,
+                    fixed_point,
                 },
             )
         })
@@ -3890,14 +3912,16 @@ fn compile_json_wire_schema(
             } else {
                 FieldNulls::Reject
             };
-            let spec = JsonColumnSpec::new(&field.name, nulls);
-            match fields
-                .get(&field.name)
-                .and_then(|wire_field| wire_field.duration)
-            {
-                Some(form) => spec.with_duration_form(form),
-                None => spec,
+            let mut spec = JsonColumnSpec::new(&field.name, nulls);
+            if let Some(wire_field) = fields.get(&field.name) {
+                if let Some(form) = wire_field.duration {
+                    spec = spec.with_duration_form(form);
+                }
+                if let Some(scale) = wire_field.fixed_point {
+                    spec = spec.with_fixed_point_scale(scale.digits_scale());
+                }
             }
+            spec
         })
         .collect();
     CompiledJsonWireSchema {
@@ -4024,6 +4048,7 @@ impl<'a> ArrowCodecRow<'a> {
                     &wire_field.ty,
                     wire_field.optional,
                     wire_field.duration,
+                    wire_field.fixed_point,
                 )?,
             ));
         }
@@ -4176,6 +4201,7 @@ impl<'a> ArrowCodecValue<'a> {
         wire_ty: &AvroType,
         optional: bool,
         duration: Option<DurationForm>,
+        fixed_point: Option<FixedPointScale>,
     ) -> error_stack::Result<AvroValue, CodecError> {
         if self.is_null() {
             if optional {
@@ -4186,7 +4212,7 @@ impl<'a> ArrowCodecValue<'a> {
             }));
         }
 
-        let value = self.to_avro_present_value(wire_ty, duration)?;
+        let value = self.to_avro_present_value(wire_ty, duration, fixed_point)?;
         if optional {
             Ok(AvroValue::Union(1, Box::new(value)))
         } else {
@@ -4195,14 +4221,21 @@ impl<'a> ArrowCodecValue<'a> {
     }
 
     /// This present value as the Avro type its field or enclosing array declares, a `DURATION`
-    /// in the form its field's rule gives that type.
+    /// in the form its field's rule gives that type, or a `DECIMAL` scaled under `FIXED POINT`.
     fn to_avro_present_value(
         &self,
         wire_ty: &AvroType,
         duration: Option<DurationForm>,
+        fixed_point: Option<FixedPointScale>,
     ) -> error_stack::Result<AvroValue, CodecError> {
         if *self.ty == ParseAsType::Duration && !matches!(wire_ty, AvroType::Array(_)) {
             return self.to_avro_duration(duration);
+        }
+        if let ParseAsType::Decimal(digits) = *self.ty
+            && let Some(scale) = fixed_point
+            && !matches!(wire_ty, AvroType::Array(_))
+        {
+            return self.to_avro_fixed_point_decimal(digits, wire_ty, scale);
         }
         match wire_ty {
             AvroType::Boolean => self.to_avro_boolean(),
@@ -4231,7 +4264,38 @@ impl<'a> ArrowCodecValue<'a> {
                     &bytes[padding..],
                 )))
             }
-            AvroType::Array(item) => self.to_avro_array(item, duration),
+            AvroType::Array(item) => self.to_avro_array(item, duration, fixed_point),
+        }
+    }
+
+    /// Writes this `DECIMAL` as an Avro `int` or `long` under `FIXED POINT <scale>`.
+    fn to_avro_fixed_point_decimal(
+        &self,
+        digits: DecimalType,
+        wire_ty: &AvroType,
+        scale: FixedPointScale,
+    ) -> error_stack::Result<AvroValue, CodecError> {
+        let decimal = self.decimal_value(digits)?;
+        match wire_ty {
+            AvroType::Int => {
+                let bounds = FixedPointBounds::new(i128::from(i32::MIN), i128::from(i32::MAX));
+                let integer = decimal
+                    .to_fixed_point(scale.digits_scale(), bounds)
+                    .map_err(|refusal| self.fixed_point_refusal(refusal))?;
+                let value = i32::try_from(integer)
+                    .verified("bounds restrict Avro int fixed-point integers to i32");
+                Ok(AvroValue::Int(value))
+            }
+            AvroType::Long => {
+                let bounds = FixedPointBounds::new(i128::from(i64::MIN), i128::from(i64::MAX));
+                let integer = decimal
+                    .to_fixed_point(scale.digits_scale(), bounds)
+                    .map_err(|refusal| self.fixed_point_refusal(refusal))?;
+                let value = i64::try_from(integer)
+                    .verified("bounds restrict Avro long fixed-point integers to i64");
+                Ok(AvroValue::Long(value))
+            }
+            _ => Err(self.encode_failure(FieldEncodeError::DecimalWireType)),
         }
     }
 
@@ -4285,6 +4349,14 @@ impl<'a> ArrowCodecValue<'a> {
     ) -> Report<CodecError> {
         refusal
             .change_context(FieldEncodeError::DurationWrite)
+            .change_context(self.encode_context())
+    }
+
+    /// This value's field failing to encode because its `FIXED POINT` rule cannot write the
+    /// decimal without losing digits or overflowing the target integer range.
+    fn fixed_point_refusal(&self, refusal: FixedPointWriteRefusal) -> Report<CodecError> {
+        Report::new(refusal)
+            .change_context(FieldEncodeError::FixedPointWrite)
             .change_context(self.encode_context())
     }
 
@@ -4354,24 +4426,30 @@ impl<'a> ArrowCodecValue<'a> {
         &self,
         item: &AvroType,
         duration: Option<DurationForm>,
+        fixed_point: Option<FixedPointScale>,
     ) -> error_stack::Result<AvroValue, CodecError> {
         let sequence = self
             .sequence()
             .change_context_lazy(|| self.encode_context())?;
-        Ok(AvroValue::Array(sequence.to_avro_values(item, duration)?))
+        Ok(AvroValue::Array(sequence.to_avro_values(
+            item,
+            duration,
+            fixed_point,
+        )?))
     }
 
     fn to_avro_array_item(
         &self,
         item: &AvroType,
         duration: Option<DurationForm>,
+        fixed_point: Option<FixedPointScale>,
     ) -> error_stack::Result<AvroValue, CodecError> {
         if self.is_null() {
             return Err(self.encode_failure(FieldEncodeError::NullListElement {
                 index: self.row_index,
             }));
         }
-        self.to_avro_present_value(item, duration)
+        self.to_avro_present_value(item, duration, fixed_point)
     }
 }
 
@@ -4477,6 +4555,7 @@ impl ArrowCodecSequence<'_> {
         &self,
         item: &AvroType,
         duration: Option<DurationForm>,
+        fixed_point: Option<FixedPointScale>,
     ) -> error_stack::Result<Vec<AvroValue>, CodecError> {
         self.rows
             .clone()
@@ -4488,7 +4567,7 @@ impl ArrowCodecSequence<'_> {
                     field: self.field,
                     row_index,
                 }
-                .to_avro_array_item(item, duration)
+                .to_avro_array_item(item, duration, fixed_point)
             })
             .collect()
     }
@@ -4804,7 +4883,7 @@ fn decode_avro(
             return Err(codec.field_decode_failure(&field.name, FieldDecodeError::RequiredNull));
         }
         builder
-            .append_avro_value(value, wire_field.duration)
+            .append_avro_value(value, wire_field.duration, wire_field.fixed_point)
             .change_context_lazy(|| codec.parse_field(&field.name))?;
     }
     Ok(())
@@ -5276,11 +5355,43 @@ fn append_wire_decimal(
     Ok(())
 }
 
+/// Appends an exact fixed-point integer read from a wire payload, rescaled by `scale` and held
+/// to the field's declared digits before entering Arrow.
+fn append_fixed_point_decimal(
+    builder: &mut dyn ArrayBuilder,
+    digits: DecimalType,
+    integer: i128,
+    scale: FixedPointScale,
+    location: &RuntimeValueLocationRef<'_>,
+) -> error_stack::Result<(), RuntimeSchemaError> {
+    let value = DecimalValue::from_fixed_point(integer, scale.digits_scale(), digits.digits())
+        .change_context_lazy(|| RuntimeSchemaError::WireDecimal {
+            location: location.to_runtime_location(),
+            digits,
+        })?;
+    let expected = digits.arrow_data_type();
+    match digits.width() {
+        DecimalWidth::Bits128 => {
+            let unscaled = value
+                .unscaled_i128()
+                .verified("a decimal of up to 38 digits fits i128");
+            typed_arrow_builder::<Decimal128Builder>(builder, &expected, location)?
+                .append_value(unscaled);
+        }
+        DecimalWidth::Bits256 => {
+            typed_arrow_builder::<Decimal256Builder>(builder, &expected, location)?
+                .append_value(value.unscaled());
+        }
+    }
+    Ok(())
+}
+
 fn append_avro_value_to_arrow(
     builder: &mut dyn ArrayBuilder,
     ty: &ParseAsType,
     value: &AvroValue,
     duration: Option<DurationForm>,
+    fixed_point: Option<FixedPointScale>,
     location: &RuntimeValueLocationRef<'_>,
 ) -> error_stack::Result<(), RuntimeSchemaError> {
     let value = avro_value_payload(value);
@@ -5355,6 +5466,14 @@ fn append_avro_value_to_arrow(
             Ok(())
         }
         ParseAsType::Decimal(digits) => {
+            if let Some(scale) = fixed_point {
+                let integer = match value {
+                    AvroValue::Int(integer) => i128::from(*integer),
+                    AvroValue::Long(integer) => i128::from(*integer),
+                    _ => return Err(incompatible()),
+                };
+                return append_fixed_point_decimal(builder, *digits, integer, scale, location);
+            }
             let AvroValue::Decimal(value) = value else {
                 return Err(incompatible());
             };
@@ -5435,6 +5554,7 @@ fn append_avro_value_to_arrow(
                     element,
                     value,
                     duration,
+                    fixed_point,
                     &element_location,
                 ) {
                     close_partial_fixed_size_list(builder, element, len.get().arch_into());
@@ -5463,6 +5583,7 @@ fn append_avro_value_to_arrow(
                     element,
                     value,
                     duration,
+                    fixed_point,
                     &element_location,
                 ) {
                     close_partial_list(builder);
@@ -6098,6 +6219,16 @@ impl CompiledAvroWireSchema {
                     | AvroType::Decimal(_)
                     | AvroType::Array(_) => None,
                 };
+                let fixed_point = match field.ty.innermost() {
+                    AvroType::Int | AvroType::Long => rules.fixed_point_scale(field_name),
+                    AvroType::Boolean
+                    | AvroType::Float
+                    | AvroType::Double
+                    | AvroType::String
+                    | AvroType::Bytes
+                    | AvroType::Decimal(_)
+                    | AvroType::Array(_) => None,
+                };
                 (
                     field_name.to_string(),
                     CompiledAvroWireField {
@@ -6105,6 +6236,7 @@ impl CompiledAvroWireSchema {
                         optional: field.optional,
                         position,
                         duration,
+                        fixed_point,
                     },
                 )
             })

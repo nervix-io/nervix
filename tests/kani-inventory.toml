@@ -583,6 +583,42 @@ timeout_seconds = 300
 witnesses = 5
 
 [[proof]]
+assumptions = "none: every u64 fixed-point scale input"
+bound = "every u64 value"
+harness = "kani_proofs::fixed_point_scale_accepts_exactly_zero_through_max_precision"
+id = "decimal-fixed-point-scale"
+invariant = "FixedPointScale::new accepts exactly 0 through 76 (DecimalDigits::MAX_PRECISION) and refuses every larger u64 with FixedPointScaleRefusal::Scale"
+package = "nervix-decimal"
+solver = "cadical"
+source = "crates/decimal/src/kani_proofs.rs"
+timeout_seconds = 30
+witnesses = 4
+
+[[proof]]
+assumptions = "every i32 wire integer and wire scale from 0 to 4 into DECIMAL<6, 2>"
+bound = "all i32 inputs across wire scales 0..=4"
+harness = "kani_proofs::fixed_point_read_scales_and_checks_precision_exactly"
+id = "decimal-fixed-point-read"
+invariant = "DecimalValue::from_fixed_point matches exact checked integer scaling for zero, both signs, scales above/equal/below internal scale, trailing-zero reduction, lost-digit refusal, and precision overflow"
+package = "nervix-decimal"
+solver = "cadical"
+source = "crates/decimal/src/kani_proofs.rs"
+timeout_seconds = 300
+witnesses = 6
+
+[[proof]]
+assumptions = "valid DECIMAL<6, 2> (128-bit) and DECIMAL<40, 2> (256-bit, including +/-10^39 overflowing i128) values across wire scales 0..=3 against signed bounds -100000..=100000"
+bound = "all valid DECIMAL<6, 2> values, all i32 plus +/-10^39 DECIMAL<40, 2> values, wire scales 0..=3, and -100000..=100000 target bounds"
+harness = "kani_proofs::fixed_point_write_scales_and_enforces_target_bounds"
+id = "decimal-fixed-point-write"
+invariant = "DecimalValue::to_fixed_point matches exact checked integer rescaling and range enforcement, refusing LostDigit on nonzero discarded fractional digits and OutOfRange outside target or 128-bit bounds"
+package = "nervix-decimal"
+solver = "cadical"
+source = "crates/decimal/src/kani_proofs.rs"
+timeout_seconds = 300
+witnesses = 6
+
+[[proof]]
 assumptions = "a count and a remainder that dividing a value by the step can give: the remainder is closer to zero than the step, and each has the value's sign or is zero"
 bound = "every positive 128-bit step, every such count and remainder, and all five rules"
 harness = "rounding::kani_proofs::every_rule_chooses_its_multiple_in_128_bits"

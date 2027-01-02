@@ -22,7 +22,10 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-pub use codec_encoding::{CodecEncoding, CodecEncodingRule, DurationRounding};
+pub use codec_encoding::{
+    AlterCodec, AlterCodecError, AlterCodecOperation, CodecEncoding, CodecEncodingRule,
+    DurationRounding, WireCodecKind,
+};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -92,6 +95,7 @@ pub enum Statement {
     AlterWireJsonSchema(AlterWireSchema<JsonType>),
     AlterWireCborSchema(AlterWireSchema<CborType>),
     AlterWireAvroSchema(AlterWireSchema<AvroType>),
+    AlterCodec(AlterCodec),
     AlterRelay(AlterRelay),
     AlterJunction(AlterJunction),
     AlterDeduplicator(AlterDeduplicator),
@@ -187,6 +191,7 @@ impl Statement {
             | Self::AlterWireJsonSchema(_)
             | Self::AlterWireCborSchema(_)
             | Self::AlterWireAvroSchema(_)
+            | Self::AlterCodec(_)
             | Self::RebindResource(_) => false,
             _ => self.is_model_mutation(),
         }
@@ -212,6 +217,7 @@ impl Statement {
             | Self::AlterWireJsonSchema(_)
             | Self::AlterWireCborSchema(_)
             | Self::AlterWireAvroSchema(_)
+            | Self::AlterCodec(_)
             | Self::AlterRelay(_)
             | Self::AlterJunction(_)
             | Self::AlterDeduplicator(_)

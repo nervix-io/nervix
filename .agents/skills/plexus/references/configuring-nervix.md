@@ -316,12 +316,18 @@ connection, retry and deadline limits.
   with an optional `ROUND`, `CEIL` or `FLOOR`. A JAQ or protobuf codec sees a `DURATION` as ISO 8601
   text. An AVRO `decimal<p, s>` binds the same precision and scale as the internal decimal,
   including as an array item. A CBOR `decimal` binds a scalar decimal field and carries a native
-  decimal fraction whose exact value must fit that field. See
-  [Decimal Wire Fields](../../../../docs/src/schemas-and-codecs.md#decimal-wire-fields).
+  decimal fraction whose exact value must fit that field. A scaled-integer decimal binds JSON
+  `integer`/`array`, CBOR `integer`/`array` (native integers only) or AVRO `int`/`long` (and
+  arrays thereof) with `ENCODE field AS FIXED POINT <n>` (`0 <= n <= 76`), using checked exact
+  arithmetic with no silent rounding or overflow. Schemaful codecs support kinded
+  `ALTER WIRE JSON|CBOR|AVRO CODEC <name>` with `SET WIRE SCHEMA`, `SET SCHEMA`,
+  `SET ENCODE <field> AS <rule>` and `DROP ENCODE <field>`. See
+  [Decimal Wire Fields](../../../../docs/src/schemas-and-codecs.md#decimal-wire-fields) and
+  [Fixed-Point Decimal Rules](../../../../docs/src/schemas-and-codecs.md#fixed-point-decimal-rules).
 - AVRO arrays declare their item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY`/`VEC` layers, and the item binds the innermost element as a scalar field would. JSON and
-  CBOR arrays stay bare; a `DATETIME` element in any format, a `BYTES` element carried as text and
-  a `DURATION` element need the list field's `ENCODE` rule.
+  CBOR arrays stay bare; a `DATETIME` element in any format, a `BYTES` element carried as text,
+  a `DURATION` element, and a scaled-integer `DECIMAL` element need the list field's `ENCODE` rule.
 - Every codec explicitly declares text interchange with `ENCODE field AS RFC3339` for datetimes and
   `ENCODE field AS BASE64` for bytes in JSON or AVRO strings, and a duration rule for durations.
   Read `Schemas And Codecs` for the exact binding matrix and native byte representations. Every

@@ -730,9 +730,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_c4e91f3a8072bd56_logs`,
-`raft_c4e91f3a8072bd56_meta`, `raft_c4e91f3a8072bd56_state` and
-`raft_c4e91f3a8072bd56_snapshots`, named by the stored-shape marker `c4e91f3a8072bd56` ([Keyspace
+owns exactly four current keyspaces: `raft_7f04b14e97826b91_logs`,
+`raft_7f04b14e97826b91_meta`, `raft_7f04b14e97826b91_state` and
+`raft_7f04b14e97826b91_snapshots`, named by the stored-shape marker `7f04b14e97826b91` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -746,7 +746,7 @@ This namespace also includes durable cluster identity rotation and activation re
 It identifies the current Model and stored transaction statement layouts, including
 `DESCRIBE INFERENCER`, `SHOW WASM PROCESSOR ... STATE`, `SHOW INFERENCER ... STATE`,
 a `DESCRIBE WASM PROCESSOR` that names only its processor, and the separate JSON
-and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec encoding and each codec's duration rules with their rounding words, a Pulsar
+and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec encoding, each codec's duration rules with their rounding words, exact `FIXED POINT <n>` decimal rules and kinded `ALTER WIRE JSON|CBOR|AVRO CODEC` statements, a Pulsar
 subscription's required type, an owned Pulsar subscription's required start position, a Kafka
 consumer group's required start position, the serialized Sentry platform field, an ingestor's
 `TIMESTAMP AT metadata.<field>` source, the separate `NATS STREAM` ingestor and emitter entities,

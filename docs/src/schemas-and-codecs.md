@@ -225,9 +225,9 @@ created, with the field named:
 | --- | --- |
 | Client sessions: subscription rows, state reads and branch keys | Its unscaled integer, 16 bytes up to 38 digits and 32 above, in its own cell, the field's type naming its digits ([Client Session Protocol](client-session-protocol.md)); every [client library](client-libraries.md) reads its host's exact decimal |
 | Client ingestors and client emitters | An Arrow `Decimal128` or `Decimal256` column of the field's digits |
-| `WIRE AVRO` | `decimal<p, s>` with matching precision and scale, including as an `array` item |
-| `WIRE CBOR` | `decimal`, a native CBOR decimal fraction |
-| `WIRE JSON` | An exact `number`, including inside a JSON `array` |
+| `WIRE AVRO` | `decimal<p, s>` with matching precision and scale, or `int` / `long` with `ENCODE <field> AS FIXED POINT <n>`, including as an `array` item |
+| `WIRE CBOR` | `decimal` (native CBOR decimal fraction, scalar only), or `integer` / `array` with `ENCODE <field> AS FIXED POINT <n>` |
+| `WIRE JSON` | An exact `number` (including inside a JSON `array`), or an `integer` / `array` with `ENCODE <field> AS FIXED POINT <n>` |
 | `JAQ` and `PROTOBUF` codecs | A number in the program's view. The [format's representation](#value-fidelity) determines which numbers survive |
 | `SYSLOG` codec | Refused when the codec is declared, with the decimal field named |
 | WASM processors | An Arrow column with the field's exact precision and scale, including list elements. An oversized value a guest generates fails its row on that output ([WASM Processor Guests](wasm-processor-guests.md#batch-envelope)) |
@@ -289,9 +289,9 @@ definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
 
 | Wire type | Internal type |
 | --- | --- |
-| JSON `integer` | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` |
-| JSON `number` | `F32`, `F64`, `DECIMAL<p, s>` |
-| CBOR `integer` | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` |
+| JSON `integer` | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`; `DECIMAL<p, s>` with `ENCODE field AS FIXED POINT <n>` |
+| JSON `number` | `F32`, `F64`, `DECIMAL<p, s>` (without an encoding rule) |
+| CBOR `integer` | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`; `DECIMAL<p, s>` with `ENCODE field AS FIXED POINT <n>` |
 | CBOR `float` | `F32`, `F64` |
 | JSON, CBOR or AVRO `boolean` | `BOOL` |
 | CBOR `text` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339`; `DURATION` with `ENCODE field AS ISO8601` |
@@ -299,8 +299,8 @@ definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
 | CBOR `decimal` | `DECIMAL<p, s>` of any supported precision and scale, without an encoding rule |
 | JSON or AVRO `string` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339`; `BYTES` with `ENCODE field AS BASE64`; `DURATION` with `ENCODE field AS ISO8601` |
 | JSON or CBOR `integer`, JSON `number`, CBOR `float` | also `DURATION`, with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
-| AVRO `int` | `I32` |
-| AVRO `long` | `I64`; `DURATION` with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
+| AVRO `int` | `I32`; `DECIMAL<p, s>` with `ENCODE field AS FIXED POINT <n>` |
+| AVRO `long` | `I64`; `DURATION` with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS`; `DECIMAL<p, s>` with `ENCODE field AS FIXED POINT <n>` |
 | AVRO `float` | `F32` |
 | AVRO `double` | `F64`; `DURATION` with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
 | AVRO `bytes` | `BYTES`, without an encoding rule |
@@ -330,7 +330,7 @@ elements, at any nesting depth, and only those elements:
 | `DATETIME` | RFC 3339 string, with `ENCODE <field> AS RFC3339` | RFC 3339 text, with `ENCODE <field> AS RFC3339` | `string`, with `ENCODE <field> AS RFC3339` |
 | `BYTES` | base64 string, with `ENCODE <field> AS BASE64` | byte string, without a rule | `bytes` without a rule, or `string` with `ENCODE <field> AS BASE64` |
 | `DURATION` | ISO 8601 string with `ENCODE <field> AS ISO8601`, or a number with a unit rule | ISO 8601 text with `ENCODE <field> AS ISO8601`, or a number with a unit rule | `string` with `ENCODE <field> AS ISO8601`, or `long` or `double` with a unit rule |
-| `DECIMAL<p, s>` | number, with its digits read exactly | — | `decimal<p, s>` with matching digits |
+| `DECIMAL<p, s>` | number without a rule, or integer with `ENCODE <field> AS FIXED POINT <n>` | native integer with `ENCODE <field> AS FIXED POINT <n>` | `decimal<p, s>` with matching digits (no rule), or `int` / `long` with `ENCODE <field> AS FIXED POINT <n>` |
 
 ```plexus
 CREATE SCHEMA capture (stamps VEC<DATETIME>, chunks VEC<BYTES>, matrix ARRAY<F64, 2, 3>);
@@ -416,6 +416,46 @@ refuses it if it would lose a digit or exceed the precision. It writes the negat
 as the exponent and uses the shortest integer encoding for the mantissa. A mantissa beyond the
 native integer range uses tag 2 or 3. The decimal tag is accepted only at a field declared
 `decimal`, and the bignum tags are accepted only as its mantissa. [CBOR specification](https://www.rfc-editor.org/rfc/rfc8949.html#section-3.4.4)
+
+### Fixed-Point Decimal Rules
+
+When a device or external format represents a decimal reading as a scaled integer—such as sending
+the integer `2307` to mean `230.7` volts—declare `ENCODE <field> AS FIXED POINT <n>` (`0 <= n <=
+76`) on a schemaful codec (`WIRE JSON`, `WIRE CBOR` or `WIRE AVRO`). The integer on the wire
+represents `integer / 10^n`, while the internal `DECIMAL<p, s>` field keeps its own declared
+precision and scale:
+
+```plexus
+CREATE SCHEMA meter (
+  id STRING,
+  voltage DECIMAL<6, 2>,
+  samples VEC<DECIMAL<6, 2>> OPTIONAL
+);
+CREATE WIRE JSON SCHEMA meter_json MODE STRICT (
+  id string,
+  voltage integer,
+  samples array OPTIONAL
+);
+CREATE WIRE JSON CODEC meter_json_codec
+  FROM WIRE SCHEMA meter_json
+  TO SCHEMA meter
+  ENCODE voltage AS FIXED POINT 1, samples AS FIXED POINT 1;
+```
+
+- `2307` under `FIXED POINT 1` decodes to `230.70` in `DECIMAL<6, 2>` and encodes back to `2307`
+  when written to a compatible integer field.
+- Both 128-bit (`p <= 38`) and 256-bit (`39 <= p <= 76`) decimals are supported, alone and inside
+  nested `ARRAY` and `VEC` containers.
+- Supported wire types are JSON `integer` (`i64::MIN..=u64::MAX`) and `array`, CBOR `integer`
+  (native CBOR major types 0 and 1, `-2^64..=2^64 - 1`, never bignum tags 2/3) and `array`, and
+  AVRO `int` (`i32`), `long` (`i64`) and arrays thereof. Native decimal wire types (JSON `number`,
+  CBOR `decimal`, AVRO `decimal<p, s>`) refuse `FIXED POINT`.
+- Conversions use checked exact integer arithmetic with no float intermediates, implicit rounding,
+  truncation, sign wrap or silent overflow. Reducing from a finer scale succeeds when trailing
+  digits are zero (`23070` at `FIXED POINT 3` -> `23.07`) and fails its row when a nonzero digit
+  would be discarded. Values exceeding precision or the target wire integer range fail their row
+  with a typed field error that names the field and reveals no `SENSITIVE` value, leaving other
+  rows unaffected.
 
 ## Altering Schemas
 
@@ -559,8 +599,24 @@ The console's codec form presents these family and format choices and previews t
 declaration that `SHOW CREATE CODEC <name>` returns.
 
 `DROP CODEC <name>` and `SHOW CREATE CODEC <name>` address the codec by its Model kind and name;
-they do not repeat its family or format. Codecs have no `ALTER` statement. Replace a codec with
-the required kind and its dependents in one transaction when its declaration must change.
+they do not repeat its family or format. Schemaful codecs support kinded in-place alteration:
+
+```plexus
+ALTER WIRE JSON CODEC meter_codec
+  SET WIRE SCHEMA meter_wire_v2,
+  SET SCHEMA meter_v2,
+  SET ENCODE voltage AS FIXED POINT 2,
+  DROP ENCODE legacy_ts;
+```
+
+`ALTER WIRE JSON CODEC`, `ALTER WIRE CBOR CODEC` and `ALTER WIRE AVRO CODEC` repeat the stored
+codec's kind (a mismatched kind is refused) and apply comma-separated `SET WIRE SCHEMA <wire_schema>`,
+`SET SCHEMA <schema>`, `SET ENCODE <field> AS <rule>` (adds or replaces a field's encoding rule),
+and `DROP ENCODE <field>` (removes an existing rule) in written order. The resulting candidate
+graph is validated and applied through the same staging, quiescence and domain rebuild pipeline as
+other schema alterations. Changing a codec's family or format, or modifying a `JAQ`, `PROTOBUF` or
+`SYSLOG` codec, still requires dropping and recreating the codec and its dependents in one
+transaction.
 
 Schemaful codecs are type-strict. A JSON `string` wire field does not implicitly decode
 into an internal `DATETIME` field. Declare the wire conversion explicitly:

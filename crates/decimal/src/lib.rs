@@ -160,6 +160,112 @@ pub enum DigitsRefusal {
     Scale { precision: u8, scale: u64 },
 }
 
+/// A nonnegative fixed-point wire scale: a wire integer `k` represents `k / 10^scale`.
+///
+/// The scale is 0 to [`FixedPointScale::MAX_SCALE`] (76), matching [`DecimalDigits::MAX_PRECISION`].
+/// No other scale can be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FixedPointScale {
+    scale: u8,
+}
+
+impl FixedPointScale {
+    /// The largest fixed-point wire scale a decimal holds: 76 digits after the point.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a fixed-point scale matches Arrow's 256-bit decimal maximum precision (76)"
+        )
+    )]
+    pub const MAX_SCALE: u8 = DecimalDigits::MAX_PRECISION;
+
+    /// Scale zero: the integer itself, with no fractional places.
+    pub const ZERO: Self = Self { scale: 0 };
+
+    /// The fixed-point scale `scale` names, or a refusal when it exceeds [`Self::MAX_SCALE`].
+    pub fn new(scale: u64) -> Result<Self, FixedPointScaleRefusal> {
+        let in_range = u8::try_from(scale)
+            .ok()
+            .filter(|scale| *scale <= Self::MAX_SCALE);
+        let Some(scale) = in_range else {
+            return Err(FixedPointScaleRefusal::Scale { scale });
+        };
+        Ok(Self { scale })
+    }
+
+    /// How many fractional digits the wire integer carries.
+    pub const fn scale(self) -> u8 {
+        self.scale
+    }
+}
+
+/// Why a fixed-point scale is outside the exact decimal contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "naming a fixed-point scale is a pure check that refuses a scale outside 0..=76"
+    )
+)]
+pub enum FixedPointScaleRefusal {
+    #[error(
+        "fixed-point scale {scale} is outside 0 to {max}, the scales a decimal holds",
+        max = FixedPointScale::MAX_SCALE
+    )]
+    Scale { scale: u64 },
+}
+
+/// Inclusive integer bounds of a wire representation carrying a fixed-point integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FixedPointBounds {
+    min: i128,
+    max: i128,
+}
+
+impl FixedPointBounds {
+    /// Inclusive range `[min, max]`.
+    pub const fn new(min: i128, max: i128) -> Self {
+        Self { min, max }
+    }
+
+    /// Smallest integer the target representation holds.
+    pub const fn min(self) -> i128 {
+        self.min
+    }
+
+    /// Largest integer the target representation holds.
+    pub const fn max(self) -> i128 {
+        self.max
+    }
+
+    /// Whether `value` lies within `[min, max]`.
+    pub const fn contains(self, value: i128) -> bool {
+        value >= self.min && value <= self.max
+    }
+}
+
+/// Why a decimal cannot be written as an exact scaled wire integer within its target bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "writing a decimal as a fixed-point integer is a pure conversion that refuses a \
+                  value without naming it"
+    )
+)]
+pub enum FixedPointWriteRefusal {
+    #[error(
+        "a digit after the point would be lost at fixed-point scale {scale}, which holds at most \
+         {scale} digits after the point"
+    )]
+    LostDigit { scale: u8 },
+    #[error("the scaled integer is outside the target integer range")]
+    OutOfRange,
+}
+
 /// The width a decimal's unscaled value is stored in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecimalWidth {
@@ -210,12 +316,124 @@ impl DecimalValue {
 
     /// Converts a whole number exactly to the requested decimal digits.
     pub fn from_integer(value: i128, digits: DecimalDigits) -> Result<Self, ValueRefusal> {
-        let unscaled = i256::from_i128(value)
-            .checked_mul(power_of_ten(digits.scale))
-            .ok_or(ValueRefusal::TooManyDigits {
+        Self::from_fixed_point(value, FixedPointScale::ZERO, digits).map_err(|_| {
+            ValueRefusal::TooManyDigits {
                 precision: digits.precision,
-            })?;
-        Self::new(unscaled, digits)
+            }
+        })
+    }
+
+    /// Converts a wire integer `value` representing `value / 10^wire_scale` into `digits` using
+    /// checked exact arithmetic.
+    ///
+    /// Refuses with [`RescaleRefusal::LostDigit`] when reducing from a finer wire scale would
+    /// discard a nonzero fractional digit, and [`RescaleRefusal::TooManyDigits`] when the rescaled
+    /// integer exceeds `digits.precision()`.
+    pub fn from_fixed_point(
+        value: i128,
+        wire_scale: FixedPointScale,
+        digits: DecimalDigits,
+    ) -> Result<Self, RescaleRefusal> {
+        let raw = i256::from_i128(value);
+        let wire = wire_scale.scale();
+        let unscaled = match digits.scale.cmp(&wire) {
+            Ordering::Equal => raw,
+            Ordering::Greater => {
+                let factor = power_of_ten(digits.scale.abs_diff(wire));
+                let Some(scaled) = raw.checked_mul(factor) else {
+                    return Err(RescaleRefusal::TooManyDigits {
+                        precision: digits.precision,
+                    });
+                };
+                scaled
+            }
+            Ordering::Less => {
+                let diff = wire.abs_diff(digits.scale);
+                if value == 0 {
+                    i256::ZERO
+                } else if diff > DecimalDigits::MAX_PRECISION_IN_128_BITS {
+                    // Any nonzero i128 has magnitude strictly below 10^39, so dividing by 10^diff
+                    // for diff >= 39 always discards nonzero digits.
+                    return Err(RescaleRefusal::LostDigit {
+                        scale: digits.scale,
+                    });
+                } else {
+                    let factor = power_of_ten(diff)
+                        .to_i128()
+                        .assured("10^0..=10^38 fit in signed 128-bit integers");
+                    if value % factor != 0 {
+                        return Err(RescaleRefusal::LostDigit {
+                            scale: digits.scale,
+                        });
+                    }
+                    i256::from_i128(value / factor)
+                }
+            }
+        };
+        Self::new(unscaled, digits).map_err(|ValueRefusal::TooManyDigits { precision }| {
+            RescaleRefusal::TooManyDigits { precision }
+        })
+    }
+
+    /// Writes this decimal as an exact integer scaled by `10^wire_scale` within `bounds`.
+    ///
+    /// Refuses with [`FixedPointWriteRefusal::LostDigit`] when `wire_scale` is coarser than
+    /// `self.digits().scale()` and a nonzero fractional digit would be discarded, and with
+    /// [`FixedPointWriteRefusal::OutOfRange`] when the scaled integer overflows 128 bits or lies
+    /// outside `bounds`.
+    pub fn to_fixed_point(
+        self,
+        wire_scale: FixedPointScale,
+        bounds: FixedPointBounds,
+    ) -> Result<i128, FixedPointWriteRefusal> {
+        let wire = wire_scale.scale();
+        let scaled = match wire.cmp(&self.digits.scale) {
+            Ordering::Equal => self.unscaled,
+            Ordering::Greater => {
+                let factor = power_of_ten(wire.abs_diff(self.digits.scale));
+                let Some(scaled) = self.unscaled.checked_mul(factor) else {
+                    return Err(FixedPointWriteRefusal::OutOfRange);
+                };
+                scaled
+            }
+            Ordering::Less => {
+                let diff = self.digits.scale.abs_diff(wire);
+                if let Some(unscaled_i128) = self.unscaled.to_i128() {
+                    if unscaled_i128 == 0 {
+                        i256::ZERO
+                    } else if diff > DecimalDigits::MAX_PRECISION_IN_128_BITS {
+                        return Err(FixedPointWriteRefusal::LostDigit { scale: wire });
+                    } else {
+                        let factor = power_of_ten(diff)
+                            .to_i128()
+                            .assured("10^0..=10^38 fit in signed 128-bit integers");
+                        if unscaled_i128 % factor != 0 {
+                            return Err(FixedPointWriteRefusal::LostDigit { scale: wire });
+                        }
+                        i256::from_i128(unscaled_i128 / factor)
+                    }
+                } else {
+                    let factor = power_of_ten(diff);
+                    let remainder = self
+                        .unscaled
+                        .checked_rem(factor)
+                        .assured("a remainder by a positive power of ten never overflows");
+                    if remainder != i256::ZERO {
+                        return Err(FixedPointWriteRefusal::LostDigit { scale: wire });
+                    }
+                    self.unscaled
+                        .checked_div(factor)
+                        .assured("a quotient by a positive power of ten never overflows")
+                }
+            }
+        };
+        let Some(integer) = scaled.to_i128() else {
+            return Err(FixedPointWriteRefusal::OutOfRange);
+        };
+        if !bounds.contains(integer) {
+            return Err(FixedPointWriteRefusal::OutOfRange);
+        }
+        Ok(integer)
     }
 
     /// Zero, in `digits`.

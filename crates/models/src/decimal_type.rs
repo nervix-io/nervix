@@ -23,9 +23,11 @@ use std::fmt;
 use meticulous::ResultExt as _;
 pub use nervix_decimal::{
     BytesRefusal as DecimalBytesRefusal, DecimalDigits, DecimalValue, DecimalWidth,
-    DigitsRefusal as DecimalDigitsRefusal, RescaleRefusal as DecimalRescaleRefusal,
-    ScaleComparison as DecimalScaleComparison, TextRefusal as DecimalTextRefusal,
-    UnscaledBytes as DecimalUnscaledBytes, ValueRefusal as DecimalValueRefusal, i256,
+    DigitsRefusal as DecimalDigitsRefusal, FixedPointBounds,
+    FixedPointScale as DecimalFixedPointScale, FixedPointScaleRefusal, FixedPointWriteRefusal,
+    RescaleRefusal as DecimalRescaleRefusal, ScaleComparison as DecimalScaleComparison,
+    TextRefusal as DecimalTextRefusal, UnscaledBytes as DecimalUnscaledBytes,
+    ValueRefusal as DecimalValueRefusal, i256,
 };
 use rkyv::{
     Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize,
@@ -138,6 +140,92 @@ impl fmt::Display for DecimalType {
     /// The canonical spelling, such as `DECIMAL<10, 2>`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "DECIMAL<{}, {}>", self.precision, self.scale)
+    }
+}
+
+/// A validated fixed-point wire scale `0..=76` for `ENCODE <field> AS FIXED POINT <n>`.
+///
+/// Every serialized and archived form is decoded through [`DecimalFixedPointScale::new`] so no
+/// Model holds a scale outside the exact decimal contract.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct FixedPointScale {
+    scale: u8,
+}
+
+impl FixedPointScale {
+    /// Scale zero: the integer itself, with no fractional digits.
+    pub const ZERO: Self = Self { scale: 0 };
+
+    /// The fixed-point scale `scale` names, or the bound it leaves.
+    pub fn new(scale: u64) -> Result<Self, FixedPointScaleRefusal> {
+        DecimalFixedPointScale::new(scale).map(Self::from)
+    }
+
+    /// How many fractional digits the wire integer carries.
+    pub const fn scale(self) -> u8 {
+        self.scale
+    }
+
+    /// The primitive scale value for exact fixed-point conversions.
+    pub fn digits_scale(self) -> DecimalFixedPointScale {
+        DecimalFixedPointScale::new(u64::from(self.scale)).assured(
+            "a FixedPointScale is built only from a scale within 0..=76, and every decoded form \
+             is checked against that bound",
+        )
+    }
+}
+
+impl From<DecimalFixedPointScale> for FixedPointScale {
+    fn from(scale: DecimalFixedPointScale) -> Self {
+        Self {
+            scale: scale.scale(),
+        }
+    }
+}
+
+impl TryFrom<u8> for FixedPointScale {
+    type Error = FixedPointScaleRefusal;
+
+    fn try_from(scale: u8) -> Result<Self, Self::Error> {
+        Self::new(u64::from(scale))
+    }
+}
+
+impl From<FixedPointScale> for u8 {
+    fn from(scale: FixedPointScale) -> Self {
+        scale.scale
+    }
+}
+
+impl<D> RkyvDeserialize<FixedPointScale, D> for ArchivedFixedPointScale
+where
+    D: Fallible + ?Sized,
+    D::Error: Source,
+{
+    fn deserialize(&self, deserializer: &mut D) -> Result<FixedPointScale, D::Error> {
+        let scale: u8 = self.scale.deserialize(deserializer)?;
+        FixedPointScale::new(u64::from(scale)).map_err(D::Error::new)
+    }
+}
+
+impl fmt::Display for FixedPointScale {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.scale)
     }
 }
 

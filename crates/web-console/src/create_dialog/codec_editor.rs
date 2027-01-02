@@ -332,6 +332,25 @@ fn CodecEncodingEditor(signals: CreateSignals) -> impl IntoView {
                                         } />
                                 </div>
                             </Show>
+                            <Show when=move || signals.codec.get().encoding_rules.get(index).is_some_and(|rule| rule.encoding.takes_fixed_point_scale()) fallback=|| ()>
+                                <label class="create-field"><span>"Scale (0-76)"</span>
+                                    <input class="create-codec-encoding-scale" type="number" min="0" max="76" step="1"
+                                        prop:value=move || match signals.codec.get().encoding_rules.get(index) {
+                                            Some(rule) => rule.fixed_point_scale.clone(),
+                                            None => String::new(),
+                                        }
+                                        disabled=pending
+                                        on:input=move |event| {
+                                            let value = event_target_value(&event);
+                                            signals.codec.update(|draft| {
+                                                if let Some(rule) = draft.encoding_rules.get_mut(index) {
+                                                    rule.set_fixed_point_scale(value);
+                                                }
+                                            });
+                                            signals.edit();
+                                        } />
+                                </label>
+                            </Show>
                             <button type="button" class="create-codec-encoding-remove" disabled=pending
                                 on:click=move |_| {
                                     signals.codec.update(|draft| {

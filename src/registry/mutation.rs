@@ -17,12 +17,12 @@ use std::collections::BTreeSet;
 use ahash::{HashMap, HashSet};
 use meticulous::ResultExt as _;
 use nervix_models::{
-    AlterClient, AlterCorrelator, AlterDeduplicator, AlterEmitter, AlterGenerator, AlterInferencer,
-    AlterIngestor, AlterJunction, AlterParametrizer, AlterPlacement, AlterReingestor, AlterRelay,
-    AlterReorderer, AlterSchema, AlterWasmProcessor, AlterWindowProcessor, AlterWireSchema,
-    AvroType, CborType, DomainSchedule, DropModel, DynamicModelUpdate, JsonType, Model,
-    ModelChangeAspect, ModelIndex, ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion,
-    ResourceName, StatePurge, Statement,
+    AlterClient, AlterCodec, AlterCorrelator, AlterDeduplicator, AlterEmitter, AlterGenerator,
+    AlterInferencer, AlterIngestor, AlterJunction, AlterParametrizer, AlterPlacement,
+    AlterReingestor, AlterRelay, AlterReorderer, AlterSchema, AlterWasmProcessor,
+    AlterWindowProcessor, AlterWireSchema, AvroType, CborType, DomainSchedule, DropModel,
+    DynamicModelUpdate, JsonType, Model, ModelChangeAspect, ModelIndex, ModelKind, NodeRef,
+    QuiesceLevel, RequestedResourceVersion, ResourceName, StatePurge, Statement,
 };
 use nervix_recovery::Discarded;
 use thiserror::Error;
@@ -48,6 +48,7 @@ pub(crate) enum RegistryMutation<Version = u64> {
     AlterWireJsonSchema(AlterWireSchema<JsonType>),
     AlterWireCborSchema(AlterWireSchema<CborType>),
     AlterWireAvroSchema(AlterWireSchema<AvroType>),
+    AlterCodec(AlterCodec),
     AlterRelay(AlterRelay),
     AlterJunction(AlterJunction),
     AlterDeduplicator(AlterDeduplicator),
@@ -94,6 +95,7 @@ impl TryFrom<&Statement> for RegistryMutation<RequestedResourceVersion> {
             Statement::AlterWireJsonSchema(alter) => Self::AlterWireJsonSchema(alter.clone()),
             Statement::AlterWireCborSchema(alter) => Self::AlterWireCborSchema(alter.clone()),
             Statement::AlterWireAvroSchema(alter) => Self::AlterWireAvroSchema(alter.clone()),
+            Statement::AlterCodec(alter) => Self::AlterCodec(alter.clone()),
             Statement::AlterRelay(alter) => Self::AlterRelay(alter.clone()),
             Statement::AlterJunction(alter) => Self::AlterJunction(alter.clone()),
             Statement::AlterDeduplicator(alter) => Self::AlterDeduplicator(alter.clone()),
@@ -152,6 +154,7 @@ impl RegistryMutation<RequestedResourceVersion> {
             Self::AlterWireJsonSchema(alter) => RegistryMutation::AlterWireJsonSchema(alter),
             Self::AlterWireCborSchema(alter) => RegistryMutation::AlterWireCborSchema(alter),
             Self::AlterWireAvroSchema(alter) => RegistryMutation::AlterWireAvroSchema(alter),
+            Self::AlterCodec(alter) => RegistryMutation::AlterCodec(alter),
             Self::AlterRelay(alter) => RegistryMutation::AlterRelay(alter),
             Self::AlterJunction(alter) => RegistryMutation::AlterJunction(alter),
             Self::AlterDeduplicator(alter) => RegistryMutation::AlterDeduplicator(alter),
@@ -188,6 +191,7 @@ impl<Version: Clone> RegistryMutation<Version> {
             Self::AlterWireAvroSchema(alter) => {
                 NodeRef::new(ModelKind::WireAvroSchema, alter.schema.clone())
             }
+            Self::AlterCodec(alter) => NodeRef::new(ModelKind::Codec, alter.codec.clone()),
             Self::AlterRelay(alter) => NodeRef::new(ModelKind::Relay, alter.relay.clone()),
             Self::AlterJunction(alter) => NodeRef::new(ModelKind::Junction, alter.junction.clone()),
             Self::AlterDeduplicator(alter) => {
@@ -281,6 +285,11 @@ impl<Version: Clone> RegistryMutation<Version> {
             }
             (Self::AlterWireAvroSchema(alter), Model::WireAvroSchema(schema)) => {
                 schema
+                    .apply_alter(alter)
+                    .discarded(ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS);
+            }
+            (Self::AlterCodec(alter), Model::Codec(codec)) => {
+                codec
                     .apply_alter(alter)
                     .discarded(ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS);
             }

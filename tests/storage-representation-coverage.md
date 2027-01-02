@@ -83,7 +83,7 @@ assignments, each inferencer's state declaration, with its state schema, `INITIA
 values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `raft_3b35458882d9ef49_` consensus namespace identifies the current Model layout before decoding.
+The `raft_7f04b14e97826b91_` consensus namespace identifies the current Model layout before decoding.
 The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus, and the
 emitter generator covers `PROMETHEUS EXPOSITION EMITTER` with `COUNTER`, `GAUGE`, and `HISTOGRAM`
 (explicit `BUCKETS`) families, `LABELS`, and `MAX SERIES`. The Model archive and canonical Plexus properties compare the complete
@@ -106,7 +106,8 @@ precision and scale, a WASM processor's
 `MAX TABLE ELEMENTS`, an emitter's optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error
 arms of each route, of each node with routes but a generator, and of each emitter, and a codec's
 `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with
-their rounding words.
+their rounding words, exact `FIXED POINT <n>` decimal rules, and kinded
+`ALTER WIRE JSON|CBOR|AVRO CODEC` statements.
 
 RabbitMQ QUEUE and EXCHANGE emitters in `MODE NO ACK` generate one of the three explicit
 `ON LOST IN FLIGHT` actions. The same action survives canonical Plexus and the complete Model and
@@ -127,7 +128,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_3b35458882d9ef49_` consensus namespace identifies the
+and the `raft_7f04b14e97826b91_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -135,7 +136,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_3b35458882d9ef49_` namespace and `ClusterState` encoding 134
+`raft_7f04b14e97826b91_` namespace and `ClusterState` encoding 136
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

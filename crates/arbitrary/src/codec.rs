@@ -1,8 +1,11 @@
 //! Codecs: the wire format a payload is read and written in, and the schema it becomes.
 
+use meticulous::ResultExt as _;
 use nervix_models::{
-    CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig,
-    CodecWireFormat, CreateCodec, DurationRounding, RequestedResourceVersion,
+    AlterCodec, AlterCodecOperation, CodecEncoding, CodecEncodingRule, CodecJaqFormat,
+    CodecJaqTransformations, CodecProtobufConfig, CodecWireFormat, CreateCodec,
+    DecimalFixedPointScale, DurationRounding, FixedPointScale, RequestedResourceVersion,
+    WireCodecKind,
 };
 
 use crate::Arbitrary;
@@ -73,15 +76,25 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// Any current encoding rule: a text rule, a duration rule, or a coarse duration unit with or
-    /// without its rounding word.
-    fn codec_encoding(&mut self) -> CodecEncoding {
+    /// Any current encoding rule: a text rule, a duration rule (with or without its rounding
+    /// word), or a fixed-point rule with a valid scale `0..=76`.
+    pub(crate) fn codec_encoding(&mut self) -> CodecEncoding {
         let rounding = self.entropy.pick([
             None,
             Some(DurationRounding::Round),
             Some(DurationRounding::Ceil),
             Some(DurationRounding::Floor),
         ]);
+        let scale_raw = match self.entropy.byte() % 6 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => DecimalFixedPointScale::MAX_SCALE,
+            _ => self.entropy.byte() % (DecimalFixedPointScale::MAX_SCALE + 1),
+        };
+        let scale = FixedPointScale::new(u64::from(scale_raw))
+            .verified("drawn fixed-point scale is within 0..=76");
         self.entropy.pick([
             CodecEncoding::Rfc3339,
             CodecEncoding::Base64,
@@ -90,7 +103,43 @@ impl Arbitrary<'_> {
             CodecEncoding::Micros { rounding },
             CodecEncoding::Millis { rounding },
             CodecEncoding::Seconds { rounding },
+            CodecEncoding::FixedPoint { scale },
         ])
+    }
+
+    /// A schemaful codec alteration (`ALTER WIRE JSON|CBOR|AVRO CODEC`) with one or more
+    /// operations.
+    pub(crate) fn alter_codec(&mut self) -> AlterCodec {
+        let kind = self.entropy.pick([
+            WireCodecKind::Json,
+            WireCodecKind::Cbor,
+            WireCodecKind::Avro,
+        ]);
+        let count = usize::from(self.entropy.byte() % 3) + 1;
+        let mut operations = Vec::with_capacity(count);
+        for _ in 0..count {
+            let operation = match self.entropy.byte() % 4 {
+                0 => AlterCodecOperation::SetWireSchema {
+                    wire_schema: self.name(),
+                },
+                1 => AlterCodecOperation::SetSchema {
+                    schema: self.name(),
+                },
+                2 => AlterCodecOperation::SetEncode {
+                    rule: CodecEncodingRule {
+                        field: self.name(),
+                        encoding: self.codec_encoding(),
+                    },
+                },
+                _ => AlterCodecOperation::DropEncode { field: self.name() },
+            };
+            operations.push(operation);
+        }
+        AlterCodec {
+            kind,
+            codec: self.name(),
+            operations,
+        }
     }
 
     /// JAQ programs for at least one direction, with a batch program only beside an emitting one.

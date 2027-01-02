@@ -254,8 +254,10 @@ declaration and its host boundary.
 
 A supported kinded `ALTER` repeats the stored kind. For example, a client alteration retains its
 connector (`ALTER <CONNECTOR> CLIENT`), an ingestor or emitter alteration
-retains its connector and entity, and a wire-schema alteration retains its format. Changing a
-kind requires dropping and creating the entity. Endpoints and codecs currently have no `ALTER`.
+retains its connector and entity, a wire-schema alteration retains its format, and a schemaful
+codec alteration retains its wire format (`ALTER WIRE JSON|CBOR|AVRO CODEC`). Changing a
+kind requires dropping and creating the entity. Endpoints, `JAQ` codecs, `PROTOBUF` codecs and
+`SYSLOG` codecs currently have no `ALTER`.
 Other body properties, such as collection, filtering, parametrization and batching, keep their
 own supported alteration operations and execution semantics.
 

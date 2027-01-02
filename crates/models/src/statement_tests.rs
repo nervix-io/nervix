@@ -1220,11 +1220,25 @@ fn only_a_coarse_duration_unit_takes_a_rounding_word() {
             }
         }
         assert_eq!(
-            encoding.internal_type() == crate::ParseAsType::Duration,
-            encoding != CodecEncoding::Rfc3339 && encoding != CodecEncoding::Base64,
+            encoding.is_duration(),
+            !matches!(
+                encoding,
+                CodecEncoding::Rfc3339 | CodecEncoding::Base64 | CodecEncoding::FixedPoint { .. }
+            ),
             "{encoding}"
         );
     }
+    let scale = crate::FixedPointScale::new(1).assured("scale 1 is valid");
+    assert_eq!(
+        CodecEncoding::FixedPoint { scale }.to_string(),
+        "FIXED POINT 1"
+    );
+    assert!(CodecEncoding::FixedPoint { scale }.takes_fixed_point_scale());
+    assert!(CodecEncoding::FixedPoint { scale }.matches_internal_type(
+        &crate::ParseAsType::Decimal(
+            crate::DecimalType::new(6, 2).assured("DECIMAL<6, 2> is valid")
+        )
+    ));
     assert_eq!(
         CodecEncoding::Seconds {
             rounding: Some(DurationRounding::Ceil)
@@ -1234,6 +1248,81 @@ fn only_a_coarse_duration_unit_takes_a_rounding_word() {
     );
     assert_eq!(CodecEncoding::Iso8601.to_string(), "ISO8601");
     assert!(CodecEncoding::Nanos.counts_units() && !CodecEncoding::Iso8601.counts_units());
+}
+
+#[test]
+fn alter_codec_updates_schema_wire_schema_and_encoding_rules_and_rejects_kind_mismatch() {
+    let mut codec = crate::CreateCodec::<u64> {
+        labels: Default::default(),
+        name: crate::CodecName::parse("meter_codec").assured("valid name"),
+        wire_format: crate::CodecWireFormat::Json {
+            wire_schema: crate::WireSchemaName::parse("meter_wire").assured("valid name"),
+        },
+        schema: crate::SchemaName::parse("meter").assured("valid name"),
+        encoding_rules: vec![crate::CodecEncodingRule {
+            field: crate::FieldName::parse("voltage").assured("valid name"),
+            encoding: CodecEncoding::FixedPoint {
+                scale: crate::FixedPointScale::new(1).assured("scale 1"),
+            },
+        }],
+    };
+    let alter = crate::AlterCodec {
+        kind: crate::WireCodecKind::Json,
+        codec: codec.name.clone(),
+        operations: vec![
+            crate::AlterCodecOperation::SetWireSchema {
+                wire_schema: crate::WireSchemaName::parse("meter_wire_v2").assured("valid name"),
+            },
+            crate::AlterCodecOperation::SetSchema {
+                schema: crate::SchemaName::parse("meter_v2").assured("valid name"),
+            },
+            crate::AlterCodecOperation::SetEncode {
+                rule: crate::CodecEncodingRule {
+                    field: crate::FieldName::parse("voltage").assured("valid name"),
+                    encoding: CodecEncoding::FixedPoint {
+                        scale: crate::FixedPointScale::new(2).assured("scale 2"),
+                    },
+                },
+            },
+            crate::AlterCodecOperation::SetEncode {
+                rule: crate::CodecEncodingRule {
+                    field: crate::FieldName::parse("created_at").assured("valid name"),
+                    encoding: CodecEncoding::Rfc3339,
+                },
+            },
+            crate::AlterCodecOperation::DropEncode {
+                field: crate::FieldName::parse("voltage").assured("valid name"),
+            },
+        ],
+    };
+    codec.apply_alter(&alter).assured("matching kind applies");
+    assert_eq!(
+        codec.wire_format,
+        crate::CodecWireFormat::Json {
+            wire_schema: crate::WireSchemaName::parse("meter_wire_v2").assured("valid name"),
+        }
+    );
+    assert_eq!(codec.schema.as_str(), "meter_v2");
+    assert_eq!(codec.encoding_rules.len(), 1);
+    assert_eq!(codec.encoding_rules[0].field.as_str(), "created_at");
+
+    let wrong_kind = crate::AlterCodec {
+        kind: crate::WireCodecKind::Cbor,
+        codec: codec.name.clone(),
+        operations: vec![crate::AlterCodecOperation::DropEncode {
+            field: crate::FieldName::parse("created_at").assured("valid name"),
+        }],
+    };
+    assert!(matches!(
+        codec
+            .apply_alter(&wrong_kind)
+            .expect_err("wrong kind rejected")
+            .current_context(),
+        crate::AlterCodecError::KindMismatch {
+            requested: crate::WireCodecKind::Cbor,
+            stored: "WIRE JSON"
+        }
+    ));
 }
 
 /// An endpoint's requests and messages are named by the connector of its transport, which the
