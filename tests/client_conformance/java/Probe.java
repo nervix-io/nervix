@@ -1336,8 +1336,8 @@ public final class Probe {
         }
         try (var outcome = session.handle.command("DESCRIBE LICENSE;", null); var license = outcome.stateInspection()) {
             require(license.domain() == null && license.entityName() == null, "cluster licensing scope");
-            require(license.entityKind().equals("LICENSE") && license.counts().rows() == 7 && license.counts().branches() == 0, "typed licensing observation");
-            report("INSPECTION license rows=7");
+            require(license.entityKind().equals("LICENSE") && license.counts().rows() == 9 && license.counts().branches() == 0, "typed licensing observation");
+            report("INSPECTION license rows=9");
             for (var licenseUnit : license.units()) {
                 try (licenseUnit) {
                     for (var licenseSection : licenseUnit.sections()) {

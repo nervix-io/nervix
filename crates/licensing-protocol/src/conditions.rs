@@ -158,6 +158,9 @@ pub const STORAGE_ENCRYPTION_AZURE_KEY_VAULT: &str =
     nervix_licensing_vocabulary::ExternalKeyProvider::AzureKeyVault
         .capability()
         .as_str();
+pub const AUDIT_LOG: &str = nervix_licensing_vocabulary::CapabilityName::AuditLog.as_str();
+pub const AUDIT_LOG_STREAMING: &str =
+    nervix_licensing_vocabulary::CapabilityName::AuditLogStreaming.as_str();
 pub const PERSISTENT_ACTIVATIONS: &str = "license.activations.persistent";
 pub const EPHEMERAL_ACTIVATIONS: &str = "license.activations.ephemeral";
 pub const ACTIVATION_KINDS: &str = "activation.kinds";
@@ -223,6 +226,24 @@ pub const CATALOG: &[ConditionDefinition] = &[
         owner: "storage encryption with Azure Key Vault keys, through the published licensing \
                 policy's storage encryption verdict beside storage.encryption; no state owner \
                 reads it yet, and DESCRIBE LICENSE shows its state",
+    },
+    ConditionDefinition {
+        name: AUDIT_LOG,
+        shape: ConditionShape::Capability {
+            affects_existing: true,
+        },
+        owner: "audit logging collection and direct administrative reads of retained history, \
+                through the published licensing policy's audit log verdict; no audit owner reads \
+                it yet, and DESCRIBE LICENSE shows its state",
+    },
+    ConditionDefinition {
+        name: AUDIT_LOG_STREAMING,
+        shape: ConditionShape::Capability {
+            affects_existing: true,
+        },
+        owner: "audit log streaming to external destinations, through the published licensing \
+                policy's audit log verdict beside audit.log; no audit owner reads it yet, and \
+                DESCRIBE LICENSE shows its state",
     },
     ConditionDefinition {
         name: PERSISTENT_ACTIVATIONS,
@@ -312,7 +333,7 @@ pub struct Catalog;
 
 impl Catalog {
     pub fn definition(name: &str) -> Option<ConditionDefinition> {
-        // Exactly sixteen fixed protocol declarations, independent of graph/organization size.
+        // Exactly eighteen fixed protocol declarations, independent of graph/organization size.
         CATALOG.iter().find(|entry| entry.name == name).copied()
     }
 

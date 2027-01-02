@@ -233,6 +233,9 @@ which `DESCRIBE LICENSE` shows on every node; a lost connection to the service n
 The external key providers `storage.encryption.vault`, `storage.encryption.aws_kms`,
 `storage.encryption.google_kms` and `storage.encryption.azure_key_vault` are separate add-ons to
 `storage.encryption`, each with its own row, grant and grace.
+Audit logging likewise uses `audit.log` (collection and direct administrative reads of retained
+audit history) and `audit.log.streaming` (external delivery, requiring both grants), each with its
+own row, grant and grace in `DESCRIBE LICENSE`.
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;

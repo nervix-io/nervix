@@ -131,6 +131,36 @@ fn bolero_protocol_json_roundtrip() {
                 .usage
                 .capabilities
                 .insert(provider.to_owned(), ConditionValue::Known(provider_state));
+            let audit_collection_state = if (value >> 2).is_multiple_of(2) {
+                Capability::Enabled
+            } else {
+                Capability::Disabled
+            };
+            let audit_streaming_state = if (value >> 3).is_multiple_of(2) {
+                Capability::Enabled
+            } else {
+                Capability::Disabled
+            };
+            decision.conditions.usage.capabilities.insert(
+                AUDIT_LOG.to_owned(),
+                ConditionValue::Known(audit_collection_state),
+            );
+            decision.conditions.usage.capabilities.insert(
+                AUDIT_LOG_STREAMING.to_owned(),
+                ConditionValue::Known(audit_streaming_state),
+            );
+            let mut audit_transition = capability_transition(TransitionTrigger::Decision {
+                decision_id: id(u128::from(value).wrapping_add(1)),
+            });
+            audit_transition.transition_id = id(u128::from(value).wrapping_add(2));
+            audit_transition.affected = AffectedConditions::Capabilities(vec![
+                AffectedCapability {
+                    condition: AUDIT_LOG.to_owned(),
+                },
+                AffectedCapability {
+                    condition: AUDIT_LOG_STREAMING.to_owned(),
+                },
+            ]);
             decision.transitions = vec![
                 fixture_transition(TransitionTrigger::Decision {
                     decision_id: id(u128::from(value)),
@@ -138,6 +168,7 @@ fn bolero_protocol_json_roundtrip() {
                 capability_transition(TransitionTrigger::Decision {
                     decision_id: id(u128::from(value)),
                 }),
+                audit_transition,
             ];
             for status in [
                 DecisionStatus::Active,

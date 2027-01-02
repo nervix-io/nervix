@@ -1550,3 +1550,286 @@ fn a_suspension_and_the_end_of_the_term_keep_every_enabled_storage_capability_un
     assert_eq!(entry.transition.reason, TransitionReason::TermEnded);
     assert_eq!(entry.transition.started_at, term_ended.into_datetime());
 }
+
+#[test]
+fn audit_log_and_streaming_keep_independent_deadlines_across_regrant_and_snapshot_reload() {
+    use nervix_licensing_protocol::conditions::{AUDIT_LOG, AUDIT_LOG_STREAMING, Capability};
+    let fixture = enabling(&[AUDIT_LOG, AUDIT_LOG_STREAMING]);
+    let mut state = activated(&fixture);
+    let grace = capability_grace(&fixture);
+
+    // Withdraw streaming alone: collection remains enabled without a transition.
+    let streaming_removed = changing(
+        &fixture.decision,
+        &[(AUDIT_LOG_STREAMING, Capability::Disabled)],
+        10,
+        801,
+    );
+    let streaming_received = apply_decision(
+        &mut state,
+        &fixture,
+        &streaming_removed,
+        fixture.decision.decision_revision,
+    );
+    let streaming = keeping(&state, AUDIT_LOG_STREAMING);
+    assert_eq!(streaming.transition.affected, kept(&[AUDIT_LOG_STREAMING]));
+    assert_eq!(
+        streaming.transition.started_at,
+        streaming_received.into_datetime()
+    );
+    let streaming_deadline = streaming_received
+        .checked_add(grace)
+        .assured("the fixture grace fits the timestamp coordinate");
+    assert_eq!(
+        streaming.transition.deadline,
+        streaming_deadline.into_datetime()
+    );
+    assert_eq!(committed(&state).len(), 1);
+
+    // Withdraw collection later: starts its own transition without moving streaming's deadline.
+    let collection_removed = changing(
+        &streaming_removed,
+        &[(AUDIT_LOG, Capability::Disabled)],
+        20,
+        802,
+    );
+    let collection_received = apply_decision(
+        &mut state,
+        &fixture,
+        &collection_removed,
+        streaming_removed.decision_revision,
+    );
+    let collection = keeping(&state, AUDIT_LOG);
+    assert_eq!(collection.transition.affected, kept(&[AUDIT_LOG]));
+    let collection_deadline = collection_received
+        .checked_add(grace)
+        .assured("the fixture grace fits the timestamp coordinate");
+    assert_eq!(
+        collection.transition.deadline,
+        collection_deadline.into_datetime()
+    );
+    assert!(collection_deadline > streaming_deadline);
+    assert_eq!(keeping(&state, AUDIT_LOG_STREAMING), streaming);
+    assert_eq!(committed(&state).len(), 2);
+
+    // Snapshot / reload round trip through the durable storage codec rebuilds verified state and
+    // keeps both independent audit capability transitions intact.
+    let identity = state
+        .cluster_identity
+        .as_ref()
+        .verified("activated state has cluster identity")
+        .public();
+    let encoded = crate::durable_batch::DurableBatch::encode(record(&state), 65536)
+        .assured("licensing record encodes");
+    let restored_record: LicensingRecord =
+        crate::storage_decode(&encoded).assured("licensing record decodes");
+    assert_eq!(&restored_record, record(&state));
+    let restored_verification = restored_record.verify(&identity, &fixture.environment);
+    assert_eq!(restored_verification, state.licensing_verification);
+    assert!(
+        restored_verification
+            .as_ref()
+            .verified("verification rebuilt on reload")
+            .is_ok()
+    );
+    state.licensing = Some(nervix_primitives::sync::Arc::new(restored_record));
+    state.licensing_verification = restored_verification;
+    assert_eq!(keeping(&state, AUDIT_LOG_STREAMING), streaming);
+    assert_eq!(keeping(&state, AUDIT_LOG), collection);
+    assert_eq!(committed(&state).len(), 2);
+
+    // Re-enable collection alone: ends only collection's grace while keeping streaming's grace.
+    let collection_restored = changing(
+        &collection_removed,
+        &[(AUDIT_LOG, Capability::Enabled)],
+        5,
+        803,
+    );
+    apply_decision(
+        &mut state,
+        &fixture,
+        &collection_restored,
+        collection_removed.decision_revision,
+    );
+    assert_eq!(committed(&state).len(), 1);
+    assert_eq!(keeping(&state, AUDIT_LOG_STREAMING), streaming);
+
+    // Re-enable streaming: clears the remaining grace.
+    let both_restored = changing(
+        &collection_restored,
+        &[(AUDIT_LOG_STREAMING, Capability::Enabled)],
+        5,
+        804,
+    );
+    apply_decision(
+        &mut state,
+        &fixture,
+        &both_restored,
+        collection_restored.decision_revision,
+    );
+    assert!(committed(&state).is_empty());
+
+    // Simultaneous removal of both audit capabilities shares one transition in catalog order.
+    let both_removed = changing(
+        &both_restored,
+        &[
+            (AUDIT_LOG, Capability::Disabled),
+            (AUDIT_LOG_STREAMING, Capability::Disabled),
+        ],
+        10,
+        805,
+    );
+    apply_decision(
+        &mut state,
+        &fixture,
+        &both_removed,
+        both_restored.decision_revision,
+    );
+    let entries = committed(&state);
+    let [shared] = entries.as_slice() else {
+        panic!("simultaneous removal shares one transition: {entries:?}");
+    };
+    assert_eq!(
+        shared.transition.affected,
+        kept(&[AUDIT_LOG, AUDIT_LOG_STREAMING])
+    );
+}
+
+#[test]
+fn ended_or_narrowed_capability_transitions_never_resurrect_when_a_later_decision_echoes_them() {
+    use nervix_licensing_protocol::conditions::{
+        AUDIT_LOG, AUDIT_LOG_STREAMING, CAPABILITY_GRACE, Capability, ConditionDuration,
+        ConditionValue,
+    };
+    let fixture = enabling(&[AUDIT_LOG, AUDIT_LOG_STREAMING]);
+    let mut state = activated(&fixture);
+
+    // 1. Remove both audit capabilities together -> creates one shared transition.
+    let both_removed = changing(
+        &fixture.decision,
+        &[
+            (AUDIT_LOG, Capability::Disabled),
+            (AUDIT_LOG_STREAMING, Capability::Disabled),
+        ],
+        10,
+        821,
+    );
+    apply_decision(
+        &mut state,
+        &fixture,
+        &both_removed,
+        fixture.decision.decision_revision,
+    );
+    let entries = committed(&state);
+    let [shared] = entries.as_slice() else {
+        panic!("one shared transition keeps both audit capabilities");
+    };
+    let echoed_shared = shared.transition.clone();
+    assert!(!shared.acknowledged());
+
+    // 2. Service acknowledges the shared transition while re-enabling audit.log alone:
+    // audit.log's grace ends, leaving only audit.log.streaming under the acknowledged transition.
+    let mut collection_restored =
+        changing(&both_removed, &[(AUDIT_LOG, Capability::Enabled)], 5, 822);
+    collection_restored.transitions = vec![echoed_shared.clone()];
+    apply_decision(
+        &mut state,
+        &fixture,
+        &collection_restored,
+        both_removed.decision_revision,
+    );
+    let narrowed = keeping(&state, AUDIT_LOG_STREAMING);
+    assert!(narrowed.acknowledged());
+    assert_eq!(narrowed.transition.affected, kept(&[AUDIT_LOG_STREAMING]));
+    assert_eq!(committed(&state).len(), 1);
+
+    // 3. Remove audit.log again while the service still echoes the original un-narrowed shared
+    // transition (with an administrator extension on its deadline): audit.log.streaming receives
+    // the extended deadline on the narrowed transition, while audit.log gets its own new
+    // transition and is never re-added to the old one.
+    let mut extended_shared = echoed_shared.clone();
+    extended_shared.deadline = nervix_models::Timestamp::try_from(extended_shared.deadline)
+        .assured("shared deadline fits Timestamp")
+        .checked_add(std::time::Duration::from_secs(600))
+        .assured("extended deadline fits Timestamp")
+        .into_datetime();
+    let mut collection_removed_again = changing(
+        &collection_restored,
+        &[(AUDIT_LOG, Capability::Disabled)],
+        10,
+        823,
+    );
+    collection_removed_again.transitions = vec![extended_shared.clone()];
+    apply_decision(
+        &mut state,
+        &fixture,
+        &collection_removed_again,
+        collection_restored.decision_revision,
+    );
+    assert_eq!(committed(&state).len(), 2);
+    let streaming_after = keeping(&state, AUDIT_LOG_STREAMING);
+    assert_eq!(
+        streaming_after.transition.transition_id,
+        echoed_shared.transition_id
+    );
+    assert_eq!(
+        streaming_after.transition.affected,
+        kept(&[AUDIT_LOG_STREAMING]),
+        "acknowledgement must not restore a capability already ended by an earlier regrant"
+    );
+    assert_eq!(
+        streaming_after.transition.deadline, extended_shared.deadline,
+        "an administrator extension still updates the remaining active transition"
+    );
+    let collection_after = keeping(&state, AUDIT_LOG);
+    assert_ne!(
+        collection_after.transition.transition_id,
+        echoed_shared.transition_id
+    );
+    assert_eq!(collection_after.transition.affected, kept(&[AUDIT_LOG]));
+
+    // 4. Re-enable both capabilities (clearing every transition), then remove audit.log with
+    // zero grace while the service still echoes the old extended transition: the ended
+    // transition must never resurrect and grant extra time over the zero-grace removal.
+    let mut both_restored = changing(
+        &collection_removed_again,
+        &[
+            (AUDIT_LOG, Capability::Enabled),
+            (AUDIT_LOG_STREAMING, Capability::Enabled),
+        ],
+        5,
+        824,
+    );
+    both_restored.transitions = vec![extended_shared.clone()];
+    apply_decision(
+        &mut state,
+        &fixture,
+        &both_restored,
+        collection_removed_again.decision_revision,
+    );
+    assert!(committed(&state).is_empty());
+
+    let mut zero_grace_removal = changing(
+        &both_restored,
+        &[(AUDIT_LOG, Capability::Disabled)],
+        10,
+        825,
+    );
+    zero_grace_removal.conditions.operating.durations.insert(
+        CAPABILITY_GRACE.to_owned(),
+        ConditionValue::Known(ConditionDuration::Bounded { seconds: 0 }),
+    );
+    zero_grace_removal.transitions = vec![extended_shared];
+    apply_decision(
+        &mut state,
+        &fixture,
+        &zero_grace_removal,
+        both_restored.decision_revision,
+    );
+    let entries = committed(&state);
+    let [only] = entries.as_slice() else {
+        panic!("only the new zero-grace transition exists, never the ended one: {entries:?}");
+    };
+    assert_eq!(only.transition.affected, kept(&[AUDIT_LOG]));
+    assert_eq!(only.transition.started_at, only.transition.deadline);
+}

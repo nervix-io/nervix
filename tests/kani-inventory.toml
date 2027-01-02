@@ -1027,6 +1027,30 @@ timeout_seconds = 30
 witnesses = 4
 
 [[proof]]
+assumptions = "committed transition timestamps and committed licensing time lie in Timestamp, whose Ord is isomorphic to signed 64-bit Unix nanoseconds (i64); the proof instantiates the generic production effective_capability_grace over i64"
+bound = "every signed 64-bit Unix nanosecond i64 for transition start, deadline, current committed licensing time, optional ephemeral expiry, and both stop-gate boolean states"
+harness = "licensing::kani_proofs::effective_capability_grace_respects_stop_ephemeral_and_exact_deadline_boundaries"
+id = "licensing-capability-grace-boundaries"
+invariant = "a capability removal transition keeps its capability permitted if and only if the stop gate is open, committed licensing time is at or after transition start, and committed licensing time is strictly before the earlier of the transition deadline and any ephemeral expiry"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/licensing.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "both audit.log and audit.log.streaming verdicts come from one committed policy cut and carry Timestamp deadlines whose Ord is isomorphic to signed 64-bit Unix nanoseconds (i64); the proof instantiates the generic production AuditLogUse::verdict and CapabilityVerdict::and over i64"
+bound = "every pair of Enabled, Disabled, or full-width i64 PermittedUntil verdicts for audit.log and audit.log.streaming across both AuditLogUse::Collection and AuditLogUse::Streaming"
+harness = "licensing::kani_proofs::audit_log_verdict_enforces_streaming_conjunction_and_earliest_deadline"
+id = "licensing-audit-log-verdict"
+invariant = "AuditLogUse::Collection equals audit.log alone, while AuditLogUse::Streaming is Disabled whenever either capability is Disabled (including when audit.log.streaming is Enabled alone) and otherwise uses the exact earliest effective deadline"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/licensing.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
 assumptions = "rows are in the table only once Snowflake may have taken a request for them, which the emitter notes before it sends one; Snowflake documents that it does not run a statement again under a request ID under which it succeeded, so a repeat gets the first outcome; an earlier request of the write has ended when the next one runs, since the emitter manual names a request overtaken by its repeat as a way to store a row twice"
 bound = "every NonZeroU64 number of rows and every u64 number of rows an answer can state, from every state earlier attempts can leave, for a request that is not taken, appends its rows, is held back by its guard or fails, and an answer that arrives, is lost or states an impossible number"
 harness = "settlement::kani_proofs::a_write_is_settled_only_by_what_proves_its_outcome"

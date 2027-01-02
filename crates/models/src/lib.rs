@@ -715,7 +715,8 @@ pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};
 
 mod licensing;
 pub use licensing::{
-    ActivateLicense, LicensingConnectionState, LicensingConnectivity,
-    LicensingConnectivityPublication, LicensingStopReason, LicensingTransportFailure,
-    RefreshLicense, ReleaseLicense, RotateLicenseClusterKey,
+    ActivateLicense, AuditLogUse, CapabilityVerdict, LicensingConnectionState,
+    LicensingConnectivity, LicensingConnectivityPublication, LicensingStopReason,
+    LicensingTransportFailure, RefreshLicense, ReleaseLicense, RotateLicenseClusterKey,
+    effective_capability_grace,
 };

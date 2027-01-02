@@ -16,7 +16,8 @@ use meticulous::ResultExt as _;
 use nervix_consensus::LicensingSnapshot;
 use nervix_licensing_protocol::conditions::{Capability, FREE_POLICY, UsageConditions};
 use nervix_licensing_vocabulary::{CapabilityName, ExternalKeyProvider};
-use nervix_models::{LicensingStopReason, Timestamp};
+pub use nervix_models::{AuditLogUse, CapabilityVerdict};
+use nervix_models::{LicensingStopReason, Timestamp, effective_capability_grace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LicensingPolicy {
@@ -191,15 +192,10 @@ impl LicensingPolicy {
             "the embedded free policy holds known values, and verification refuses an extension \
              value for a catalog name",
         );
-        if state == Capability::Enabled {
-            return CapabilityVerdict::Enabled;
-        }
-        match self.capability_grants.get(&name) {
-            Some(deadline) => CapabilityVerdict::PermittedUntil {
-                deadline: *deadline,
-            },
-            None => CapabilityVerdict::Disabled,
-        }
+        CapabilityVerdict::from_state(
+            state == Capability::Enabled,
+            self.capability_grants.get(&name).copied(),
+        )
     }
 
     /// When the grace of each catalog capability a committed transition keeps at committed
@@ -210,21 +206,30 @@ impl LicensingPolicy {
         let Some(initialized) = &self.snapshot.initialized else {
             return grants;
         };
-        if self.processing_stop().is_some() {
-            return grants;
-        }
+        let stopped = self.processing_stop().is_some();
         let now = initialized.record.licensing_time;
-        for (transition, until, _) in self.transitions() {
-            if transition.started_at > now.into_datetime() || until <= now {
-                continue;
+        let ephemeral_expires_at = match &initialized.record.mode {
+            nervix_consensus::LicensingMode::Activated(activation) => {
+                activation.binding.ephemeral_expires_at
             }
+            nervix_consensus::LicensingMode::Free { .. }
+            | nervix_consensus::LicensingMode::Released(_) => None,
+        };
+        for (transition, until, _) in self.transitions() {
+            let started_at = Timestamp::try_from(transition.started_at)
+                .assured("committed transition start fits Timestamp");
+            let Some(effective_until) =
+                effective_capability_grace(started_at, until, ephemeral_expires_at, now, stopped)
+            else {
+                continue;
+            };
             for name in CapabilityName::ALL {
                 if !transition.affected.keeps_capability(name.as_str()) {
                     continue;
                 }
                 let latest = match grants.get(&name) {
-                    Some(earlier) => until.max(*earlier),
-                    None => until,
+                    Some(earlier) => effective_until.max(*earlier),
+                    None => effective_until,
                 };
                 grants.insert(name, latest);
             }
@@ -236,54 +241,6 @@ impl LicensingPolicy {
         match self.state {
             PolicyState::Stopped { reason } => Some(reason),
             _ => None,
-        }
-    }
-}
-
-/// A capability's state for its owner. A capability whose removal affects existing use, such as
-/// `storage.encryption` or one of its external key providers, stays permitted until its removal
-/// grace ends; `licensing.dummy`, whose removal affects nothing, is only ever enabled or disabled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapabilityVerdict {
-    Enabled,
-    Disabled,
-    PermittedUntil { deadline: Timestamp },
-}
-
-impl CapabilityVerdict {
-    /// The state `DESCRIBE LICENSE` reports; a permitted capability also reports its deadline.
-    pub fn state_name(self) -> &'static str {
-        match self {
-            Self::Enabled => "enabled",
-            Self::Disabled => "disabled",
-            Self::PermittedUntil { .. } => "permitted",
-        }
-    }
-
-    pub fn permitted_until(self) -> Option<Timestamp> {
-        match self {
-            Self::PermittedUntil { deadline } => Some(deadline),
-            Self::Enabled | Self::Disabled => None,
-        }
-    }
-
-    /// The verdict of a use that needs both this capability and `other`: disabled when either is,
-    /// permitted until the earlier deadline when either is permitted only under a removal grace,
-    /// and enabled when both are.
-    pub fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Disabled, _) | (_, Self::Disabled) => Self::Disabled,
-            (
-                Self::PermittedUntil { deadline: first },
-                Self::PermittedUntil { deadline: second },
-            ) => Self::PermittedUntil {
-                deadline: first.min(second),
-            },
-            (Self::PermittedUntil { deadline }, Self::Enabled)
-            | (Self::Enabled, Self::PermittedUntil { deadline }) => {
-                Self::PermittedUntil { deadline }
-            }
-            (Self::Enabled, Self::Enabled) => Self::Enabled,
         }
     }
 }
@@ -363,6 +320,17 @@ impl LicensingPolicy {
             KeyProviderKind::Local => CapabilityVerdict::Enabled,
             KeyProviderKind::External(provider) => self.capability(provider.capability()),
         }
+    }
+
+    /// The verdict of one audit logging use, judged with this one cut: `audit.log` alone for
+    /// collection and direct administrative reads of retained history, and `audit.log` together
+    /// with `audit.log.streaming` for external delivery. A streaming grant on its own authorizes
+    /// no export, and overlapping removal graces end at the earliest effective deadline.
+    pub fn audit_log(&self, used: AuditLogUse) -> CapabilityVerdict {
+        used.verdict(
+            self.capability(CapabilityName::AuditLog),
+            self.capability(CapabilityName::AuditLogStreaming),
+        )
     }
 }
 
@@ -994,5 +962,208 @@ mod tests {
         policy.state = PolicyState::Stopped { reason };
         assert_eq!(policy.state_name(), "stopped");
         assert_eq!(policy.processing_stop(), Some(reason));
+    }
+
+    #[test]
+    fn audit_log_verdicts_cover_all_four_combinations_and_separate_listed_from_effective_streaming()
+    {
+        let none = free_policy();
+        assert_eq!(
+            none.capability(CapabilityName::AuditLog),
+            CapabilityVerdict::Disabled
+        );
+        assert_eq!(
+            none.capability(CapabilityName::AuditLogStreaming),
+            CapabilityVerdict::Disabled
+        );
+        assert_eq!(
+            none.audit_log(AuditLogUse::Collection),
+            CapabilityVerdict::Disabled
+        );
+        assert_eq!(
+            none.audit_log(AuditLogUse::Streaming),
+            CapabilityVerdict::Disabled
+        );
+
+        let collection_only = granting(&[CapabilityName::AuditLog]);
+        assert_eq!(
+            collection_only.audit_log(AuditLogUse::Collection),
+            CapabilityVerdict::Enabled
+        );
+        assert_eq!(
+            collection_only.audit_log(AuditLogUse::Streaming),
+            CapabilityVerdict::Disabled
+        );
+
+        // Listed vs effective permission: audit.log.streaming listed as enabled without audit.log
+        // authorizes no export.
+        let streaming_only = granting(&[CapabilityName::AuditLogStreaming]);
+        assert_eq!(
+            streaming_only.capability(CapabilityName::AuditLog),
+            CapabilityVerdict::Disabled
+        );
+        assert_eq!(
+            streaming_only.capability(CapabilityName::AuditLogStreaming),
+            CapabilityVerdict::Enabled,
+            "the raw capability row still reports the listed grant"
+        );
+        assert_eq!(
+            streaming_only.audit_log(AuditLogUse::Collection),
+            CapabilityVerdict::Disabled
+        );
+        assert_eq!(
+            streaming_only.audit_log(AuditLogUse::Streaming),
+            CapabilityVerdict::Disabled,
+            "streaming alone authorizes no export"
+        );
+
+        let both = granting(&[CapabilityName::AuditLog, CapabilityName::AuditLogStreaming]);
+        assert_eq!(
+            both.audit_log(AuditLogUse::Collection),
+            CapabilityVerdict::Enabled
+        );
+        assert_eq!(
+            both.audit_log(AuditLogUse::Streaming),
+            CapabilityVerdict::Enabled
+        );
+    }
+
+    #[test]
+    fn audit_log_uses_earliest_effective_grace_and_preserves_collection_when_streaming_ends() {
+        let earlier = deadline(60);
+        let later = deadline(120);
+
+        // Both under removal grace with streaming ending first.
+        let mut policy = free_policy();
+        policy
+            .capability_grants
+            .insert(CapabilityName::AuditLog, later);
+        policy
+            .capability_grants
+            .insert(CapabilityName::AuditLogStreaming, earlier);
+        assert_eq!(
+            policy.audit_log(AuditLogUse::Collection),
+            CapabilityVerdict::PermittedUntil { deadline: later }
+        );
+        assert_eq!(
+            policy.audit_log(AuditLogUse::Streaming),
+            CapabilityVerdict::PermittedUntil { deadline: earlier }
+        );
+
+        // Both under removal grace with collection ending first.
+        let mut collection_first = free_policy();
+        collection_first
+            .capability_grants
+            .insert(CapabilityName::AuditLog, earlier);
+        collection_first
+            .capability_grants
+            .insert(CapabilityName::AuditLogStreaming, later);
+        assert_eq!(
+            collection_first.audit_log(AuditLogUse::Collection),
+            CapabilityVerdict::PermittedUntil { deadline: earlier }
+        );
+        assert_eq!(
+            collection_first.audit_log(AuditLogUse::Streaming),
+            CapabilityVerdict::PermittedUntil { deadline: earlier }
+        );
+
+        // Streaming removed while collection remains enabled: collection stays enabled, streaming
+        // uses its own grace.
+        let mut streaming_grace = granting(&[CapabilityName::AuditLog]);
+        streaming_grace
+            .capability_grants
+            .insert(CapabilityName::AuditLogStreaming, earlier);
+        assert_eq!(
+            streaming_grace.audit_log(AuditLogUse::Collection),
+            CapabilityVerdict::Enabled
+        );
+        assert_eq!(
+            streaming_grace.audit_log(AuditLogUse::Streaming),
+            CapabilityVerdict::PermittedUntil { deadline: earlier }
+        );
+
+        // Collection removed while streaming remains listed as enabled: both uses end at
+        // collection's deadline.
+        let mut collection_grace = granting(&[CapabilityName::AuditLogStreaming]);
+        collection_grace
+            .capability_grants
+            .insert(CapabilityName::AuditLog, earlier);
+        assert_eq!(
+            collection_grace.audit_log(AuditLogUse::Collection),
+            CapabilityVerdict::PermittedUntil { deadline: earlier }
+        );
+        assert_eq!(
+            collection_grace.audit_log(AuditLogUse::Streaming),
+            CapabilityVerdict::PermittedUntil { deadline: earlier }
+        );
+
+        // Offline persistent freeze (Lapsed) preserves existing granted capabilities, unlike
+        // ephemeral stop.
+        let mut lapsed = granting(&[CapabilityName::AuditLog, CapabilityName::AuditLogStreaming]);
+        lapsed.state = PolicyState::Lapsed;
+        assert_eq!(lapsed.state_name(), "lapsed");
+        assert_eq!(
+            lapsed.audit_log(AuditLogUse::Collection),
+            CapabilityVerdict::Enabled
+        );
+        assert_eq!(
+            lapsed.audit_log(AuditLogUse::Streaming),
+            CapabilityVerdict::Enabled
+        );
+    }
+
+    #[test]
+    fn bolero_audit_log_verdict() {
+        const AUDIT: [CapabilityName; 2] =
+            [CapabilityName::AuditLog, CapabilityName::AuditLogStreaming];
+        bolero::check!()
+            .with_iterations(128)
+            .with_max_len(32)
+            .for_each(|input: &[u8]| {
+                let byte = |index: usize| input.get(index).copied().unwrap_or(0);
+                let mut policy = free_policy();
+                let mut states = BTreeMap::new();
+                for (index, name) in AUDIT.into_iter().enumerate() {
+                    let deadline_byte = index
+                        .checked_add(AUDIT.len())
+                        .assured("two audit capabilities index four bytes");
+                    let grace_end = deadline(u64::from(byte(deadline_byte)));
+                    let state = match byte(index) % 3 {
+                        0 => {
+                            policy.conditions.capabilities.insert(
+                                name.as_str().to_owned(),
+                                ConditionValue::Known(Capability::Enabled),
+                            );
+                            CapabilityVerdict::Enabled
+                        }
+                        1 => CapabilityVerdict::Disabled,
+                        _ => {
+                            policy.capability_grants.insert(name, grace_end);
+                            CapabilityVerdict::PermittedUntil {
+                                deadline: grace_end,
+                            }
+                        }
+                    };
+                    states.insert(name, state);
+                }
+                let collection_needed = BTreeSet::from([CapabilityName::AuditLog]);
+                let streaming_needed =
+                    BTreeSet::from([CapabilityName::AuditLog, CapabilityName::AuditLogStreaming]);
+                assert_eq!(
+                    policy.audit_log(AuditLogUse::Collection),
+                    oracle(&states, &collection_needed)
+                );
+                assert_eq!(
+                    policy.audit_log(AuditLogUse::Streaming),
+                    oracle(&states, &streaming_needed)
+                );
+                for name in AUDIT {
+                    assert_eq!(
+                        policy.capability(name),
+                        states[&name],
+                        "{name:?} preserves its listed state"
+                    );
+                }
+            });
     }
 }

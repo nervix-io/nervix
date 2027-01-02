@@ -154,7 +154,7 @@ module RubySuite
         assert_nil license_inspection.table
         license_counts = license_inspection.counts
         assert_instance_of NX::InspectionCounts, license_counts
-        assert_equal [0, 7], [license_counts.branches, license_counts.rows]
+        assert_equal [0, 9], [license_counts.branches, license_counts.rows]
         assert_operator license_counts.bytes, :>, 0
         assert_nil license_counts.private_state_bytes
         assert_nil license_counts.shared_state_input_bytes
@@ -170,7 +170,7 @@ module RubySuite
         assert_operator license_unit.origin_generation, :>=, 0
         assert_operator license_unit.origin_revision, :>=, 0
         assert_equal NX::InspectionStage::STORED, license_unit.origin_stage
-        assert_equal 7, license_unit.counts.rows
+        assert_equal 9, license_unit.counts.rows
         summary, _, transitions = license_unit.sections
         assert_instance_of NX::InspectionSection, summary
         assert_equal 'summary', summary.name
