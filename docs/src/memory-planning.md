@@ -46,7 +46,7 @@ nothing, and no change is refused for its figure. What a node's graphs may reall
 | Reingestor | What `COLLECT FOR` gathers from each input relay, all branches together | Its `MAX BATCH SIZE` |
 | | What each route gathers for a branch: once for each input relay, and once more where their rows meet | The route's `MAX BATCH SIZE` |
 | Processor | What `COLLECT FOR` gathers from each input relay for a branch | Its `MAX BATCH SIZE` |
-| | The input of each branch that waits for [`REQUIRED WAIT`](processors.md#materialized-relay-state) state | Nothing |
+| | The input of each branch that waits for [`REQUIRED WAIT`](processors.md#materialized-relay-state) state | One batch: `COLLECT FOR`'s `MAX BATCH SIZE` when present, otherwise the largest `MAX BATCH SIZE` written to the input relays |
 | | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | Generator | What each route gathers for a branch | The route's `MAX BATCH SIZE` |
 | Deduplicator | The keys each branch remembers | Nothing |
@@ -74,8 +74,9 @@ Four of these in more detail:
 - The rows of a reorderer wait for their turn in the route's buffer. They leave in order after
   `MAX TIME` or when the route flushes, whichever comes first, so the route's `MAX BATCH SIZE` limits
   them.
-- A processor reads on while a branch waits for state, so its waiting input can grow. An emitter or a
-  reingestor stops reading instead.
+- Once a processor branch parks a batch for `REQUIRED WAIT`, it stops reading further input for that
+  branch until its state arrives, so each branch holds at most one waiting batch. An emitter or a
+  reingestor stops reading for the whole graph node instead, holding one batch across all branches.
 - An emitter keeps rows for its error arms only when an arm reads more than `error` and the records it
   sends do not hold those rows already. That is so when it constructs its records, or reads
   materialized state.
