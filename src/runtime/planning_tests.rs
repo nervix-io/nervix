@@ -30,6 +30,10 @@ use nervix_primitives::sync::Arc;
 use nonzero_ext::nonzero;
 
 use super::*;
+use crate::runtime::{
+    parametrizer_partition::transition_tests::{changed_epoch, direct, first_epoch},
+    test_fixtures::scheduled_domains::tenant_window,
+};
 
 fn named<N>(raw: &str) -> N
 where
@@ -2473,4 +2477,193 @@ fn window_route_demands_are_offset_by_the_routes_written_before_them() {
     for route in &output_routes.routes {
         assert!(route.construction.assignments.is_empty());
     }
+}
+
+/// A node that runs every partition of the window `counts`, which runs once for each tenant.
+struct WindowNode {
+    name: ClusterNodeName,
+    runtime: Runtime,
+    domain: DomainName,
+}
+
+impl WindowNode {
+    fn new() -> Self {
+        Self {
+            name: named("node-1"),
+            runtime: Runtime::default(),
+            domain: domain("default"),
+        }
+    }
+
+    /// The revision in which the partition count of the window is what `epoch` says.
+    fn revision(
+        &self,
+        epoch: &nervix_models::ParametrizerPartitionEpoch,
+    ) -> Arc<ExecutionRevision> {
+        let window_and_its_relays = [
+            test_tenant_relay("incoming", None),
+            test_tenant_relay("totals", None),
+            tenant_window(),
+        ];
+        test_repartitioning_revision(&self.domain, epoch, window_and_its_relays)
+    }
+
+    /// Binds the plan of `unit` for `revision` on this node, which has the plans `previous`, as a
+    /// change does when it replaces the unit.
+    async fn bind(
+        &self,
+        revision: &ExecutionRevision,
+        unit: Unit,
+        previous: &HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
+    ) -> StdArc<PublishedProcessorPlan> {
+        let mut relay_schemas = HashMap::default();
+        let mut relay_services = HashMap::default();
+        let mut relay_parametrizations = HashMap::default();
+        for (relay, planned) in &revision.activation.relays {
+            relay_schemas.insert(relay.clone(), planned.schema.clone());
+            relay_services.insert(relay.clone(), test_relay_boundary_services());
+            relay_parametrizations.insert(relay.clone(), planned.parametrization.clone());
+        }
+        let mut plans = bind_published_processor_plans(
+            &revision.processors.processors,
+            ProcessorPlanBindingContext {
+                runtime: &self.runtime,
+                domain: &self.domain,
+                local_node_id: Some(&self.name),
+                relay_schemas: &relay_schemas,
+                relay_services: &relay_services,
+                relay_parametrizations: &relay_parametrizations,
+                materialized_stream_specs: &HashMap::default(),
+                lookups: &HashMap::default(),
+                udfs: None,
+                nodes: &revision.nodes,
+                unit: Some(unit),
+                previous,
+            },
+        )
+        .await
+        .assured("the fixture's window binds");
+        plans
+            .remove(&window_unit(unit))
+            .assured("the revision runs the unit")
+    }
+}
+
+fn window_unit(unit: Unit) -> NodeUnitRef {
+    let window = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("counts"));
+    NodeUnitRef::new(window, unit)
+}
+
+/// The compiled program of the window's one route.
+fn window_program(plan: &PublishedProcessorPlan) -> &Arc<VmCompiledProgram> {
+    let window = plan
+        .template
+        .processors
+        .get(&named::<ModelName>("counts"))
+        .assured("the plan is one of the window's");
+    let RelayProcessorOperationTemplate::WindowProcessor {
+        compiled_aggregates,
+        ..
+    } = &window.operation
+    else {
+        panic!("the fixture's processor is a window");
+    };
+    let [route] = compiled_aggregates.as_slice() else {
+        panic!("the fixture's window has one route");
+    };
+    &route.route.argument_program
+}
+
+/// Whether the units of `one` and `other` run the same programs, which the node prepared once.
+fn share_programs(one: &PublishedProcessorPlan, other: &PublishedProcessorPlan) -> bool {
+    Arc::ptr_eq(window_program(one), window_program(other))
+}
+
+/// The table of `plans` that a walk begins at the plan of `first`. Each process draws the order of
+/// its hash tables anew, so a walk can begin at any plan.
+fn table_beginning_at(
+    first: &NodeUnitRef,
+    plans: &BTreeMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
+) -> HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>> {
+    for seed in 0..1024 {
+        let mut table = HashMap::with_hasher(RandomState::with_seeds(seed, 0, 0, 0));
+        for (owner, plan) in plans {
+            table.insert(owner.clone(), plan.clone());
+        }
+        if table.keys().next() == Some(first) {
+            return table;
+        }
+    }
+    panic!("one of many orders of a small table begins at each of its plans");
+}
+
+/// A change replaces the units of a processor one at a time. Until it has replaced the last one,
+/// the node has plans of the new definition beside plans of the one that ends. It still prepares
+/// the new definition only once: every later unit takes the programs of the first, at whichever
+/// plan a walk of the table begins.
+#[nervix_primitives::test]
+async fn a_change_prepares_a_processor_once_for_all_units_it_replaces() {
+    let node = WindowNode::new();
+    let installed = node.revision(&first_epoch(direct(4)));
+    let desired = node.revision(&changed_epoch(direct(4), direct(8)));
+    let first = Unit::partition(0);
+
+    let ending = node.bind(&installed, first, &HashMap::default()).await;
+    let mut plans = BTreeMap::from([(window_unit(first), ending.clone())]);
+    for index in 1..4 {
+        let unit = Unit::partition(index);
+        let table = table_beginning_at(&window_unit(first), &plans);
+        let plan = node.bind(&installed, unit, &table).await;
+        assert!(share_programs(&plan, &ending));
+        plans.insert(window_unit(unit), plan);
+    }
+
+    let table = table_beginning_at(&window_unit(first), &plans);
+    let prepared = node.bind(&desired, first, &table).await;
+    assert!(
+        !share_programs(&prepared, &ending),
+        "the programs of the definition that ends are not those of the new one"
+    );
+    plans.insert(window_unit(first), prepared.clone());
+
+    for index in 1..8 {
+        let unit = Unit::partition(index);
+        let mut replaced = None;
+        for beginning in plans.keys() {
+            let table = table_beginning_at(beginning, &plans);
+            let plan = node.bind(&desired, unit, &table).await;
+            assert!(
+                share_programs(&plan, &prepared),
+                "{unit:?} takes what the first unit prepared when a walk begins at {beginning:?}"
+            );
+            replaced = Some(plan);
+        }
+        plans.insert(
+            window_unit(unit),
+            replaced.assured("the node has the plans of the installed revision"),
+        );
+    }
+}
+
+/// While a smaller count takes effect, a processor keeps the units that still hold keys. Once those
+/// have moved, the processor has these units no more, and its definition is still the same. A unit
+/// that comes to a node then takes what the node prepared for the unit that ended there.
+#[nervix_primitives::test]
+async fn a_unit_takes_the_programs_of_a_unit_its_processor_no_longer_has() {
+    let node = WindowNode::new();
+    let shrinking = changed_epoch(direct(4), direct(2));
+    let mut shrunk = shrinking.clone();
+    shrunk.transition = None;
+    let ended = Unit::partition(3);
+
+    let held = node
+        .bind(&node.revision(&shrinking), ended, &HashMap::default())
+        .await;
+    let plans = BTreeMap::from([(window_unit(ended), held.clone())]);
+    let table = table_beginning_at(&window_unit(ended), &plans);
+    let arrived = node
+        .bind(&node.revision(&shrunk), Unit::partition(0), &table)
+        .await;
+
+    assert!(share_programs(&arrived, &held));
 }
