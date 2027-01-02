@@ -54,7 +54,7 @@ const DEFERRED_COMMAND_CAPACITY: usize = 3;
 /// so it answers them at once while one of its events runs.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CheckpointsWithoutLiveState {
-    backup_cut: bool,
+    pub(super) backup_cut: bool,
     ownership_handoff: bool,
 }
 

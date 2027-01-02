@@ -37,6 +37,7 @@ use super::{
     relay_readers::{
         KeptReaders, ReaderEnd, ReaderHold, ReaderRegistration, RelayRuntimeFanIn, UnreadBatch,
     },
+    relay_waits::UnitWaits,
     *,
 };
 use crate::runtime_drain_count::DrainCount;
@@ -66,6 +67,9 @@ pub(in crate::runtime) struct RelayUnit {
     tenure_rx: watch::Receiver<UnitTenure>,
     /// The metric series the unit records into while this node owns it.
     owned: ArcSwapOption<OwnedUnitMetrics>,
+    /// Where the unit's senders on this node count, whoever owns the unit. The series stay with the
+    /// execution when the unit moves, so the waits of the move can still be read here.
+    waits: UnitWaits,
 }
 
 /// The metric series of a relay unit this node owns, for as long as it owns the unit.
@@ -208,6 +212,7 @@ impl RelayUnit {
             tenure,
             tenure_rx,
             owned: ArcSwapOption::empty(),
+            waits: UnitWaits::new(),
         })
     }
 
@@ -455,6 +460,7 @@ impl RelayUnit {
             self.owner.store(StdArc::new(OwnerRoute::to(None, None)));
             former.replaced.cancel();
         }
+        self.waits.begin();
         for left in self.replace_remote_readers(readers) {
             left.withdraw(RouteChange::Planned);
         }
@@ -474,6 +480,12 @@ impl RelayUnit {
         for route in ended.routes.values() {
             route.withdraw(RouteChange::Planned);
         }
+        self.waits.end();
+    }
+
+    /// Where the unit's senders on this node count.
+    pub(super) fn waits(&self) -> &UnitWaits {
+        &self.waits
     }
 
     pub(super) fn owned_metrics(&self) -> Option<StdArc<OwnedUnitMetrics>> {

@@ -699,6 +699,7 @@ pub enum Identifier {
     Uri,
     Username,
     Warehouse,
+    WorkloadServiceAccount,
     WriteBufferSize,
     WriteEndpoint,
 }

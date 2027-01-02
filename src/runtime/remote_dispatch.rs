@@ -665,8 +665,15 @@ impl RemoteDispatcher {
     /// The instant a delivery starting now must be admitted by: one bound covers taking its charge,
     /// holding its grant and waiting for its admission.
     pub(super) fn delivery_deadline(&self, timing: nervix_models::RemoteAckTiming) -> Instant {
-        Instant::now()
-            .checked_add(timing.remote_relay_total_timeout)
+        Self::delivery_deadline_from(Instant::now(), timing)
+    }
+
+    /// As [`Self::delivery_deadline`], for a delivery that starts at `now`.
+    pub(super) fn delivery_deadline_from(
+        now: Instant,
+        timing: nervix_models::RemoteAckTiming,
+    ) -> Instant {
+        now.checked_add(timing.remote_relay_total_timeout)
             .assured("the fixed relay admission bound fits the monotonic clock")
     }
 

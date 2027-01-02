@@ -103,7 +103,8 @@ nervix_messages_total{domain="prod",target_kind="RELAY",target="tenant_events",p
 `messages_total received relay=tenant_events partition=1 physical_node=node-2 total=17 ...`.
 Every `RELAY` series a partitioned relay records names one of its partitions, so such a relay has no
 `RELAY` series with `partition="-"`. A partition's series exist on the node that owns it and are
-withdrawn when that owner ends, as when the partition moves to another node.
+withdrawn when that owner ends, as when the partition moves to another node. The two families about
+[waiting senders](#waiting-senders) exist on every node that sends into the partition as well.
 
 Processor input, output, latency and branch-aggregated series carry the processor unit's partition.
 `DESCRIBE` gathers those series from each unit's execution owner; state replicas do not repeat a
@@ -168,6 +169,10 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_delivery_latency_seconds`: histogram of delivery latency between graph nodes
 - `nervix_relay_buffer_len`: histogram of how many batches one branch's part of a relay holds on the
   relay's owner
+- `nervix_relay_wait_seconds`: histogram of how long senders on the physical node waited for their
+  place in a relay, described under [Waiting Senders](#waiting-senders)
+- `nervix_relay_waiting_senders`: senders on the physical node that wait for their place in a relay
+  now
 - `nervix_branches`: live branches with at least one runtime part on the physical node
 - `nervix_entrypoint_branches`: branches currently retained by each parametrized ingestor or
   reingestor route on the physical node, labelled by `domain`, `target_kind`, `target`,
@@ -260,10 +265,12 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_jemalloc_retained_bytes`: retained virtual-memory mapping bytes
 
 Histograms follow Prometheus conventions and include `_bucket`, `_sum`, and `_count` series.
-Delivery latency and relay buffer occupancy use these bucket boundaries:
+Delivery latency, relay buffer occupancy and the waits of senders use these bucket boundaries:
 
 - delivery latency seconds: `0.001`, `0.005`, `0.01`, `0.05`, `0.1`, `0.5`, `1`, `5`, `30`, `+Inf`
 - relay buffer length: `1`, `2`, `4`, `8`, `16`, `32`, `64`, `128`, `256`, `512`, `1024`, `2048`, `+Inf`
+- relay wait seconds: `0`, `0.001`, `0.005`, `0.01`, `0.05`, `0.1`, `0.5`, `1`, `5`, `30`, `120`,
+  `600`, `3600`, `+Inf`
 
 Prometheus receives raw values only. The `/metrics` endpoint is encoded by the Prometheus client registry, not by Nervix internal summary state. Prometheus should compute external queries, alerts, and dashboards with normal PromQL aggregation.
 
@@ -496,6 +503,61 @@ wall-clock reading, and the Prometheus histogram takes the batch in one flush.
   percentiles.
 - The Prometheus histogram receives every latency in seconds and counts it in the boundaries
   listed under [Raw Metrics](#raw-metrics); a latency above 30 seconds counts only in `+Inf`.
+
+## Waiting Senders
+
+When the reader of a branch is slow, whoever sends into that branch has to wait. Two figures show
+this for each relay:
+
+| Family | Kind | Meaning |
+| --- | --- | --- |
+| `nervix_relay_waiting_senders` | Gauge | The senders that wait for their place in the relay now. |
+| `nervix_relay_wait_seconds` | Histogram | How long each send waited for its place. A send that found it free counts as zero. |
+
+For example, relay `orders` has 50 branches, and the reader of one of them is stuck. The sender of
+that branch waits, so the gauge goes to `1` and stays there until the reader moves again. The other
+49 branches flow, so nearly every send of the last minute waited zero seconds. Once the reader moves,
+the gauge falls to `0`, and the histogram gains one long wait.
+
+A sender waits, and counts, while
+
+- its branch has no free place in the relay, or other batches of the branch go first;
+- a planned change holds the relay, such as an `ALTER`, a move to another node or a new partition
+  count;
+- the relay's owner does not run the relay yet, or an active reader of it has no node.
+
+Waits for memory, for the network and for acknowledgements do not count here. [Memory Room Of The
+Server](#memory-room-of-the-server) and [Interconnection Metrics](#interconnection-metrics) show
+those.
+
+Both families carry the [labels](#metric-labels) of a relay's own series, with
+`direction="concrete"`. A partitioned relay has a series for each partition. No label names a branch.
+
+**Across nodes.** Each node reports the senders that wait on it, and a sender waits on one node at a
+time, so the sum of the gauge over all nodes is the number of waiting senders in the cluster. The
+producers of a branch on another node take turns in the owner's line: the one whose turn it is
+counts on the owner's node, and those behind it count on their own. The histogram counts a batch that
+goes to an owner on another node once on each of the two nodes, and a batch that travels in several
+parts once for each part.
+
+**When a wait counts.** The gauge counts a wait while it lasts, and the histogram counts it when it
+ends. Any end counts: the sender got its place, gave up or was cancelled, or the relay stopped. Only
+the gauge therefore shows a sender that is stuck for good. The bucket `le="0"` holds exactly the
+sends that found their place free, so this is the share of the sends that had to wait:
+
+```text
+1 - sum(rate(nervix_relay_wait_seconds_bucket{relay="orders",le="0"}[5m]))
+  / sum(rate(nervix_relay_wait_seconds_count{relay="orders"}[5m]))
+```
+
+**Where the series exist.** The relay's owner has both series from the moment it owns the relay, so
+they are there before the first batch. Any other node has them from its first send into the relay.
+They leave a node when the relay stops running there, and a restarted node counts from zero. A node
+that gives a relay to another one keeps the series of its own senders, so the waits that a move
+caused can still be read there. A partition that a smaller partition count leaves behind keeps its
+series too, with no waiting sender, until the relay stops. Nothing replicates them.
+
+`DESCRIBE RELAY` shows both figures of every node under [`relay_waits`](#describe-metrics).
 
 ## Interconnection Metrics
 
@@ -977,8 +1039,8 @@ and the one- and fifteen-minute wall EMA rates. Their domain-rate fields are `-`
 observations have no domain timestamp. Duration histograms print `count` and `sum_seconds`.
 The emitter preparation summaries and the ingestor's scalar lines are described below.
 
-Publish, commit, poll and transport-settlement durations share finite buckets of `0.001`, `0.005`,
-`0.01`, `0.05`, `0.1`, `0.5`, `1`, `5` and `30` seconds, followed by `+Inf`.
+Publish, commit, sign-in, poll and transport-settlement durations share finite buckets of `0.001`,
+`0.005`, `0.01`, `0.05`, `0.1`, `0.5`, `1`, `5` and `30` seconds, followed by `+Inf`.
 
 ### Connector-declared events
 
@@ -1037,6 +1099,30 @@ These two lines show two successful publish attempts on the node running `notifi
 destination:
   nervix_emitter_publish_attempts_total{domain="prod",emitter="notifications_out",physical_node_id="node-1",instance="-",connector="REDIS",entity="PUBSUB",operation="publish",outcome="succeeded"} total=2 wall_rate_per_sec=0.5 domain_rate_per_sec=- wall_rate_ema_1m_per_sec=0.4 wall_rate_ema_15m_per_sec=0.1 domain_rate_ema_1m_per_sec=- domain_rate_ema_15m_per_sec=-
   nervix_emitter_publish_duration_seconds{domain="prod",emitter="notifications_out",physical_node_id="node-1",instance="-",connector="REDIS",entity="PUBSUB",operation="publish"} count=2 sum_seconds=0.003
+```
+
+### Sign-in attempts
+
+Some clients name an identity instead of a secret, and the node obtains their credential itself. A
+BigQuery client with `workload_service_account` is the only one today: it first asks for the
+machine's own token and then for one of the service account
+([Signing in to BigQuery](./emitters.md#signing-in-to-bigquery)). Only an emitter of such a client
+has these two families. Their children appear at zero when it starts.
+
+| Family | Additional labels | Meaning |
+| --- | --- | --- |
+| `nervix_emitter_sign_in_attempts_total` | `step="machine_identity\|service_account"`, `outcome="succeeded\|transient\|misconfigured"` | Requests sent to sign in, one for each step that started. `misconfigured` is a refusal that someone has to repair, such as a missing permission to act as the service account. Everything that can pass by itself is `transient`: no answer in time, an unusable answer, a request to slow down, or an attempt that a stop or a move cut off. |
+| `nervix_emitter_sign_in_duration_seconds` | `step` | Elapsed wall seconds of each of those requests, including the failed ones. |
+
+Emitters of one client on a node share a token, so the emitter that signed in counts the requests
+and the others count none. The publish attempt that waits for a sign-in counts the wait in its own
+duration. In this example, the emitter has signed in three times and was refused once:
+
+```text
+destination:
+  nervix_emitter_sign_in_attempts_total{domain="prod",emitter="archive_readings",physical_node_id="node-1",instance="-",connector="BIGQUERY",entity="TABLE",step="service_account",outcome="succeeded"} total=3
+  nervix_emitter_sign_in_attempts_total{domain="prod",emitter="archive_readings",physical_node_id="node-1",instance="-",connector="BIGQUERY",entity="TABLE",step="service_account",outcome="misconfigured"} total=1
+  nervix_emitter_sign_in_duration_seconds{domain="prod",emitter="archive_readings",physical_node_id="node-1",instance="-",connector="BIGQUERY",entity="TABLE",step="service_account"} count=4 sum_seconds=0.52
 ```
 
 ### Emitter outcomes and lifecycle
@@ -1310,7 +1396,8 @@ such as an `HTTP ENDPOINT` ingestor, has no single owner, so the node that recei
 INGESTOR` answers for its own instance. The `source:` and `destination:` sections report [connector
 interactions](#connector-interaction-metrics). Node traffic is grouped under `incoming_edges` and
 `outgoing_edges`. Relay descriptions keep how full the places of the relay's branches are under
-`relay_buffers` rather than mixing relay traffic into the relay node:
+`relay_buffers`, and how its senders wait under `relay_waits`, rather than mixing relay traffic into
+the relay node:
 
 ```plexus
 DESCRIBE RELAY notifications WHERE (user_id = 42);
@@ -1390,6 +1477,24 @@ observes how many batches the batch's branch holds there with it, and `capacity=
 places each branch has. `DESCRIBE RELAY` reports the observed lengths of all branches as percentiles
 instead of rendering a separate current depth per branch. Batches on their way between two nodes,
 and those that another node holds for its own consumers, are not part of the metric.
+
+Relay wait summaries use `relay_wait_seconds`. Senders wait on the relay's owner and on every node
+that sends to it, so `DESCRIBE RELAY` asks every live node. This relay runs on `node-1`, a producer
+on `node-2` sends into it too, and one branch is stuck:
+
+```text
+  relay_waits:
+    relay_wait_seconds concrete relay=orders physical_node=node-1 waiting_senders=1 p50_1m=0.0 p90_1m=0.0 p99_1m=0.012 p50_15m=0.0 p90_15m=0.0 p99_15m=0.004
+    relay_wait_seconds concrete relay=orders physical_node=node-2 waiting_senders=0 p50_1m=0.0 p90_1m=0.0 p99_1m=0.0 p50_15m=0.0 p90_15m=0.0 p99_15m=0.0
+```
+
+Each line belongs to one node, and to one partition of a partitioned relay. `waiting_senders=<n>` is
+how many senders wait there now. The percentiles are how many seconds its sends waited, recorded to
+the nearest millisecond, and a wait of more than an hour as one hour. A node has a line for what it
+owns, and for what it had a sender for in the last fifteen minutes. A node that gives no answer has a
+line with the reason instead, `node-3 did not answer: <reason>`, and the command still succeeds.
+`DESCRIBE RELAY ... WHERE (...)` has no such lines, because no wait is recorded for one branch.
+[Waiting Senders](#waiting-senders) explains what counts as a wait.
 
 A `-` value means the derived value is not available. This is common for domain-clock values when no domain timestamp has been observed or when the observed domain-time span is zero.
 
@@ -1576,7 +1681,8 @@ snapshotted and replicated without retaining the observations themselves.
 Nervix maintains internal metric state for `DESCRIBE`, edge statistics, and runtime recovery.
 Stateful processor summaries may use their node-owned snapshot path. Relay metrics are different:
 the relay owner is their sole authority, and buffer, traffic and branch-local relay summaries are
-neither persisted nor replicated. Whether a branch exists is the parametrizer partition's table,
+neither persisted nor replicated. How senders wait is the one exception: each node knows that of its
+own senders alone. Whether a branch exists is the parametrizer partition's table,
 which the partition persists and replicates itself.
 
 `DESCRIBE RELAY` and `DESCRIBE RELAY ... WHERE (...)` are routed to that authority. A planned move

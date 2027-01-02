@@ -22,7 +22,7 @@ use super::{
     BranchKey, BranchesOwner, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
     DomainClockLifecycle, NodeQuiesceCounters, ReadersOnlyRelay, RelayBoundaryFanout,
     RelayBoundaryServices, RelayMessage, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn,
-    RemoteRuntimeConsumers, Runtime, RuntimeInputCollectPolicy, RuntimeWake,
+    RelayUnitOwner, RemoteRuntimeConsumers, Runtime, RuntimeInputCollectPolicy, RuntimeWake,
     force_flush::DomainForceFlush,
     relay_interaction::{
         RELAY_INTERACTION_COMMAND_CAPACITY, RelayInteraction, RelayInteractionCommand,
@@ -386,6 +386,9 @@ fn delivery_batch(rows: usize, spacing: Duration, delivered_at: Timestamp) -> Re
 pub struct RelayBranchPathBenchmark {
     producers: Vec<BranchProducer>,
     reader: RelayRuntimeFanIn,
+    /// While this node owns the relay's unit, the relay's metric series record each batch that the
+    /// unit's parts take in.
+    _owner: Option<RelayUnitOwner>,
 }
 
 /// What one branch sends: its producer's handle on the relay, and the batch it sends every time.
@@ -395,7 +398,8 @@ struct BranchProducer {
 }
 
 impl RelayBranchPathBenchmark {
-    /// A relay that holds the parts of `live` branches, each bound by its producer.
+    /// A relay that holds the parts of `live` branches, each bound by its producer. Nobody owns its
+    /// unit, so no metric series records what it takes in.
     pub fn new(live: usize) -> Self {
         let runtime = Runtime::new();
         let domain = DomainName::parse("relay_branches")
@@ -458,7 +462,28 @@ impl RelayBranchPathBenchmark {
                 batch,
             });
         }
-        Self { producers, reader }
+        Self {
+            producers,
+            reader,
+            _owner: None,
+        }
+    }
+
+    /// The relay of [`Self::new`] on the node that owns its unit, as a running domain has it, so the
+    /// relay's metric series record every batch it takes in.
+    pub fn owned(live: usize) -> Self {
+        let mut benchmark = Self::new(live);
+        let relay = &benchmark
+            .producers
+            .first()
+            .assured("every benchmark case asks for at least one branch")
+            .relay;
+        let owner = relay
+            .runtime
+            .own_relay_unit(&relay.domain, &relay.relay, Unit::SINGLE, &relay.services)
+            .assured("the unpartitioned relay built above has its single unit");
+        benchmark._owner = Some(owner);
+        benchmark
     }
 
     /// Branch `index` sends one batch into the relay, and the relay's reader takes it. Returns the

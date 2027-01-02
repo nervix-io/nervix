@@ -44,22 +44,30 @@ use crate::{
 configured_client!(BigQuery: required_request_limit, CreateClientBigQuery => BigQueryConfigEntry);
 
 /// Validates the BigQuery client's rendered configuration beyond the shared schema rules:
-/// HTTPS origins without userinfo/path/query/fragment, and valid project/dataset IDs.
+/// HTTPS origins without userinfo/path/query/fragment, valid project/dataset IDs, and, for a client
+/// that names `workload_service_account`, the account's address and Google's own origins alone.
+///
+/// The entries of `CONFIG` arrive alone and again with those of each block, so a rule about a
+/// block's key holds only where the key is present.
 pub fn validate_bigquery_client_config(
     entries: &[ClientConfigEntry],
 ) -> Result<(), Report<ClientConfigSchemaError>> {
     CreateClientBigQuery::<u64>::DECLARATION
         .config
         .validate_rendered(entries)?;
+    let sign_in =
+        bigquery_decl::SignInMethod::chosen_by(entries.iter().map(|entry| entry.key.as_str()));
     for entry in entries {
         if entry.key == bigquery_decl::ENDPOINT.name {
-            bigquery_decl::validate_https_origin(bigquery_decl::ENDPOINT.name, &entry.value)?;
+            sign_in.validate_endpoint(&entry.value)?;
         } else if entry.key == bigquery_decl::WRITE_ENDPOINT.name {
-            bigquery_decl::validate_https_origin(bigquery_decl::WRITE_ENDPOINT.name, &entry.value)?;
+            sign_in.validate_write_endpoint(&entry.value)?;
         } else if entry.key == bigquery_decl::PROJECT.name {
             bigquery_decl::validate_project_id(&entry.value)?;
         } else if entry.key == bigquery_decl::DATASET.name {
             bigquery_decl::validate_dataset_id(&entry.value)?;
+        } else if entry.key == bigquery_decl::WORKLOAD_SERVICE_ACCOUNT.name {
+            bigquery_decl::ServiceAccountEmail::parse(&entry.value)?;
         }
     }
     Ok(())
@@ -242,6 +250,18 @@ pub const BIGQUERY_GRPC_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 )]
 pub const BIGQUERY_TABLE_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
+/// The maximum reply of Google's metadata server or IAM service to a client that signs in as a
+/// service account, in bytes (16 KiB).
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "Google documents at most 12,288 bytes for its longest access token, a federated \
+                  one; 16 KiB holds it with the reply's other fields"
+    )
+)]
+pub const BIGQUERY_SIGN_IN_REPLY_BYTES: u64 = 16 * 1024;
+
 /// What the connector of a `BIGQUERY TABLE` holds and how long it waits.
 const BIGQUERY_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
@@ -315,6 +335,33 @@ const BIGQUERY_BOUNDS: DeclaredBounds = DeclaredBounds {
                 overflow: BufferOverflow::FailPublish,
             },
         },
+        DeclaredBuffer {
+            name: BufferName::new("sign_in_reply"),
+            owner: BufferOwner::Operation,
+            counting: BufferCounting::NoData,
+            holds: "a reply of Google's metadata server or IAM service, read while a client that \
+                    names workload_service_account signs in; the token of the machine's own \
+                    identity is forgotten when the sign-in ends",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Scoped {
+                    capacity: &BufferCapacity::Bytes(BIGQUERY_SIGN_IN_REPLY_BYTES),
+                    scope: BufferLimitScope::PerResponse,
+                },
+                overflow: BufferOverflow::FailPublish,
+            },
+        },
+        DeclaredBuffer {
+            name: BufferName::new("sign_in_token"),
+            owner: BufferOwner::ClientPool,
+            counting: BufferCounting::NoData,
+            holds: "the access token of the client's workload_service_account, no longer than the \
+                    reply it came in, which the client's emitters on a node share until it is \
+                    renewed",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(BIGQUERY_SIGN_IN_REPLY_BYTES),
+                overflow: BufferOverflow::FailPublish,
+            },
+        },
     ],
     waits: &[
         DeclaredWait {
@@ -322,9 +369,20 @@ const BIGQUERY_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Unbounded,
         },
         DeclaredWait {
-            wait: "DNS resolution, TCP connect and TLS handshake for REST and gRPC endpoints",
+            wait: "DNS resolution, TCP connect and TLS handshake for REST and gRPC endpoints, and \
+                   for each Google service a client that names workload_service_account signs in \
+                   at",
             bound: WaitBound::Key {
                 key: bigquery_decl::CONNECT_TIMEOUT,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: "one sign-in as the client's workload_service_account, its own or the one \
+                   another emitter of the client is carrying out: the answers of Google's \
+                   metadata server and IAM service together",
+            bound: WaitBound::Key {
+                key: bigquery_decl::TIMEOUT,
                 omitted: OmittedDeadline::Required,
             },
         },
@@ -499,6 +557,8 @@ fn bigquery_table_name(text: &str) -> Result<(), super::external_name::ExternalN
 }
 
 #[cfg(test)]
+mod sign_in_properties;
+#[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "tests the BigQuery vocabulary declarations")
@@ -547,6 +607,113 @@ mod tests {
         let mut bad_dataset = valid;
         bad_dataset[2].value = "bad-dataset".into();
         assert!(validate_bigquery_client_config(&bad_dataset).is_err());
+    }
+
+    fn entry(key: &str, value: &str) -> ClientConfigEntry {
+        ClientConfigEntry {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    /// The `CONFIG` entries of a client that signs in as a Google service account.
+    fn workload_config() -> Vec<ClientConfigEntry> {
+        vec![
+            entry("endpoint", "https://bigquery.googleapis.com"),
+            entry("project", "nervix-test"),
+            entry("dataset", "lab"),
+            entry(
+                "workload_service_account",
+                "writer@nervix-test.iam.gserviceaccount.com",
+            ),
+            entry("connect_timeout_ms", "5000"),
+        ]
+    }
+
+    fn refusal(entries: &[ClientConfigEntry]) -> ClientConfigSchemaError {
+        validate_bigquery_client_config(entries)
+            .expect_err("the configuration must be refused")
+            .current_context()
+            .clone()
+    }
+
+    #[test]
+    fn a_client_signs_in_with_exactly_one_method() {
+        let workload = workload_config();
+        assert!(validate_bigquery_client_config(&workload).is_ok());
+
+        let mut both = workload.clone();
+        both.push(entry("token_file", "/tmp/access-token"));
+        let refused = refusal(&both);
+        assert!(
+            refused.to_string().contains("token_file")
+                && refused.to_string().contains("workload_service_account"),
+            "{refused}"
+        );
+
+        let neither: Vec<_> = workload
+            .iter()
+            .filter(|entry| entry.key != "workload_service_account")
+            .cloned()
+            .collect();
+        assert_eq!(
+            refusal(&neither),
+            ClientConfigSchemaError::MissingKeyGroup {
+                groups: &[&["token_file"], &["workload_service_account"]],
+            }
+        );
+    }
+
+    #[test]
+    fn a_service_accounts_credential_goes_to_google_alone() {
+        let mut complete = workload_config();
+        complete.push(entry(
+            "write_endpoint",
+            "https://bigquerystorage.googleapis.com",
+        ));
+        complete.push(entry("timeout_ms", "30000"));
+        assert!(validate_bigquery_client_config(&complete).is_ok());
+
+        for (key, value, expected) in [
+            (
+                "endpoint",
+                "https://bigquery.example.com",
+                bigquery_decl::GOOGLE_ENDPOINT_FORM,
+            ),
+            (
+                "write_endpoint",
+                "https://127.0.0.1:9060",
+                bigquery_decl::GOOGLE_WRITE_ENDPOINT_FORM,
+            ),
+            (
+                "workload_service_account",
+                "someone@example.com",
+                bigquery_decl::SERVICE_ACCOUNT_FORM,
+            ),
+        ] {
+            let mut changed = complete.clone();
+            let position = changed
+                .iter()
+                .position(|entry| entry.key == key)
+                .expect("the complete configuration sets every key");
+            changed[position].value = value.to_owned();
+            assert_eq!(
+                refusal(&changed),
+                ClientConfigSchemaError::InvalidValue {
+                    key: key.to_owned(),
+                    expected,
+                }
+            );
+        }
+
+        complete.push(entry("tls_ca_file", "/tmp/ca.pem"));
+        assert_eq!(
+            refusal(&complete),
+            ClientConfigSchemaError::MutuallyExclusive {
+                first: "tls_ca_file",
+                second: "workload_service_account",
+            }
+        );
     }
 
     #[test]

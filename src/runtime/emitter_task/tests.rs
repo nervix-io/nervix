@@ -1986,7 +1986,7 @@ async fn a_pooled_emitter_takes_its_lease_through_its_handle_and_publishes_its_o
         )
         .await
         .expect("the scripted pool opens");
-    let host = context.emitter_host_leasing(lease);
+    let host = EmitterHost::leasing(context.emitter_host(), lease);
 
     let taken = host
         .pool::<nervix_connector_fake::FakePooledClient>()

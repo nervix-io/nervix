@@ -1,7 +1,10 @@
 use std::{hint::black_box, time::Duration};
 
 use arch_into::ArchInto as _;
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use nervix_primitives::time::Instant;
 use nervix_server::runtime::relay_interaction_benchmark::{
     DeliveryObservationBenchmark, RelayBranchPathBenchmark, RelayInteractionBenchmark,
@@ -149,6 +152,36 @@ fn receiver_shutdowns(iterations: u64) -> Duration {
     })
 }
 
+/// A batch of each of `live` branches in turn, as the batches of interleaved branches arrive.
+/// Binding the producers is setup; the measured step is the way of one batch from its producer
+/// through the relay that `build` makes to the relay's reader.
+fn measure_branch_batches(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    case: &str,
+    live: usize,
+    build: fn(usize) -> RelayBranchPathBenchmark,
+) {
+    let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("benchmark runtime must build");
+    let mut relay = runtime.block_on(async { build(live) });
+    let mut next = 0_usize;
+    group.bench_with_input(BenchmarkId::new(case, live), &live, |bencher, &live| {
+        bencher.iter_custom(|iterations| {
+            runtime.block_on(async {
+                let started = Instant::now();
+                for _ in 0..iterations {
+                    nervix_primitives::task::consume_budget().await;
+                    assert_eq!(black_box(relay.step(next).await), 1);
+                    next = (next + 1) % live;
+                }
+                started.elapsed()
+            })
+        });
+    });
+}
+
 fn relay_interaction_benches(criterion: &mut Criterion) {
     let mut ready = criterion.benchmark_group("relay_interaction/ready_pass_through");
     ready.bench_function("single_source", |bencher| {
@@ -193,31 +226,16 @@ fn relay_interaction_benches(criterion: &mut Criterion) {
     });
     delivery.finish();
 
-    // A batch of each live branch in turn, as the batches of interleaved branches arrive. Binding
-    // the producers is setup; the measured step is the way of one batch from its producer through
-    // the relay to the relay's reader.
     let mut branches = criterion.benchmark_group("relay_interaction/branch_batch");
     branches.throughput(Throughput::Elements(1));
     for live in LIVE_BRANCHES {
-        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("benchmark runtime must build");
-        let mut relay = runtime.block_on(async { RelayBranchPathBenchmark::new(live) });
-        let mut next = 0_usize;
-        branches.bench_with_input(BenchmarkId::new("live", live), &live, |bencher, &live| {
-            bencher.iter_custom(|iterations| {
-                runtime.block_on(async {
-                    let started = Instant::now();
-                    for _ in 0..iterations {
-                        nervix_primitives::task::consume_budget().await;
-                        assert_eq!(black_box(relay.step(next).await), 1);
-                        next = (next + 1) % live;
-                    }
-                    started.elapsed()
-                })
-            });
-        });
+        measure_branch_batches(&mut branches, "live", live, RelayBranchPathBenchmark::new);
+        measure_branch_batches(
+            &mut branches,
+            "owned",
+            live,
+            RelayBranchPathBenchmark::owned,
+        );
     }
     branches.finish();
 }

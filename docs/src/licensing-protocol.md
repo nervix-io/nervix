@@ -142,6 +142,8 @@ no cluster quota: a capability's own limit is the only cluster quota a later cat
 | `storage.encryption.aws_kms` | capability, cluster; removing it affects existing use | storage encryption with AWS KMS keys, through the policy's storage encryption verdict beside `storage.encryption`; no state owner reads it yet |
 | `storage.encryption.google_kms` | capability, cluster; removing it affects existing use | storage encryption with Google Cloud KMS keys, through the policy's storage encryption verdict beside `storage.encryption`; no state owner reads it yet |
 | `storage.encryption.azure_key_vault` | capability, cluster; removing it affects existing use | storage encryption with Azure Key Vault keys, through the policy's storage encryption verdict beside `storage.encryption`; no state owner reads it yet |
+| `audit.log` | capability, cluster; removing it affects existing use | audit logging collection and direct administrative reads of retained history, through the published licensing policy's audit log verdict; no audit owner reads it yet |
+| `audit.log.streaming` | capability, cluster; removing it affects existing use | audit log streaming to external destinations, through the policy's audit log verdict beside `audit.log`; no audit owner reads it yet |
 | `license.activations.persistent` | quota, license | service activation capacity |
 | `license.activations.ephemeral` | quota, license | service activation capacity |
 | `activation.kinds` | persistent/ephemeral set, organization | service activation admission |
@@ -162,12 +164,15 @@ removing it starts no transition. `storage.encryption` permits Nervix to protect
 stores and to read protected state back; no storage owner reads it yet. Its four external key
 provider add-ons, `storage.encryption.vault`, `storage.encryption.aws_kms`,
 `storage.encryption.google_kms` and `storage.encryption.azure_key_vault`, each permit it to keep
-wrapping keys in that provider. They are independent capabilities: a plan enables any subset of
-them, and the free policy disables all of them like every other capability. The use of none of
-these five is measured: each counts as in use whenever it is enabled, so every removal of an
-enabled one keeps it permitted for the capability removal grace. A decision that removes several of
-them at once records one transition that keeps them all, with one deadline; each removal keeps its
-own deadline, which a later removal of another capability never moves. A bounded quota of zero, an unlimited quota, and an absent override are
+wrapping keys in that provider. `audit.log` permits collecting audit events and reading retained
+audit history directly, and `audit.log.streaming` permits external audit delivery beside
+`audit.log`; no audit owner reads either yet. All seven are independent capabilities in the signed
+document: a plan enables any subset of them, and the free policy disables all of them like every
+other capability. The use of none of these seven is measured: each counts as in use whenever it is
+enabled, so every removal of an enabled one keeps it permitted for the capability removal grace. A
+decision that removes several of them at once records one transition that keeps them all, with one
+deadline; each removal keeps its own deadline, which a later removal of another capability never
+moves. A bounded quota of zero, an unlimited quota, and an absent override are
 distinct. Plans provide every catalog name except capabilities; overrides replace
 complete values for only the names they contain. The service refuses unknown names. A receiving
 cluster retains an unknown name's complete external JSON and ignores it during evaluation; a known

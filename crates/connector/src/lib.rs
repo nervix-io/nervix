@@ -121,7 +121,9 @@ pub use emitter::{
     RowRequestOutcome, RowRequestOutcomeParts, RowRequestPart, RowRequestPreparation,
     RowRequestWriteEnd, TypedRecordHeader, UnavailableRowRequest,
 };
-pub use emitter_observation::{EmitterPayloadMeasurement, EmitterPayloadObserver};
+pub use emitter_observation::{
+    EmitterPayloadMeasurement, EmitterPayloadObserver, EmitterSignInObserver, SignInAttempt,
+};
 pub use external_entity::{
     EntityVerification, EntityVerificationError, EntityVerificationResult, MissingExternalEntity,
 };
@@ -156,7 +158,8 @@ pub use nervix_tls::{OutwardTlsPolicy, PemDamage};
 pub use partition_inspector::{PartitionInspector, PartitionInspectorHost};
 pub use pool_minimum::{KeptPool, PoolMinimum};
 pub use pooled_client::{
-    PooledClient, PooledClientHost, PooledClientLease, PooledClientWait, PooledClientWaits,
+    PooledClient, PooledClientBounds, PooledClientHost, PooledClientLease, PooledClientWait,
+    PooledClientWaits, WithoutPool,
 };
 pub use row_requests::{
     ExceededLimit, MeasuredRequest, RowOversize, RowRequest, RowRequestLimits, RowRequests,
@@ -171,8 +174,8 @@ pub use session_retirement::{
 };
 pub use sql_decimal::{MappedSqlDecimal, SqlDecimalDigits, SqlDecimalRefusal, SqlDecimalShape};
 pub use tls::{
-    DriverTlsFiles, DriverTrust, HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider,
-    ServerCertificateTrust, TlsClientConfigError,
+    AnchoredClientConfig, DriverTlsFiles, DriverTrust, HostTrustReading, ReplacementCaTls,
+    RustlsClientConfigProvider, ServerCertificateTrust, TlsClientConfigError,
 };
 pub use websocket_signaling::{
     WebsocketDataFrame, WebsocketSignalingDelivery, WebsocketSignalingHost,

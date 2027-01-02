@@ -170,6 +170,13 @@ fn shuttle_a_held_delivery_ends_with_the_change_its_route_came_from() {
                         known >= Some(NEXT),
                         "the delivery was answered before this node knew the change it came from"
                     );
+                    assert_eq!(
+                        relay
+                            .runtime
+                            .waiting_relay_senders(&relay.domain, &relay.relay),
+                        0,
+                        "the sender of a delivery that is held no longer waits no longer"
+                    );
                     match (change, outcome) {
                         (Change::MovesTheRelayHere, Ok(Some(_))) => {}
                         (

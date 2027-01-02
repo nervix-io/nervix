@@ -319,6 +319,11 @@ impl ClusterDns {
         self.authority.questions_for(name)
     }
 
+    /// Every name the fixture was asked for, whether it answers for it or not.
+    pub(crate) fn questioned_names(&self) -> Vec<String> {
+        self.authority.questioned_names()
+    }
+
     /// Questions the authority received for the names of `node_ids`.
     pub(crate) fn questions_for(&self, node_ids: &[String]) -> u64 {
         let mut questions = 0_u64;

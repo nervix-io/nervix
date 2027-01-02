@@ -1057,6 +1057,20 @@ pub(super) async fn run_processor_unit_with_relays(
             }
         };
         let command = match event {
+            UnitEvent::Read(Some(ProcessorUnitRead::BackupLifecycle { response })) => {
+                let lifecycle = if pending_restore.is_some() {
+                    Err(Report::new(OwnershipHandoffError::BranchesUnrestored {
+                        kind: template.owner.node.kind,
+                        identifier: ModelName::from(&processor),
+                    }))
+                } else {
+                    checkpointed_lifecycle(&template, &parts)
+                };
+                response
+                    .send(lifecycle)
+                    .means_peer_left("paused backup lifecycle requester");
+                continue;
+            }
             UnitEvent::Read(Some(ProcessorUnitRead::ListStateBranches { response })) => {
                 SelectedStateBranch::answer_all(response, &parts, pending_restore.is_some());
                 continue;

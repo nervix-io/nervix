@@ -259,6 +259,23 @@ impl ClientDraft {
         }
     }
 
+    /// Names the setting of entry `index`. A declared setting decides its own block, and one whose
+    /// file is taken only from the client's mount also turns the mount on.
+    pub(super) fn set_config_key(&mut self, index: usize, key: String) {
+        let declared = self.config_schema().and_then(|schema| schema.key(&key));
+        let Some(entry) = self.config.get_mut(index) else {
+            return;
+        };
+        entry.key = key;
+        let Some(declared) = declared else {
+            return;
+        };
+        entry.block = declared.block;
+        if declared.mounted {
+            self.mount_enabled = true;
+        }
+    }
+
     pub(super) fn set_transport(&mut self, transport: ClientTransport) {
         if self.transport == Some(transport) {
             return;
@@ -653,6 +670,28 @@ mod tests {
         assert_eq!(completed.actual.client_max_requests(), NonZeroU32::new(7));
         client.set_transport(ClientTransport::Http);
         assert!(client.max_requests.is_empty());
+    }
+
+    #[test]
+    fn a_setting_whose_file_comes_from_the_mount_turns_the_mount_on() {
+        let mut client = ready(ClientTransport::BigQuery);
+        assert!(!client.mount_enabled);
+        client.set_config_key(0, "workload_service_account".to_string());
+        assert!(!client.mount_enabled);
+        client.set_config_key(0, "timeout_ms".to_string());
+        assert_eq!(client.config_block(0), ClientConfigBlock::Emitter);
+        assert!(!client.mount_enabled);
+        client.set_config_key(0, "token_file".to_string());
+        assert_eq!(client.config_block(0), ClientConfigBlock::Global);
+        assert!(client.mount_enabled);
+        let refused = client
+            .build()
+            .err()
+            .assured("the mount is on and names no resource");
+        assert!(matches!(
+            refused.current_context(),
+            ClientDraftError::Mount(_)
+        ));
     }
 
     #[test]

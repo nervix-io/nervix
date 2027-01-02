@@ -428,6 +428,7 @@ mod relay_state_task;
 mod relay_subscription;
 mod relay_transit;
 mod relay_unit;
+mod relay_waits;
 mod remote_ack_owner;
 mod remote_ack_registrar;
 mod remote_ack_watcher;

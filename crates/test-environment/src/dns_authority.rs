@@ -136,6 +136,12 @@ impl DnsAuthority {
         *count
     }
 
+    /// Every name asked for so far, of any record type and whatever the answer.
+    pub fn questioned_names(&self) -> Vec<String> {
+        let questions = self.state.questions.lock();
+        questions.by_name.keys().map(Name::to_string).collect()
+    }
+
     /// Questions received for every name together.
     pub fn total_questions(&self) -> u64 {
         self.state.questions.lock().total

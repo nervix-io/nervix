@@ -36,6 +36,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
 use nervix_dataflow_graph::{DataflowBranchStatistics, DataflowMetricRef, DataflowStatistics};
 use nervix_execution::{HeldBytes, HeldLine, HeldMemory};
+use nervix_interconnect::RelayUnitWaits;
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeRef, EmitterName,
     HeldMemoryHolder, IngestorName, ModelKind, ModelName, NodeRef, NodeUnitRef, ParametrizerName,
@@ -56,7 +57,7 @@ use prometheus::{
     Counter, CounterVec, Encoder, Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter,
     IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
     core::{Collector, Desc},
-    proto::{MetricFamily, MetricType},
+    proto::{LabelPair, MetricFamily, MetricType},
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use strum::{AsRefStr, EnumIter, IntoEnumIterator};
@@ -80,6 +81,7 @@ mod measured_memory;
 mod node_loss;
 mod physical_memory;
 mod planned_memory;
+mod relay_waits;
 mod restore_staging;
 mod session;
 mod state_changes;
@@ -101,6 +103,9 @@ use node_loss::NodeLossMetrics;
 pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
 pub(crate) use physical_memory::PhysicalMemorySeries;
 pub(crate) use planned_memory::{DomainMemoryPlans, PlannedMemorySeries};
+#[cfg(test)]
+pub(crate) use relay_waits::CountedSends;
+pub(crate) use relay_waits::{RelayWaits, SenderWait, relay_wait_line};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
@@ -879,8 +884,13 @@ impl RollingRates {
         (series_started_at, rates)
     }
 
-    fn observe(&self, delta: u64, series_started_at: Instant, domain_timestamp: Option<Timestamp>) {
-        let now = Instant::now();
+    fn observe(
+        &self,
+        delta: u64,
+        series_started_at: Instant,
+        domain_timestamp: Option<Timestamp>,
+        now: Instant,
+    ) {
         let tau_1m = rate_decay_tau_seconds(ONE_MINUTE);
         let tau_15m = rate_decay_tau_seconds(FIFTEEN_MINUTES);
         self.wall_1m
@@ -1231,6 +1241,8 @@ impl HistogramConfig {
 enum HistogramSamples<'a> {
     /// One observation, in recorded units.
     One(u64),
+    /// So many observations of zero.
+    Zeros(u64),
     /// Every delivery latency of one batch, already folded into recorded-unit buckets.
     Elapsed(&'a ElapsedHistogram),
 }
@@ -1254,6 +1266,7 @@ impl HistogramSamples<'_> {
         // not produce. The kernel already clamps a batch at the same maximum.
         match self {
             Self::One(units) => histogram.record_n(units, 1, config),
+            Self::Zeros(count) => histogram.record_n(0, count, config),
             Self::Elapsed(latencies) => histogram.record_elapsed(latencies, config),
         }
     }
@@ -1854,7 +1867,8 @@ impl CounterSeries {
             let delta = total
                 .checked_sub(previous)
                 .assured("the sampled total does not precede its previously claimed value");
-            self.rolling.observe(delta, self.started_at, None);
+            self.rolling
+                .observe(delta, self.started_at, None, Instant::now());
         }
     }
 
@@ -1891,10 +1905,15 @@ impl CounterSeries {
     }
 
     fn increment(&self, value: u64, domain_timestamp: Option<Timestamp>) {
+        self.increment_at(value, domain_timestamp, Instant::now());
+    }
+
+    /// As [`Self::increment`], at a reading of the clock that the series of one batch share.
+    fn increment_at(&self, value: u64, domain_timestamp: Option<Timestamp>, now: Instant) {
         self.value.fetch_add(value, AtomicOrdering::Relaxed);
         self.observe_domain_timestamp(domain_timestamp);
         self.rolling
-            .observe(value, self.started_at, domain_timestamp);
+            .observe(value, self.started_at, domain_timestamp, now);
     }
 
     fn observe_domain_timestamp(&self, domain_timestamp: Option<Timestamp>) {
@@ -2301,6 +2320,7 @@ struct LiveBranchScope {
 struct MetricSeries {
     inferencer: Arc<inferencer::InferencerStateMetricSeries>,
     message_errors: Arc<message_errors::MessageErrorMetrics>,
+    relay_waits: Arc<relay_waits::RelayWaitMetrics>,
     state_changes: Arc<state_changes::StateChangeMetrics>,
     connector: ConnectorInteractionMetrics,
     /// Whose account the series kept for one branch count in.
@@ -2514,11 +2534,13 @@ impl RuntimeMetrics {
         let connector = ConnectorInteractionMetrics::register(&prometheus.registry);
         let inferencer = inferencer::InferencerStateMetricSeries::register(&prometheus.registry);
         let message_errors = message_errors::MessageErrorMetrics::register(&prometheus.registry);
+        let relay_waits = relay_waits::RelayWaitMetrics::register(&prometheus.registry);
         let state_changes = state_changes::StateChangeMetrics::register(&prometheus.registry);
         Self {
             series: Arc::new(MetricSeries {
                 inferencer,
                 message_errors,
+                relay_waits,
                 state_changes,
                 connector,
                 accounts,
@@ -3921,8 +3943,8 @@ struct CounterRecorder {
 }
 
 impl CounterRecorder {
-    fn increment(&self, value: u64, domain_timestamp: Option<Timestamp>) {
-        self.series.increment(value, domain_timestamp);
+    fn increment(&self, value: u64, domain_timestamp: Option<Timestamp>, now: Instant) {
+        self.series.increment_at(value, domain_timestamp, now);
         if let Some(prometheus) = &self.prometheus {
             prometheus.inc_by(value);
         }
@@ -3936,10 +3958,10 @@ struct CounterRecorders {
 }
 
 impl CounterRecorders {
-    fn increment(&self, value: u64, domain_timestamp: Option<Timestamp>) {
-        self.primary.increment(value, domain_timestamp);
+    fn increment(&self, value: u64, domain_timestamp: Option<Timestamp>, now: Instant) {
+        self.primary.increment(value, domain_timestamp, now);
         if let Some(secondary) = &self.secondary {
-            secondary.increment(value, domain_timestamp);
+            secondary.increment(value, domain_timestamp, now);
         }
     }
 }
@@ -4061,11 +4083,24 @@ pub(crate) struct BatchMetricsHandle {
 
 impl BatchMetricsHandle {
     pub(crate) fn observe(&self, messages: u64, bytes: u64, domain_timestamp: Option<Timestamp>) {
-        self.inner.messages.increment(messages, domain_timestamp);
-        self.inner.batches.increment(1, domain_timestamp);
-        self.inner.bytes.increment(bytes, domain_timestamp);
         self.inner
-            .messages_per_batch
+            .observe(messages, bytes, domain_timestamp, Instant::now());
+    }
+}
+
+impl BatchMetricRecorders {
+    /// Records one batch, every rate of it at the one reading `now`.
+    fn observe(
+        &self,
+        messages: u64,
+        bytes: u64,
+        domain_timestamp: Option<Timestamp>,
+        now: Instant,
+    ) {
+        self.messages.increment(messages, domain_timestamp, now);
+        self.batches.increment(1, domain_timestamp, now);
+        self.bytes.increment(bytes, domain_timestamp, now);
+        self.messages_per_batch
             .observe(messages.approx_into(), None, domain_timestamp);
     }
 }
@@ -4084,8 +4119,11 @@ pub(crate) struct MessageMetricsHandle {
 
 impl MessageMetricsHandle {
     pub(crate) fn observe(&self, messages: u64, bytes: u64, domain_timestamp: Option<Timestamp>) {
-        self.inner.messages.increment(messages, domain_timestamp);
-        self.inner.bytes.increment(bytes, domain_timestamp);
+        let now = Instant::now();
+        self.inner
+            .messages
+            .increment(messages, domain_timestamp, now);
+        self.inner.bytes.increment(bytes, domain_timestamp, now);
     }
 }
 
@@ -4134,14 +4172,7 @@ impl NodeInputMetricsHandle {
     fn observe_batch(&self, messages: u64, bytes: u64, domain_timestamp: Option<Timestamp>) {
         self.inner
             .batch
-            .messages
-            .increment(messages, domain_timestamp);
-        self.inner.batch.batches.increment(1, domain_timestamp);
-        self.inner.batch.bytes.increment(bytes, domain_timestamp);
-        self.inner
-            .batch
-            .messages_per_batch
-            .observe(messages.approx_into(), None, domain_timestamp);
+            .observe(messages, bytes, domain_timestamp, Instant::now());
     }
 }
 
@@ -4158,22 +4189,17 @@ pub(crate) struct RelayMetricsHandle {
 }
 
 impl RelayMetricsHandle {
+    /// Records one batch the relay took in `now`.
     pub(crate) fn observe_batch(
         &self,
         messages: u64,
         bytes: u64,
         domain_timestamp: Option<Timestamp>,
+        now: Instant,
     ) {
         self.inner
             .batch
-            .messages
-            .increment(messages, domain_timestamp);
-        self.inner.batch.batches.increment(1, domain_timestamp);
-        self.inner.batch.bytes.increment(bytes, domain_timestamp);
-        self.inner
-            .batch
-            .messages_per_batch
-            .observe(messages.approx_into(), None, domain_timestamp);
+            .observe(messages, bytes, domain_timestamp, now);
     }
 
     pub(crate) fn observe_buffer(&self, len: usize, capacity: usize) {
@@ -6490,17 +6516,24 @@ impl RuntimeMetrics {
         })
     }
 
-    pub fn dataflow_relay_buffer_statistics(
+    /// How full the branches of `relay` are, and how its senders wait, as `waits` says for each of
+    /// its units.
+    pub fn dataflow_relay_statistics(
         &self,
         domain: &DomainName,
         relay: &RelayName,
+        waits: &[RelayUnitWaits],
     ) -> DataflowStatistics {
-        self.dataflow_statistics_for_global_keys(|key| {
+        let mut statistics = self.dataflow_statistics_for_global_keys(|key| {
             key.domain == domain.as_str()
                 && key.target_kind == "RELAY"
                 && key.target == relay.as_str()
                 && key.is_relay_buffer_len()
-        })
+        });
+        for unit in waits {
+            add_dataflow_statistics(&mut statistics, relay_wait_statistics(unit));
+        }
+        statistics
     }
 
     pub fn dataflow_branch_statistics(
@@ -7270,6 +7303,27 @@ fn add_dataflow_statistics(target: &mut DataflowStatistics, source: DataflowStat
         max_optional_f64(target.relay_buffer_len_p90, source.relay_buffer_len_p90);
     target.relay_buffer_len_p99 =
         max_optional_f64(target.relay_buffer_len_p99, source.relay_buffer_len_p99);
+    target.relay_waiting_senders =
+        add_optional_u64(target.relay_waiting_senders, source.relay_waiting_senders);
+    target.relay_wait_seconds_p50 =
+        max_optional_f64(target.relay_wait_seconds_p50, source.relay_wait_seconds_p50);
+    target.relay_wait_seconds_p90 =
+        max_optional_f64(target.relay_wait_seconds_p90, source.relay_wait_seconds_p90);
+    target.relay_wait_seconds_p99 =
+        max_optional_f64(target.relay_wait_seconds_p99, source.relay_wait_seconds_p99);
+}
+
+/// How senders wait for one unit of a relay, as the dataflow graph shows it: the latest minute, or
+/// the latest fifteen while nobody sent in that minute.
+fn relay_wait_statistics(waits: &RelayUnitWaits) -> DataflowStatistics {
+    let waited = waits.last_minute.or(waits.last_fifteen_minutes);
+    DataflowStatistics {
+        relay_waiting_senders: Some(waits.waiting),
+        relay_wait_seconds_p50: waited.map(|waited| waited.p50),
+        relay_wait_seconds_p90: waited.map(|waited| waited.p90),
+        relay_wait_seconds_p99: waited.map(|waited| waited.p99),
+        ..DataflowStatistics::default()
+    }
 }
 
 fn format_aggregated_counter_metric_line(
@@ -7380,6 +7434,20 @@ fn prometheus_label_values(key: &MetricKey) -> [Cow<'_, str>; 10] {
     ]
 }
 
+/// The labels of a series that renders itself, sorted by name as the registry renders the labels of
+/// every family.
+fn exported_labels(key: &MetricKey) -> Vec<LabelPair> {
+    let mut labels = Vec::with_capacity(PROMETHEUS_LABELS.len());
+    for (name, value) in PROMETHEUS_LABELS.iter().zip(prometheus_label_values(key)) {
+        let mut label = LabelPair::default();
+        label.set_name((*name).to_owned());
+        label.set_value(value.into_owned());
+        labels.push(label);
+    }
+    labels.sort_by(|left, right| left.name().cmp(right.name()));
+    labels
+}
+
 /// How the partition a series belongs to is spelled as a label value: the index of a relay
 /// partition, and the same `-` absent marker as the other optional labels for every series of a
 /// target that is not divided into partitions.
@@ -7437,6 +7505,16 @@ fn add_optional_metric(left: Option<f64>, right: Option<f64>) -> Option<f64> {
         (Some(left), Some(right)) => Some(left + right),
         (Some(value), None) | (None, Some(value)) => Some(value),
         (None, None) => None,
+    }
+}
+
+fn add_optional_u64(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(
+            left.checked_add(right)
+                .assured("both count senders that this process runs now"),
+        ),
+        (one, None) | (None, one) => one,
     }
 }
 
@@ -8242,7 +8320,7 @@ mod tests {
             None,
         );
         relay_metrics.observe_buffer(2, 3);
-        relay_metrics.observe_batch(2, 64, None);
+        relay_metrics.observe_batch(2, 64, None, Instant::now());
 
         let rendered = metrics.describe_global_target(&domain, "RELAY", &relay);
         let line = rendered
@@ -8266,11 +8344,51 @@ mod tests {
         assert!(line.contains("p90_1m=2.0"), "{line}");
         assert!(line.contains("domain_p90_1m=-"), "{line}");
 
-        let statistics = metrics.dataflow_relay_buffer_statistics(&domain, &relay);
+        let statistics = metrics.dataflow_relay_statistics(&domain, &relay, &[]);
         assert_eq!(statistics.relay_buffer_capacity, Some(3));
         assert_histogram_percentile_near(statistics.relay_buffer_len_p50, 2.0);
         assert_histogram_percentile_near(statistics.relay_buffer_len_p90, 2.0);
         assert_histogram_percentile_near(statistics.relay_buffer_len_p99, 2.0);
+    }
+
+    #[test]
+    fn dataflow_statistics_of_a_relay_add_its_waiting_senders_and_keep_the_longest_waits() {
+        use nervix_interconnect::RelayWaitPercentiles;
+
+        let metrics = RuntimeMetrics::default();
+        let domain = DomainName::parse("main").expect("valid domain");
+        let relay = RelayName::parse("events").expect("valid identifier");
+        let unknown = metrics.dataflow_relay_statistics(&domain, &relay, &[]);
+        assert_eq!(unknown.relay_waiting_senders, None);
+        assert_eq!(unknown.relay_wait_seconds_p99, None);
+
+        let waited = |p50, p90, p99| Some(RelayWaitPercentiles { p50, p90, p99 });
+        let busy = RelayUnitWaits {
+            unit: Unit::partition(0),
+            waiting: 2,
+            last_minute: waited(0.0, 0.5, 4.0),
+            last_fifteen_minutes: waited(0.0, 9.0, 90.0),
+        };
+        // Nobody sent into this partition for a minute, so its latest waits are older.
+        let quiet = RelayUnitWaits {
+            unit: Unit::partition(1),
+            waiting: 1,
+            last_minute: None,
+            last_fifteen_minutes: waited(0.0, 2.0, 3.0),
+        };
+        let untouched = RelayUnitWaits {
+            unit: Unit::partition(2),
+            waiting: 0,
+            last_minute: None,
+            last_fifteen_minutes: None,
+        };
+        let statistics =
+            metrics.dataflow_relay_statistics(&domain, &relay, &[busy, quiet, untouched]);
+        assert_eq!(statistics.relay_waiting_senders, Some(3));
+        assert_eq!(statistics.relay_wait_seconds_p50, Some(0.0));
+        assert_eq!(statistics.relay_wait_seconds_p90, Some(2.0));
+        assert_eq!(statistics.relay_wait_seconds_p99, Some(4.0));
+        assert_eq!(statistics.relay_buffer_capacity, None);
     }
 
     #[test]
@@ -8588,7 +8706,12 @@ mod tests {
         assert!(created_bytes > 0);
         assert_eq!(held.report().total_bytes, created_bytes);
 
-        handle.observe_batch(1, 160, Some(Timestamp::from_unix_nanos(1_000_000_000)));
+        handle.observe_batch(
+            1,
+            160,
+            Some(Timestamp::from_unix_nanos(1_000_000_000)),
+            Instant::now(),
+        );
         handle.observe_buffer(1, 16);
         let observed_bytes = held
             .report()
@@ -8624,7 +8747,7 @@ mod tests {
                 "concrete",
                 None,
             )
-            .observe_batch(2, 64, None);
+            .observe_batch(2, 64, None, Instant::now());
 
         let rendered = metrics.prometheus_text();
         assert!(rendered.contains("nervix_messages_total"));
@@ -8788,7 +8911,7 @@ mod tests {
             "concrete",
             Some(tenant_branch("acme")),
         );
-        relay_metrics.observe_batch(2, 64, None);
+        relay_metrics.observe_batch(2, 64, None, Instant::now());
         relay_metrics.observe_buffer(1, 2);
 
         metrics.remove_relay_unit(&domain, &relay, Unit::SINGLE);
@@ -8833,7 +8956,7 @@ mod tests {
         for unit in [Unit::partition(0), Unit::partition(3)] {
             let partition =
                 metrics.resolve_relay_metrics(&domain, &relay, unit, Some(&node), "concrete", None);
-            partition.observe_batch(2, 64, None);
+            partition.observe_batch(2, 64, None, Instant::now());
             // A relay's DESCRIBE lists its buffer series, which each partition's owner observes.
             partition.observe_buffer(1, 2);
         }
@@ -8886,7 +9009,7 @@ mod tests {
             "concrete",
             None,
         );
-        owner.observe_batch(1, 8, None);
+        owner.observe_batch(1, 8, None, Instant::now());
         owner.observe_buffer(1, 2);
 
         let rendered = metrics.prometheus_text();
@@ -9161,7 +9284,7 @@ mod tests {
                 "concrete",
                 None,
             )
-            .observe_batch(2, 64, None);
+            .observe_batch(2, 64, None, Instant::now());
 
         let snapshot = metrics.snapshot_global_unit(
             &domain,
@@ -9202,7 +9325,7 @@ mod tests {
                 "concrete",
                 None,
             )
-            .observe_batch(2, 64, None);
+            .observe_batch(2, 64, None, Instant::now());
 
         let snapshot = metrics.snapshot_branch_target(
             tenant_branch("acme"),

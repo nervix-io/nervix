@@ -38,13 +38,13 @@ use nervix_connector::{
     EmitterConnector as _, EmitterEventReporter, EmitterFinish, EmitterHost, EmitterLifecycle,
     EmitterNameResolution, EmitterOutwardTls, EmitterPayloadMeasurement, EmitterPayloadObserver,
     EmitterReadiness, EmitterRecord, EmitterRecordAcknowledgements, EmitterRecordId, EmitterResume,
-    EmitterStagingDirectory, EmitterTaskEnd, EmitterTransientErrorStatus, OutwardTlsPolicy,
-    RecordEmitter,
+    EmitterSignInObserver, EmitterStagingDirectory, EmitterTaskEnd, EmitterTransientErrorStatus,
+    OutwardTlsPolicy, RecordEmitter,
 };
 use nervix_connector_rabbitmq::{RabbitMqQueueEmitter, RabbitMqQueueEmitterConfig};
 use nervix_dns::{DnsConfiguration, DnsResolver};
 use nervix_execution::Executor;
-use nervix_models::{ClientConfigEntry, RabbitMqQueueName, Timestamp};
+use nervix_models::{ClientConfigEntry, RabbitMqQueueName, SignInOutcome, SignInStep, Timestamp};
 use nervix_primitives::{
     runtime::{Builder, Runtime},
     sync::CancellationToken,
@@ -168,6 +168,12 @@ impl EmitterPayloadObserver for BenchmarkHost {
 
     fn record_payload_subdivisions(&self, _subdivisions: u64) {
         panic!("the host divides RabbitMQ payloads before publication");
+    }
+}
+
+impl EmitterSignInObserver for BenchmarkHost {
+    fn record_sign_in(&self, _step: SignInStep, _outcome: SignInOutcome, _elapsed: Duration) {
+        panic!("the RabbitMQ record publisher's client obtains no credential itself");
     }
 }
 

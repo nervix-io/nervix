@@ -770,6 +770,9 @@ struct ScenarioWorld {
     last_pulsar_times: Option<PulsarMessageTimes>,
     bigquery_dataset: Option<String>,
     bigquery_peer: Option<bigquery::ActiveBigQueryPeer>,
+    /// Google's services as this scenario's server processes reach them, which outlive the
+    /// processes.
+    google_cloud: Option<bigquery::workload_identity::GoogleCloud>,
     clickhouse_table: Option<String>,
     clickhouse_tls: bool,
     postgres_table: Option<String>,
@@ -1077,6 +1080,7 @@ impl fmt::Debug for ScenarioWorld {
             .field("node_start_attempt", &self.node_start_attempt)
             .field("bigquery_dataset", &self.bigquery_dataset)
             .field("bigquery_peer_active", &self.bigquery_peer.is_some())
+            .field("google_cloud_replaced", &self.google_cloud.is_some())
             .field("clickhouse_table", &self.clickhouse_table)
             .field("clickhouse_tls", &self.clickhouse_tls)
             .field("postgres_table", &self.postgres_table)
@@ -30802,17 +30806,55 @@ async fn then_graph_relay_item_has_buffer_statistics(
     relay: String,
     #[step] step: &Step,
 ) {
+    let attributes = [
+        ("capacity", "bufferCapacity"),
+        ("p50", "bufferP50"),
+        ("p90", "bufferP90"),
+        ("p99", "bufferP99"),
+    ];
+    graph_relay_item_shows(world, &relay, &attributes, step).await;
+}
+
+#[then(expr = "graph relay item {string} has sender wait statistics")]
+async fn then_graph_relay_item_has_sender_wait_statistics(
+    world: &mut ScenarioWorld,
+    relay: String,
+    #[step] step: &Step,
+) {
+    let attributes = [
+        ("waiting_senders", "waitingSenders"),
+        ("p50", "waitP50"),
+        ("p90", "waitP90"),
+        ("p99", "waitP99"),
+    ];
+    graph_relay_item_shows(world, &relay, &attributes, step).await;
+}
+
+/// Waits until the card of `relay` in the graph satisfies the step's numeric assertions, each of
+/// which names a field of `attributes` and so the data attribute the card shows it in.
+async fn graph_relay_item_shows(
+    world: &ScenarioWorld,
+    relay: &str,
+    attributes: &[(&str, &str)],
+    step: &Step,
+) {
     let page = world
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let relay = expand_placeholders(world, &relay);
+    let relay = expand_placeholders(world, relay);
     let assertions = expand_placeholders(world, docstring(step))
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(parse_numeric_metric_assertion)
         .collect::<Vec<_>>();
+    let mut fields = String::new();
+    for (field, attribute) in attributes {
+        fields.push_str(&format!(
+            "{field}: item.dataset.{attribute} || \"\",\n                "
+        ));
+    }
     let script = format!(
         r#"
         () => {{
@@ -30823,10 +30865,7 @@ async fn then_graph_relay_item_has_buffer_statistics(
                 return null;
             }}
             return {{
-                capacity: item.dataset.bufferCapacity || "",
-                p50: item.dataset.bufferP50 || "",
-                p90: item.dataset.bufferP90 || "",
-                p99: item.dataset.bufferP99 || ""
+                {fields}
             }};
         }}
         "#
@@ -30837,7 +30876,7 @@ async fn then_graph_relay_item_has_buffer_statistics(
         let statistics = page
             .evaluate::<Option<BTreeMap<String, String>>>(&script, ())
             .await
-            .expect("graph relay buffer statistics must be readable");
+            .expect("graph relay statistics must be readable");
         if let Some(statistics) = &statistics {
             let matches = assertions.iter().all(|assertion| {
                 statistics
@@ -30851,7 +30890,7 @@ async fn then_graph_relay_item_has_buffer_statistics(
         }
         assert!(
             Instant::now() < deadline,
-            "expected relay '{relay}' buffer statistics to satisfy {:?}, got {:?}",
+            "expected the graph's relay '{relay}' to satisfy {:?}, got {:?}",
             assertions,
             statistics
         );
@@ -47903,6 +47942,15 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                         "scenario teardown failed: isolated RabbitMQ: {error}"
                     ));
                 }
+                let google_cleanup = match world.google_cloud.take() {
+                    Some(cloud) => cloud.shutdown().await,
+                    None => Ok(()),
+                };
+                if let Err(error) = &google_cleanup {
+                    append_cucumber_log_line(&format!(
+                        "scenario teardown failed: Google's local stand-ins: {error}"
+                    ));
+                }
                 let kafka_cleanup = world.kafka_producers.shutdown().await;
                 if let Some(Err(error)) = &kafka_cleanup {
                     append_cucumber_log_line(&format!(
@@ -47949,6 +47997,8 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                         "the scenario-owned RabbitMQ broker is removed after all other cleanup",
                     );
                 }
+                google_cleanup
+                    .assured("Google's local stand-ins are removed after all other cleanup");
                 if let Some(cleanup) = kafka_cleanup {
                     cleanup.assured(
                         "the scenario-owned Kafka broker is removed after all other cleanup",

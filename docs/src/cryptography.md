@@ -234,9 +234,10 @@ explicit provider; the command line supplies the default policy, whose algorithm
 provider's. Rustls's process default remains AWS-LC's default provider for SDKs that construct their
 own configurations; its first-installation ownership stays unchanged.
 
-The governed shared-provider paths are HTTP requests, ClickHouse, BigQuery (REST metadata and
-Storage Write API gRPC), Iceberg catalog/object storage, Pulsar, Redis subscriptions and command
-pools, WebSocket connections, Syslog, Prometheus, Sentry, OTEL HTTP, Elasticsearch and Snowflake.
+The governed shared-provider paths are HTTP requests, ClickHouse, BigQuery (its sign-in, REST
+metadata and Storage Write API gRPC), Iceberg catalog/object storage, Pulsar, Redis subscriptions
+and command pools, WebSocket connections, Syslog, Prometheus, Sentry, OTEL HTTP, Elasticsearch and
+Snowflake.
 Driver-owned TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ,
 Postgres/MySQL pools, MongoDB, SQS/Smithy, the storage keys' AWS KMS client in `nervix-cli`
 (Smithy) and OTEL gRPC. Their existing AWS-LC/provider and driver filtering contracts remain in
@@ -704,6 +705,7 @@ Libraries bring:
 | `sha2`, `hmac` | `nervix-connector-sqs` → `aws-config` → `aws-runtime` → `aws-sigv4`; `nervix-storage-keys` → `aws-sdk-kms` → `aws-runtime` → `aws-sigv4` | SigV4 request signing: SQS requests, and the AWS KMS requests of `nervix-cli`'s offline `storage-keys metadata` commands | Security |
 | `sha1` | `nervix-connector-sqs`, `nervix-storage-keys` → `aws-config` | SSO token cache file names | Non-security |
 | `sha1`, `sha2`, `hmac`, `rsa` | `nervix-connector-iceberg` → `opendal` → `reqsign-core`, `reqsign-azure-storage`, `reqsign-google` | Object-storage request signing: S3 SigV4, Azure Shared Key and client certificates, and GCS service-account keys | Security |
+| `sha2`, `rsa` | `nervix-connector-bigquery` → `reqsign-core`, `reqsign-google` | Signing with service-account keys in the library. The BigQuery sign-in calls only its metadata-server and impersonation steps, which sign nothing | Security |
 | `sha1` | `opendal` → `reqsign-aws-v4` → `reqsign-aws-core` | SSO token cache file names | Non-security |
 | `sha2`, `aes`, `cbc`, `pbkdf2`, `scrypt`, with `hmac` and `salsa20` | `reqsign-core` → `rsa` → `pkcs8` → `pkcs5` | Encrypted PKCS#8 private keys, and RSA's own digests | Security |
 | `md-5` | `opendal` → `opendal-core`, `opendal-service-s3` | `Content-MD5` request headers | Non-security |

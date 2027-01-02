@@ -132,6 +132,11 @@ impl CommittedLicenseTransitions {
         }
     }
 
+    /// Adopts the service's signed acknowledgement for transitions the cluster still holds.
+    ///
+    /// A transition ended by an earlier improvement (such as re-enabling a capability) is never
+    /// resurrected if a later decision still echoes it, and an individual condition stripped from
+    /// a multi-condition transition by an earlier improvement is not restored.
     pub(super) fn acknowledge(
         held: Option<Self>,
         signed: &[Transition],
@@ -139,13 +144,11 @@ impl CommittedLicenseTransitions {
     ) -> error_stack::Result<Self, LicenseDecisionError> {
         let mut committed = held.unwrap_or_default();
         for transition in signed {
-            committed.0.insert(
-                transition.transition_id,
-                CommittedTransition {
-                    transition: transition.clone(),
-                    authorization: TransitionAuthorization::Acknowledged,
-                },
-            );
+            if let Some(existing) = committed.0.get_mut(&transition.transition_id) {
+                existing.transition.started_at = transition.started_at;
+                existing.transition.deadline = transition.deadline;
+                existing.authorization = TransitionAuthorization::Acknowledged;
+            }
         }
         committed.bounded(limits)
     }

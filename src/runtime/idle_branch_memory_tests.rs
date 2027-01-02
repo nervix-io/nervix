@@ -26,7 +26,7 @@ use nervix_models::{
     ModelKind, ModelName, NodeRef, NodeUnitRef, ParametrizerName, ParseAsType,
     PartitionEpochNumber, RelayName, SchemaField, Timestamp, Unit,
 };
-use nervix_primitives::sync::Arc;
+use nervix_primitives::{sync::Arc, time::Instant};
 
 use super::{
     BranchKeyOrder, BranchesOwner, PreparedProcessorBranch, ProcessorBranchLifetime,
@@ -232,7 +232,7 @@ fn idle_branch_metrics_allocation_is_bounded_and_counted() {
             in_r1.observe(1, 160, Some(ts));
             in_r2.observe(1, 160, Some(ts));
             in_in.observe(2, 320, Some(ts));
-            r_ord.observe_batch(1, 160, Some(ts));
+            r_ord.observe_batch(1, 160, Some(ts), Instant::now());
             r_ord.observe_buffer(1, 1);
             j_in.observe_delivery(&DeliveryObservation {
                 messages: 1,
@@ -241,7 +241,7 @@ fn idle_branch_metrics_allocation_is_bounded_and_counted() {
                 ingested_at: ing,
             });
             j_out.observe(1, 160, Some(ts));
-            r_rec.observe_batch(1, 160, Some(ts));
+            r_rec.observe_batch(1, 160, Some(ts), Instant::now());
             r_rec.observe_buffer(1, 1);
         }
     };

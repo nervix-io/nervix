@@ -4,9 +4,9 @@
 //! Owns: the pooled-client service of the emitter host: the instance behind each named client on
 //! this node, whatever connector opened it, the interest its local users hold in it, its optional
 //! minimum-connection maintenance, and the wait a user publishes while borrowing a connection.
-//! Depends on: the vocabulary that names a domain, a client and a connector, the declared pool
-//! bounds, the resolved client configuration, and the connector contract's pooled client, through
-//! which a connector crate says how its client opens.
+//! Depends on: the vocabulary that names a domain, a client and a connector, the bounds its
+//! statement declares, the resolved client configuration, and the connector contract's pooled
+//! client, through which a connector crate says how its client opens.
 //! Must not know: any connector crate or driver, which graph node asked for a connection, how a
 //! batch is built, or how a schedule was decided.
 //!
@@ -14,7 +14,9 @@
 //! that client borrows from the same instance, which is what makes the declared bounds a property
 //! of the transport rather than of whoever happened to open a connection first. The service is
 //! keyed by connector kind and generic over the pooled client: the composition root names the pool
-//! type of the emitter it opens, and nothing here names a transport.
+//! type of the emitter it opens, and nothing here names a transport. A client whose emitters share
+//! something other than connections, such as one sign-in, has the same one instance, without the
+//! bounds of a pool.
 
 #![cfg_attr(
     nervix_lint,
@@ -32,8 +34,8 @@ use std::any::Any;
 
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    ClientPlaces, ClientPlacesUsed, ClientResourceMounts, PooledClient, PooledClientHost,
-    PooledClientWaits, ResolvedClientConfig,
+    ClientPlaces, ClientPlacesUsed, ClientResourceMounts, PooledClient, PooledClientBounds as _,
+    PooledClientHost, PooledClientWaits, ResolvedClientConfig,
 };
 use nervix_models::{ClientPoolBounds, ConnectorKind};
 use nervix_primitives::{collections::dash_map::Entry, task::spawn};
@@ -111,6 +113,14 @@ pub(in crate::runtime) enum SharedClientError {
     RequestPlaces { client: ClientName },
 }
 
+/// The open instance of one named client, as a memory report reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct ObservedClient {
+    /// The bounds given to its driver, or `None` when its users share something other than
+    /// connections.
+    pub(in crate::runtime) pool: Option<ClientPoolBounds>,
+}
+
 /// One named client's instance on this node, together with everything it needs to stay usable.
 pub(in crate::runtime) struct SharedClient {
     /// The one maintenance task the host runs for a driver that needs help filling its minimum.
@@ -118,7 +128,8 @@ pub(in crate::runtime) struct SharedClient {
     /// The pooled client its connector opened, behind the type only that connector's crate and
     /// the composition root name: the shared `Arc` of its [`PooledClient`].
     instance: Box<dyn Any + Send + Sync>,
-    /// The bounds given to the live driver. A request-limit client has no connection pool.
+    /// The bounds given to the live driver, or `None` for an instance without connections of its
+    /// own: a client's request places, or the sign-in its emitters share.
     pool: Option<ClientPoolBounds>,
     /// The rendered resource mount this instance reads its TLS material from.
     ///
@@ -339,7 +350,7 @@ impl Runtime {
         &self,
         domain: &DomainName,
         client: &EmitterClientSpec,
-        bounds: ClientPoolBounds,
+        bounds: K::Bounds,
     ) -> Result<LeasedPooledClient<K>, Report<SharedClientError>> {
         let name = &client.name;
         let key = SharedClientKey::pooled(domain, name, client.config.mount_version());
@@ -405,16 +416,16 @@ impl Runtime {
         Some(places.used())
     }
 
-    /// Read the published pool without opening it or retaining a lease.
+    /// Read the open instance of a named client without opening one or retaining a lease.
     #[cfg_attr(
         nervix_lint,
         nervix::context(observer, reason = "a memory report reads one local shared client")
     )]
-    pub(in crate::runtime) fn observed_client_pool(
+    pub(in crate::runtime) fn observed_client(
         &self,
         domain: &DomainName,
         client: &ClientName,
-    ) -> Option<ClientPoolBounds> {
+    ) -> Option<ObservedClient> {
         let target = DomainNodeRef::node_in(domain.clone(), ModelKind::Client, client.clone());
         for entry in self.inner.shared_clients.iter() {
             let SharedClientKey::Pooled { client, .. } = entry.key() else {
@@ -422,9 +433,8 @@ impl Runtime {
             };
             if client == &target
                 && let Some(shared) = entry.value().instance.get()
-                && let Some(pool) = shared.pool
             {
-                return Some(pool);
+                return Some(ObservedClient { pool: shared.pool });
             }
         }
         None
@@ -460,14 +470,17 @@ impl Runtime {
     async fn open_shared_client<K: PooledClient>(
         &self,
         name: &ClientName,
-        bounds: ClientPoolBounds,
+        bounds: K::Bounds,
         resolved: &ResolvedClientConfig,
     ) -> Result<StdArc<SharedClient>, Report<SharedClientError>> {
         let unopened = || SharedClientError::Open {
             client: name.as_str().to_string(),
         };
         let config = resolved.entries.as_slice();
-        reject_pool_sizing(K::CONNECTOR, config).change_context_lazy(unopened)?;
+        let pool = bounds.pool();
+        if pool.is_some() {
+            reject_pool_sizing(K::CONNECTOR, config).change_context_lazy(unopened)?;
+        }
         // A pool opens before any emitter of its client exists, so it takes the node's services
         // here rather than from an emitter's handle.
         let host = PooledClientHost::new(
@@ -494,7 +507,7 @@ impl Runtime {
         Ok(StdArc::new(SharedClient {
             _maintenance: maintenance,
             instance: Box::new(Arc::new(pooled)),
-            pool: Some(bounds),
+            pool,
             _mounts: resolved.mounts.clone(),
         }))
     }
@@ -649,6 +662,7 @@ mod tests {
     #[async_trait::async_trait]
     impl PooledClient for MaintainedPool {
         const CONNECTOR: ConnectorKind = ConnectorKind::MySql;
+        type Bounds = ClientPoolBounds;
         type OpenError = FakePooledClientError;
 
         async fn open(
@@ -734,6 +748,7 @@ mod tests {
     #[async_trait::async_trait]
     impl PooledClient for PendingPool {
         const CONNECTOR: ConnectorKind = ConnectorKind::MySql;
+        type Bounds = ClientPoolBounds;
         type OpenError = FakePooledClientError;
 
         async fn open(

@@ -42,7 +42,7 @@ use nervix_execution::{Executor, HeldLine};
 use nervix_models::{
     BufferName, ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath,
     MessageErrorClass, MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass,
-    Timestamp,
+    SignInStep, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, StdArc},
@@ -52,8 +52,9 @@ use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
 
 use crate::{
-    EmitterPayloadMeasurement, EmitterPayloadObserver, EntityVerification, HostServiceError,
-    MissingExternalEntity, PooledClient, PooledClientLease, pooled_client::ErasedPooledClientLease,
+    EmitterPayloadMeasurement, EmitterPayloadObserver, EmitterSignInObserver, EntityVerification,
+    HostServiceError, MissingExternalEntity, PooledClient, PooledClientLease, SignInAttempt,
+    pooled_client::ErasedPooledClientLease,
 };
 
 /// How many publishes may await confirmation at once, and how long each one may take.
@@ -1729,6 +1730,7 @@ pub trait EmitterHostServices:
     + EmitterOutwardTls
     + EmitterTaskEnd
     + EmitterPayloadObserver
+    + EmitterSignInObserver
     + crate::ConnectorEventProvider
     + Send
     + Sync
@@ -1747,6 +1749,7 @@ impl<T> EmitterHostServices for T where
         + EmitterOutwardTls
         + EmitterTaskEnd
         + EmitterPayloadObserver
+        + EmitterSignInObserver
         + crate::ConnectorEventProvider
         + Send
         + Sync
@@ -1773,8 +1776,8 @@ struct EmitterHostInner {
 )]
 pub struct EmitterHost {
     inner: Arc<EmitterHostInner>,
-    /// The pooled client the host leased for this emitter before it opened, for an entity whose
-    /// client pools.
+    /// The client the host leased for this emitter before it opened, for an entity whose emitters
+    /// share a pool or a sign-in.
     pooled_client: Option<ErasedPooledClientLease>,
     client_places: Option<PooledClientLease<crate::ClientPlaces>>,
     /// The exposition registry served by the endpoint this emitter exposes its metrics through.
@@ -1793,26 +1796,21 @@ impl EmitterHost {
         }
     }
 
-    /// A handle that also carries the pooled client the host leased for its emitter, which the
-    /// emitter takes with [`EmitterHost::pool`].
+    /// `host` that also carries the client leased for its emitter, which the emitter takes with
+    /// [`EmitterHost::pool`]. An entity that waits for request places and shares a client takes both
+    /// through one handle.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "the host installs one retained lease when it composes a pooled emitter"
+            reason = "the host installs one retained lease when it composes an emitter that \
+                      shares its client"
         )
     )]
-    pub fn leasing<K: PooledClient>(
-        services: impl EmitterHostServices,
-        lease: PooledClientLease<K>,
-    ) -> Self {
+    pub fn leasing<K: PooledClient>(host: Self, lease: PooledClientLease<K>) -> Self {
         Self {
-            inner: Arc::new(EmitterHostInner {
-                services: Box::new(services),
-            }),
             pooled_client: Some(lease.erased()),
-            client_places: None,
-            exposition_registry: None,
+            ..host
         }
     }
 
@@ -1969,6 +1967,16 @@ impl EmitterHost {
         self.inner
             .services
             .record_payload_subdivisions(subdivisions);
+    }
+
+    /// Starts the record of one request the emitter's client signs in with. The record is made
+    /// once, when the returned attempt is finished or dropped.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(metrics, reason = "records one request of the client's sign-in")
+    )]
+    pub fn begin_sign_in(&self, step: SignInStep) -> SignInAttempt<'_> {
+        SignInAttempt::begin(&*self.inner.services, step)
     }
 
     /// Reports the live series count against `MAX SERIES` for a Prometheus exposition emitter.
