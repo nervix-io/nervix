@@ -159,12 +159,13 @@ Feature: Unified WASM processor state tables (header and paging)
       """
       {"tenant":"acme","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" branch "{ tenant = 'eta' }" of WASM PROCESSOR "counting_guest" has revision 1 on disk and on <replica_count> replicas
+    And within "30s" branch "{ tenant = 'acme' }" of WASM PROCESSOR "counting_guest" has revision 1 on disk and on <replica_count> replicas
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"acme","sequence":2}
       """
-    Then within "30s" branch "{ tenant = 'eta' }" of WASM PROCESSOR "counting_guest" has revision 1 on disk and on <replica_count> replicas
-    And within "30s" branch "{ tenant = 'acme' }" of WASM PROCESSOR "counting_guest" has revision 2 on disk and on <replica_count> replicas
+    Then within "30s" branch "{ tenant = 'acme' }" of WASM PROCESSOR "counting_guest" has revision 2 on disk and on <replica_count> replicas
     When these Plexus commands are executed on the leader node
       """
       SHOW WASM PROCESSOR counting_guest STATE counters FORMAT JSON;

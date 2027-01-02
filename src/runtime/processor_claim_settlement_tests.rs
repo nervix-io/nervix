@@ -2667,6 +2667,85 @@ async fn a_unit_that_is_handed_over_runs_the_input_of_a_claim_that_waits_for_its
     successor.stop().await;
 }
 
+/// The old task finishes draining before it learns who holds a key. Its input remains in its
+/// relay until the replacement takes the key from the recovered holder and processes it.
+#[nervix_primitives::test]
+async fn a_local_processor_replacement_keeps_the_input_of_an_unresolved_claim() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let input = unit.feed();
+    let processor = unit.start(&input).await;
+    let first = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    unit.until_counts(ONE_CLAIM).await;
+    let second = unit.send(&input, &beta, 30).await;
+    let work = unit
+        .runtime
+        .unit_quiesce_counters(&unit.domain, unit.fixture.template.owner.clone());
+    assert_eq!(work.queued(), 2, "both batches wait for the claim");
+
+    // An abandoned swap returns both batches to the drain's view without losing either.
+    for queued in [0, 2, 0] {
+        if queued == 0 {
+            UnitTenure::leave_waiting_input(&processor.tenure);
+        } else {
+            UnitTenure::stay(&processor.tenure);
+        }
+        timeout(WAIT, async {
+            while work.queued_for_handoff() != queued {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the previous task updates the swap's drain without an answer from the holder");
+        assert_eq!(work.queued(), 2, "both batches are still in the relay");
+    }
+
+    // A schedule swap holds the existing reader registration until its replacement starts.
+    let (_, retained_reader) = input.input(&unit.fixture.template.owner);
+    let (response, handoffs) = oneshot::channel();
+    processor
+        .commands
+        .send(ProcessorNodeCommand::Handoff { response })
+        .await
+        .expect("the previous task receives its handoff");
+    let handoffs = timeout(WAIT, handoffs)
+        .await
+        .expect("the handoff finishes while the holder is unavailable")
+        .expect("the previous task sends its handoff");
+    assert!(handoffs.is_empty(), "the previous task never owned the key");
+    timeout(WAIT, processor.task)
+        .await
+        .expect("the previous task ends")
+        .expect("the previous task joins");
+    assert_eq!(input.unread(), 2, "the relay keeps the original batches");
+    let mut first_ack = std::pin::pin!(first.wait());
+    let mut second_ack = std::pin::pin!(second.wait());
+    assert!(futures_util::poll!(first_ack.as_mut()).is_pending());
+    assert!(futures_util::poll!(second_ack.as_mut()).is_pending());
+
+    let successor = unit.start(&input).await;
+    drop(retained_reader);
+    report_catalog(&successor, &[&beta]).await;
+    unit.until_counts(ONE_CLAIM).await;
+    report(&successor, installed_claim(&beta, 4)).await;
+    for ack in [first_ack, second_ack] {
+        assert_eq!(
+            timeout(WAIT, ack).await.expect("the successor answers"),
+            AckOutcome::Ack
+        );
+    }
+    unit.until_window_holds(&beta, &[20, 30]).await;
+    assert_eq!(
+        input.unread(),
+        0,
+        "the successor consumes both original batches"
+    );
+    successor.stop().await;
+}
+
 /// A dropped unit ends at once, whatever its claims wait for: the save that still waits for its
 /// place is withdrawn, the key's input is released as done and nothing is stored.
 #[nervix_primitives::test]

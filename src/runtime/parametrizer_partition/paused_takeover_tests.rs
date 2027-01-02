@@ -238,6 +238,47 @@ async fn a_key_that_a_record_demands_during_a_pause_stays_for_the_copy_of_its_fo
     }
 }
 
+/// When the background forget started by a demanded claim finishes as withheld during a backup
+/// pause, the takeover pass after the pause still retires that finished attempt and retries the
+/// forget so the former partition drops the branch.
+#[nervix_primitives::test]
+async fn a_forget_withheld_during_a_pause_is_retried_once_the_domain_runs_again() {
+    for inherited in [false, true] {
+        let (node, moving) = if inherited {
+            KeyToMove::start_inherited().await
+        } else {
+            KeyToMove::start().await
+        };
+        let claimant = node.service(moving.claimant);
+        let mut finished = claimant.forget_finished.subscribe();
+        node.pause_and_begin_copy();
+
+        let first = node.copied_branches(moving.claimant).await;
+        node.place(&moving.key, at(2))
+            .await
+            .assured("a pause refuses no record that is already in the domain");
+        if !claimant.has_completed_forget() {
+            timeout(HANG_GUARD, finished.changed())
+                .await
+                .assured("the paused forget attempt finishes without hanging")
+                .assured("the partition keeps its forget completion channel");
+        }
+        assert!(
+            claimant.has_completed_forget(),
+            "the forget attempt ended as withheld during the pause, inherited: {inherited}"
+        );
+        let second = node.copied_branches(moving.holder).await;
+
+        assert_eq!(first, HashSet::default());
+        assert_eq!(
+            second,
+            HashSet::from_iter([moving.key.clone()]),
+            "neither copy of the paused domain holds the key, inherited: {inherited}"
+        );
+        moving.moves_once_the_domain_runs_again(&node).await;
+    }
+}
+
 /// An older record can still ask the former partition for a key that the new one took over during
 /// the pause. At any other time the former partition gives its branch up for the record. Here the
 /// copy of the new partition may have been made before it had the key, so the record waits for the

@@ -1083,27 +1083,28 @@ totals without reading rows.
 | Runtime errors | Every failure in the [diagnostic shape](./wasm-processor-guests.md#failure-diagnostics), a reset that could not replace a guest-requested lifetime, and a rejected-state recovery that failed or was refused; delivered to the sessions attached to any node |
 | Server log | At `info`: `WASM guest-state reset generation published` and `WASM guest-state reset became usable` on the leader, `wasm guest requested a new branch state lifetime` and `raised a refused WASM guest-state lifetime for recovery` on the owner, and `WASM rejected-state recovery admitted` and `WASM rejected-state recovery settled` on the leader for the unparametrized execution and on the branch's owner for a branch |
 
-Both reads are read-only. The owner of each unit answers a state read from the committed schedule at
-the read's control revision and what it publishes of each branch: its newest save, the revision on
-its disk, and what each replica reported. It takes no branch's execution lane, makes no save, and
-has none offered or written, and it applies the selection, the entry limit and the description
-bounds before anything crosses the interconnect. Only saves of a generation the committed schedule
-still admits for their unit count, the newest of each branch, so a lagging owner or an in-flight
-rebind is fenced out of the read. Each branch's recovery attempt comes from the owner's view of the
-branch's partition.
+Both reads are read-only. The owner of each unit answers a state-table read from the committed
+schedule and what it publishes of each branch: its newest save, the revision on its disk, and what
+each replica reported (plus, for a guest-declared table, a scratch-instance scan of the branch's
+newest save in memory). It takes no branch's execution lane, makes no save, and has none offered or
+written, and it applies `WHERE` filtering and `LIMIT` before rows cross the interconnect. Only
+saves of a generation the committed schedule still admits for their unit count, the newest of each
+branch, so a lagging owner or an in-flight rebind is fenced out of the read. Each branch's recovery
+attempt comes from the owner's view of the branch's partition.
 
-A continuation holds for the processor, the selection and the pinned module it was issued under, and
-names the last entry returned. The next read goes on with the entries after it, in the order of the
-units and of the branch fingerprints, whatever happened to the state in between: saves and their
-copies advance, branches begin and end, and a reset or a recovery starts a new lifetime. Each reply
-reads one committed schedule, so two replies can show different lifetimes, and every entry names its
-generation. A continuation is refused as `stale_continuation` once an alteration gave the
-processor's state another identity, a rebinding gave it another module, the partition count changed,
-or the [continuation secret](./state-inspection.md#sealing) was replaced.
+A continuation holds for the processor, the table, the canonical `WHERE` condition and the pinned
+module it was issued under, and names the last position by values (partition, branch key, and for a
+guest table its opaque scan position up to 1,024 bytes). The next read goes on from there in the
+order of partitions, branch keys and guest scan rows, whatever happened to the state in between:
+saves and their copies advance, branches begin and end, and a reset or a recovery starts a new
+lifetime. Each reply reads one committed schedule, so two replies can show different lifetimes, and
+every `header` row names its generation. A continuation is refused as `stale_continuation` once an
+alteration gave the processor's state another identity, a rebinding gave it another module, the
+partition count changed, or the [continuation secret](./state-inspection.md#sealing) was replaced.
 
-A read over more entries than the node's `state-inspection-max-rows` capability, or
-than one session reply can hold, is refused as `invalid_limit`; a read without `LIMIT` returns at
-most that many entries and a continuation.
+A read over more rows than the node's `state-inspection-max-rows` capability, or than one session
+reply can hold, is refused as `invalid_limit`; a read without `LIMIT` returns at most that many
+rows and a continuation.
 
 The revisions show how far the copies of a branch have come. The published revision is the newest
 save in the owner's memory, and it is absent while the branch has saved nothing in its lifetime. The
@@ -1155,11 +1156,14 @@ Nervix guarantees:
    binding change never becomes current again.
 8. **Strict restoration.** Only a guest's own verdict can make `ON REJECTED STATE RESET` discard a
    lifetime.
-9. **Inspection leaves the branch alone.** A guest-state description is rendered on a scratch
+9. **Inspection leaves the branch alone.** Every guest-declared state table scan runs on a scratch
    instance restored from the newest save and discarded afterwards; it never runs on, delays,
    latches or saves the instance that processes input.
-10. **Guest-state values are withheld.** No read carries a value a guest described: guest state is
-    always sensitive.
+10. **Guest-declared sensitivity is a trusted boundary.** Nervix passes each input field's
+    sensitivity to the guest at initialization and redacts every column the guest declares as
+    sensitive in `SHOW WASM PROCESSOR ... STATE <table>` replies, while returning non-sensitive
+    guest table values; preventing sensitive inputs from being copied into non-sensitive columns is
+    the guest author's responsibility.
 11. **A reset covers every branch of its scope.** Once it reported success, no branch runs with guest
     state from before it, a branch that was moving to another partition included.
 12. **Accepted input waits for a reset.** What the processor's relays had accepted runs once and in

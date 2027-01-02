@@ -1796,7 +1796,7 @@ command answers `continuation secret rotated` once every live node applied the c
 continuation sealed before it is refused as `stale_continuation` through any node, and a read that
 starts after it pages normally. The write that replaces the secret records the new generation in
 the command's execution, so a command the next leader resumes after a leader change only waits for
-that generation and never rotates again. [State Inspection](state-inspection.md#sealing) owns how a
+that generation and never rotates again. [State Tables](state-inspection.md#sealing) owns how a
 continuation is sealed and [Consensus
 Storage](consensus-storage-and-replication.md#the-continuation-secret) owns the record.
 

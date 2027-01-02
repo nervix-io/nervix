@@ -490,7 +490,8 @@ Feature: Accepted work waits for internal CPU room
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
@@ -517,7 +518,8 @@ Feature: Accepted work waits for internal CPU room
       """
       {"tenant":"beta","sequence":3}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 3
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":4}
       """

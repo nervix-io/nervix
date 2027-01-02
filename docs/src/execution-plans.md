@@ -61,6 +61,10 @@ ingestor emits one `Instance` unit per resolved intake index; other nodes emit o
 Processor specifications share the logical node's compiled VM, inference and WASM artifacts.
 Published task plans are keyed by `NodeUnitRef` and carry that unit's WASM generations and reset.
 A changed unit lifetime replaces its publication while retaining reusable compiled artifacts.
+A cluster node prepares these artifacts once for each definition of a processor. A unit that has a
+plan of the same definition keeps its artifacts. While a change replaces the processor's units one
+at a time, the cluster node has plans of two definitions. A unit without a plan of its new
+definition takes the artifacts of the first plan, in the order of the units, that has it.
 Processor, generator and placement-task ownership is unit-qualified, so an assignment delta ends
 only lost units and preserves unchanged sibling supervisors, checkpoint writers and replica polls.
 
@@ -696,8 +700,11 @@ schedule the domain runs:
   sends and through a correlator's timeouts, into relays of later stages. Where the error arms of a
   stopped part batch records for a relay whose owner leaves the node, the swap also waits until
   those records are in the relay.
-- A processor of a stage empties while it still serves, and ends once it holds nothing any more. It
-  then hands over its branches, with the rows that wait there for materialized state. A relay
+- A processor of a stage empties while it still serves, then hands over its branches and any rows
+  waiting there for materialized state. If recovery moves a lost partition holder, a compatible
+  local replacement also inherits the queued input that has yet to reach a branch task. This lets
+  the swap finish before that input can claim its key from the recovered holder. The previous task
+  still drains its branch queues, admitted work and flushes. A relay
   further down can be full because a reader takes nothing from it. When the processors have made no
   progress for as long as an entity gate may take (`ENTITY_GATE_DEADLINE`), and such a relay has let
   nothing through for that long either, the swap fails. Every processor of the stage goes on with

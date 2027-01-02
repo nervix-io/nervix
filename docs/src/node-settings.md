@@ -2533,6 +2533,7 @@ status; disabling ends the account's sessions on each server that applies the ch
 requires a fresh sign-in. `DELETE USER <name>` permanently removes the account, credential, and
 labels together and ends its active sessions; each account is identified internally by a monotonic
 immutable account identity so recreating a login name never inherits the former account's work.
+See [Cluster User Management](cluster-user-management.md) and [Cluster Users](cluster-users.md).
 Verification uses a persisted common work count that never falls below any cost the cluster has
 admitted, preserving equal work for enabled, disabled and unknown names across changes, restart and
 restore.

@@ -704,7 +704,7 @@ display name:
 
 JSON gives each column its `scope` (`ordering_key` for the key's fields), `name` and `display_name`.
 A client reads a key field by its scope, never by a column name, as [State
-Inspection](state-inspection.md#the-envelope) describes. No other table has `ordering_key` columns,
+Tables](state-inspection.md#the-envelope) describes. No other table has `ordering_key` columns,
 and a `WHERE` that reads one on another table is refused as `unknown_column`.
 
 Each branch task answers the read at once with what it held at the end of its last batch, also while
@@ -1647,7 +1647,7 @@ declared schema, invokes the guest's `nervix_delete_state_rows` or `nervix_updat
 export, and saves the result between two callbacks without refusing input or discarding work parked
 on `REQUIRED WAIT`. A guest refusal leaves the branch unchanged; a guest trap drops the live
 instance so the next callback restores from the newest save, while sibling branches continue. See
-[State Inspection](state-inspection.md) and [WASM Processor Guests](wasm-processor-guests.md#state-tables).
+[State Tables](state-inspection.md) and [WASM Processor Guests](wasm-processor-guests.md#state-tables).
 
 ## Correlator
 

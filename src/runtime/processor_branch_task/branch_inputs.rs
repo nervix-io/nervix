@@ -69,7 +69,7 @@ pub(super) enum HandOn {
 pub(in crate::runtime) struct UnitRelays {
     /// Shows the drain of the graph node what the unit and its branches have not taken. It keeps
     /// their queues, so it is declared, and dropped, before they are.
-    _queued: NodeQuiesceInputs,
+    queued: NodeQuiesceInputs,
     relays: Vec<UnitRelay>,
     counters: Arc<NodeQuiesceCounters>,
     /// What a branch asks before it takes a batch. The one branch of an unparametrized processor has
@@ -135,7 +135,7 @@ impl UnitRelays {
             relays.push(UnitRelay { relay, readers });
         }
         Self {
-            _queued: NodeQuiesceInputs::register(counters.clone(), queues),
+            queued: NodeQuiesceInputs::register(counters.clone(), queues),
             relays,
             counters,
             question,
@@ -195,6 +195,18 @@ impl UnitRelays {
     /// Counts what the unit does as work in motion, until the guard is dropped.
     pub(super) fn begin_work(&self) -> NodeQuiesceWorkGuard {
         NodeQuiesceWorkGuard::begin(self.counters.clone())
+    }
+
+    /// Leaves new branch input in the relays until this unit's local replacement can read it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a swap's tenure change sets or takes back queued input retention"
+        )
+    )]
+    pub(super) fn retain_waiting_input(&self, retain: bool) {
+        self.queued.retain_waiting_input(retain);
     }
 
     /// Finds the next batch that `look` has not passed. There is none any more once every relay
@@ -307,6 +319,9 @@ impl UnitRelays {
         activity: Arc<BranchActivity>,
         task: &ProcessorBranchTask,
     ) -> bool {
+        if self.queued.retains_waiting_input() {
+            return false;
+        }
         // Whoever takes the offer attaches the task, so it is attached once.
         let Some(offer) = task.reading.take() else {
             return true;
