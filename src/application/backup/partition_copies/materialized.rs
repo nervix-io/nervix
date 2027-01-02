@@ -127,6 +127,36 @@ impl PartitionCopies<'_> {
         Ok(())
     }
 
+    /// The working set for the source groups, peer identities, and Arrow projection.
+    fn materialized_group_working_bytes(
+        &self,
+        identity_path: &SectionPath,
+        columns_path: &SectionPath,
+        schema: &arrow_schema::Schema,
+    ) -> Result<u64> {
+        // Two bounded identity groups may overlap. A projected Arrow group also needs room for
+        // its input, the decoded batch, the selected rows and their IPC encoding.
+        let invalid_size = || Report::new(BackupError::Encoding);
+        let identity_bytes = self
+            .length(identity_path)?
+            .checked_add(MATERIALIZED_IDENTITIES_BYTES)
+            .ok_or_else(invalid_size)?;
+        let identity_working = identity_bytes.checked_mul(5).ok_or_else(invalid_size)?;
+        let column_buffers = self
+            .length(columns_path)?
+            .checked_mul(5)
+            .ok_or_else(invalid_size)?;
+        let decoding =
+            RuntimeRecordBatch::snapshot_section_decoding(schema, 0).ok_or_else(invalid_size)?;
+        let decoding_bytes = decoding.total().ok_or_else(invalid_size)?;
+        let columns_working = column_buffers
+            .checked_add(decoding_bytes)
+            .ok_or_else(invalid_size)?;
+        identity_working
+            .checked_add(columns_working)
+            .ok_or_else(invalid_size)
+    }
+
     async fn materialized_group(
         &mut self,
         node: PlacedNode<'_>,
@@ -143,27 +173,8 @@ impl PartitionCopies<'_> {
         let identity_path = identities(source, group);
         let columns_path = columns(source, group);
         let executor = self.executor().clone();
-        // Two bounded identity groups may overlap. A projected Arrow group also needs room for
-        // its input, the decoded batch, the selected rows and their IPC encoding.
-        let invalid_size = || Report::new(BackupError::Encoding);
-        let identity_bytes = self
-            .length(&identity_path)?
-            .checked_add(MATERIALIZED_IDENTITIES_BYTES)
-            .ok_or_else(invalid_size)?;
-        let identity_working = identity_bytes.checked_mul(5).ok_or_else(invalid_size)?;
-        let column_buffers = self
-            .length(&columns_path)?
-            .checked_mul(5)
-            .ok_or_else(invalid_size)?;
-        let decoding =
-            RuntimeRecordBatch::snapshot_section_decoding(schema, 0).ok_or_else(invalid_size)?;
-        let decoding_bytes = decoding.total().ok_or_else(invalid_size)?;
-        let columns_working = column_buffers
-            .checked_add(decoding_bytes)
-            .ok_or_else(invalid_size)?;
-        let working_bytes = identity_working
-            .checked_add(columns_working)
-            .ok_or_else(invalid_size)?;
+        let working_bytes =
+            self.materialized_group_working_bytes(&identity_path, &columns_path, schema)?;
         let working = executor
             .reserve_allowance(DataKind::Source, working_bytes)
             .await
