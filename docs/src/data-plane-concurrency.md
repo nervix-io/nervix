@@ -1422,7 +1422,7 @@ processor out for the event, drives the event as a future and takes its commands
 waits, as the unit's loop does beside an attempt; the event runs alone while it makes progress.
 
 - An inspection of a reorderer or a correlator is answered at once, from the ready copy of what the
-  branch held as the event began ([State Inspection](./state-inspection.md#concurrency)). It never
+  branch held as the event began ([State Tables](./state-inspection.md#concurrency)). It never
   waits for the event's wait for a worker or for memory, and never sees part of the event.
 - A checkpoint that publishes nothing from the live state is answered at once: a junction's, and the
   backup cut of a reorderer or a correlator, whose held rows a backup leaves out, of an inferencer,
@@ -3003,7 +3003,7 @@ succeeds the task asks the guest to save its computation state, publishes the re
 branch's newest save, and releases the acknowledgements the callback held back. The branch runs its
 next callback at once: the replicas and the disk receive the newest save afterwards, as
 [Periodically snapshotted branch state](#periodically-snapshotted-branch-state) describes. A
-recreated instance, a write, a guest-state description and a backup retain the published buffer
+recreated instance, a write, a guest state-table scan and a backup retain the published buffer
 rather than copying it. Input buffered by the guest host and ACK tokens remain
 execution state and are never included in a guest save. See
 [WASM State And Recovery](./wasm-state.md#the-save) for the stages of a save.
@@ -9785,7 +9785,7 @@ memory-ordering or delivery guarantee.
 
 ## State Table Reads
 
-[State Inspection](./state-inspection.md) describes the statements that read state and what they
+[State Tables](./state-inspection.md) describes the statements that read and change state and what they
 guarantee. This section owns how a node reads the state of a unit beside the work that changes it:
 page by page for `SHOW ... STATE`, and as counts for `DESCRIBE`.
 

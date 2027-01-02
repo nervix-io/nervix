@@ -273,7 +273,7 @@ moving key once, from the partition that counts when the read comes to it. Only 
 meets half done is refused as `not_ready`; send the statement again. A continuation issued under the
 previous count is refused as `stale_continuation`, because the position it names belongs to the
 partitions of that count. One issued after the change began goes on, also once every key has moved.
-[State Inspection](state-inspection.md#partition-transitions) describes the order of such a read.
+[State Tables](state-inspection.md#partition-transitions) describes the order of such a read.
 
 While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` shows the
 parametrizer's description first and then the progress of each node's units as the node answers.
@@ -691,7 +691,7 @@ parametrizer's key fields), and `state.<column>` (the relay's fields plus its ap
 `ingested_at_low_watermark` and `ingested_at_high_watermark` columns). A `DECIMAL` field compares
 only with another `DECIMAL`, of any digits, since no literal writes one yet. Every non-WASM
 `SHOW ... STATE` statement shares these clauses, the flat `StateTablePage` envelope, continuations
-and refusals; [State Inspection](state-inspection.md) describes how a read is answered across them.
+and refusals; [State Tables](state-inspection.md) describes how a read is answered across them.
 
 Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope holding
 `StateTablePage`. For a parametrized relay, its columns begin with `partition` (`U32`) and each

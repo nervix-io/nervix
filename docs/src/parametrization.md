@@ -124,7 +124,7 @@ For statement details and the handling of work at each boundary, see
   condition on the first fields of the key goes [straight to the branches it
   selects](state-inspection.md#filtering-with-where-and-seeks). A read and a reset of WASM state
   select one branch with `BRANCH KEY { tenant = 'acme' }`. Use the scope supported by the statement
-  for every branch or for unparametrized work. See [State Inspection](state-inspection.md).
+  for every branch or for unparametrized work. See [State Tables](state-inspection.md).
 - A parametrized row's session schema includes `parametrizer` and the fields of the branch key.
   The [native client bindings](client-libraries.md) expose the parametrizer on the schema and
   branch keys on rows. The [Client Session Protocol](client-session-protocol.md) defines the

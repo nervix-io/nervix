@@ -172,7 +172,7 @@ until it can publish progress. Time spent waiting counts toward the same 60-seco
 
 `DESCRIBE LICENSE` presents `summary`, `capabilities` and `transitions` from one policy
 revision. Text and structured clients render the same typed facts. [State
-Inspection](state-inspection.md) owns the envelope and [Cluster
+Tables](state-inspection.md) owns the envelope and [Cluster
 Licensing](node-settings.md#cluster-licensing) owns the columns. The stop has a separate cause
 and enforced work report in `DESCRIBE DOMAIN`.
 
