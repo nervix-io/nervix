@@ -1228,7 +1228,7 @@ The reference owns each family's contract. These notes describe its implementati
     And Scalar Values](#folding-sharing-and-scalar-values) describes.
 - **Decimals.** A `DECIMAL<p, s>` is an unscaled integer in an Arrow `Decimal128(p, s)` or
   `Decimal256(p, s)` array, with a scalar register type that carries its digits.
-  - `=`, `!=`, the four orderings, `BETWEEN` and `IS [NOT] DISTINCT FROM` take two decimals of any
+  - `=`, `!=`, the four orderings and `BETWEEN` take two decimals of any
     digits and compare their numbers. Arrow's comparison kernels refuse two different pairs of
     digits, so the VM has one of its own. It resolves once per batch which operand moves to the
     other's scale and by which power of ten. A row then costs one integer comparison, after one

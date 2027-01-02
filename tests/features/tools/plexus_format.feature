@@ -624,7 +624,7 @@ Feature: Plexus file formatting
         USING MATERIALIZED STATE limits DEFAULT { `end` = 1 }
         TO closed
           SET `end` = input.end,
-              `from` = input.from,
+              from = input.from,
               status = udf::case(input.in)
           WHERE `in` > 0
           FLUSH IMMEDIATE;

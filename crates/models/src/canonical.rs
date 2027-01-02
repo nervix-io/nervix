@@ -293,9 +293,7 @@ fn binary_precedence(operator: &BinaryOperator) -> u8 {
         | BinaryOperator::GreaterThan
         | BinaryOperator::LessThan
         | BinaryOperator::GreaterThanOrEqual
-        | BinaryOperator::LessThanOrEqual
-        | BinaryOperator::IsDistinctFrom
-        | BinaryOperator::IsNotDistinctFrom => PRECEDENCE_COMPARISON,
+        | BinaryOperator::LessThanOrEqual => PRECEDENCE_COMPARISON,
         BinaryOperator::Add | BinaryOperator::Subtract => PRECEDENCE_ADDITIVE,
         BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Remainder => {
             PRECEDENCE_MULTIPLICATIVE
@@ -433,8 +431,6 @@ pub fn expression_to_plexus(
                 BinaryOperator::LessThanOrEqual => "<=",
                 BinaryOperator::And => "AND",
                 BinaryOperator::Or => "OR",
-                BinaryOperator::IsDistinctFrom => "IS DISTINCT FROM",
-                BinaryOperator::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
             },
             operand_to_plexus(right, binary_precedence(operator) + 1)?
         )),

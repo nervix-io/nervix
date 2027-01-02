@@ -198,24 +198,14 @@ fn bolero_equality_matches_scalar_values_for_every_operand_shape() {
         .for_each(|lanes| {
             let compiled = compile(
                 "SET equal = input.first_value = input.second_value, different = \
-                 input.first_value != input.second_value, same = input.first_value IS NOT \
-                 DISTINCT FROM input.second_value, distinct_value = input.first_value IS DISTINCT \
-                 FROM input.second_value, is_zero = input.first_value = 0.0, is_present = \
-                 TRY_PARSE::<F64>('unreadable') != input.second_value, member = input.first_value \
-                 IN (0.0, 2.5, NULL)",
+                 input.first_value != input.second_value, is_zero = input.first_value = 0.0, \
+                 is_present = TRY_PARSE::<F64>('unreadable') != input.second_value, member = \
+                 input.first_value IN (0.0, 2.5, NULL)",
                 &input,
-                [
-                    "equal",
-                    "different",
-                    "same",
-                    "distinct_value",
-                    "is_zero",
-                    "is_present",
-                    "member",
-                ]
-                .into_iter()
-                .map(|name| Field::new(name, DataType::Boolean, false))
-                .collect(),
+                ["equal", "different", "is_zero", "is_present", "member"]
+                    .into_iter()
+                    .map(|name| Field::new(name, DataType::Boolean, false))
+                    .collect(),
             );
             let (left, right): (Vec<_>, Vec<_>) = lanes.iter().map(EqualityLane::operands).unzip();
             let left_array =
@@ -240,11 +230,6 @@ fn bolero_equality_matches_scalar_values_for_every_operand_shape() {
                 flags(&output, "different")
                     .into_iter()
                     .eq(expected_different)
-            );
-            assert_eq!(flags(&output, "same"), flags(&output, "equal"));
-            assert_eq!(
-                flags(&output, "distinct_value"),
-                flags(&output, "different")
             );
             assert!(
                 flags(&output, "is_zero")
@@ -493,9 +478,8 @@ fn distinctness_is_equality_under_which_nulls_are_equal() {
         Field::new("name", DataType::Utf8, true),
     ]));
     let compiled = compile(
-        "SET differs = input.left IS DISTINCT FROM input.right, same = input.left IS NOT DISTINCT \
-         FROM input.right, named = input.name IS NOT DISTINCT FROM 'eu', itself = input.name IS \
-         DISTINCT FROM input.name",
+        "SET differs = input.left != input.right, same = input.left = input.right, named = \
+         input.name = 'eu', itself = input.name != input.name",
         &input,
         vec![
             Field::new("differs", DataType::Boolean, false),
@@ -663,7 +647,7 @@ async fn read_only_predicates_select_rows_with_the_new_tests() {
     ]));
     let predicate = nervix_plexus::parse_expression(
         "input.status IN ('open', 'held') AND input.weight BETWEEN 1.0 AND 50.0 AND input.carrier \
-         IS DISTINCT FROM input.preferred AND greatest(input.weight, 10.0) < 40.0",
+         != input.preferred AND greatest(input.weight, 10.0) < 40.0",
     )
     .expect("the predicate must parse");
     let predicate = lower_expression(&predicate, SemanticScopePolicy::read_only("input"))

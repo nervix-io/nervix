@@ -749,8 +749,7 @@ Supported expression surface:
   their place, `BOOL`, `STRING`, `DURATION`, and `NULL`
 - identifiers: field references from the current row
 - arithmetic: `+`, `-`, `*`, `/`, `%`
-- [equality](filter-map-functions.md#comparison-and-equality): `=`, `!=`, `IS DISTINCT FROM`,
-  `IS NOT DISTINCT FROM`
+- [equality](filter-map-functions.md#comparison-and-equality): `=`, `!=`
 - ordering comparisons: `>`, `<`, `>=`, `<=`
 - [membership and ranges](filter-map-functions.md#membership-and-ranges): `value [NOT] IN
   (constant, ...)` and `value [NOT] BETWEEN low AND high`

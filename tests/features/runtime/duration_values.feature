@@ -71,7 +71,7 @@ Feature: Duration values
               bounded = coalesce(output.retry, 5s) BETWEEN 1s AND 10s,
               listed = output.wait IN (30s, 45s),
               has_step = contains(output.steps, 1500ms),
-              changed = output.wait IS DISTINCT FROM 30s,
+              changed = output.wait != 30s,
               floor = greatest(output.wait, 1m),
               clamped = clamp(output.wait, 1m, 1h),
               unless_default = nullif(output.wait, 30s)

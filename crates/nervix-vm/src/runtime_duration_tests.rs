@@ -134,9 +134,9 @@ fn duration_literals_compare_and_select_like_every_ordered_scalar() {
     let input = StdArc::new(Schema::new(vec![field("wait", duration())]));
     let compiled = compile(
         "SET literal = 1h 30m, fraction = 1.5s, longer = input.wait > 1m, equal = input.wait = \
-         30s, unequal = input.wait != 250ms, at_most = input.wait <= 30s, differs = input.wait IS \
-         DISTINCT FROM 30s, chosen = CASE WHEN input.wait < 1s THEN 1s ELSE input.wait END, \
-         matched = CASE input.wait WHEN 30s THEN 1d WHEN NULL THEN 2d ELSE 0s END, fallback = \
+         30s, unequal = input.wait != 250ms, at_most = input.wait <= 30s, differs = input.wait != \
+         30s, chosen = CASE WHEN input.wait < 1s THEN 1s ELSE input.wait END, matched = CASE \
+         input.wait WHEN 30s THEN 1d WHEN NULL THEN 2d ELSE 0s END, fallback = \
          coalesce(input.wait, 5s), unless = nullif(input.wait, 30s), within = input.wait BETWEEN \
          1s AND 1h, listed = input.wait IN (30s, 250ms), outside = input.wait NOT IN (), most = \
          greatest(input.wait, 1m), fewest = least(input.wait, 1m), clamped = clamp(input.wait, \

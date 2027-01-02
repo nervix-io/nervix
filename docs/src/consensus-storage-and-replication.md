@@ -730,9 +730,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_7f04b14e97826b91_logs`,
-`raft_7f04b14e97826b91_meta`, `raft_7f04b14e97826b91_state` and
-`raft_7f04b14e97826b91_snapshots`, named by the stored-shape marker `7f04b14e97826b91` ([Keyspace
+owns exactly four current keyspaces: `raft_74b071ff49e69929_logs`,
+`raft_74b071ff49e69929_meta`, `raft_74b071ff49e69929_state` and
+`raft_74b071ff49e69929_snapshots`, named by the stored-shape marker `74b071ff49e69929` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -789,11 +789,11 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 135. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 137. It retains the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause and the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function
-and its optional written result type. The state carries the outcome a `CANCEL` or
+and its optional written result type, and use ordinary `=` and `!=` equality without `IS [NOT] DISTINCT FROM`. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report, the stop report and the
 memory warnings a command's stored result keeps, the `MEMORY REQUEST` a graph node's Model can carry

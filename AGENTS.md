@@ -918,7 +918,7 @@ own contract.
   Expressions share one declared-type grammar.
 - Nullability is part of the type contract: required uninitialized fields are errors, and optional
   uninitialized fields finalize as typed nulls.
-- Equality (`=`, `!=`, `IS [NOT] DISTINCT FROM`, `IN`/`NOT IN`, simple `CASE`, `nullif`, and
+- Equality (`=`, `!=`, `IN`/`NOT IN`, simple `CASE`, `nullif`, and
   constructed processor keys) returns a required `BOOL` where two missing values compare equal
   (`NULL = NULL` is `TRUE`) and a missing value differs from any present value. Ordering
   comparisons (`<`, `<=`, `>`, `>=`) and three-valued Boolean operators (`AND`, `OR`, `NOT`) keep

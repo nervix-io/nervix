@@ -154,7 +154,7 @@ impl FieldDemand {
             return Self::NOTHING;
         };
         let (lower, upper) = match operator {
-            BinaryOperator::Equal | BinaryOperator::IsNotDistinctFrom => {
+            BinaryOperator::Equal => {
                 return Self::Equal(value);
             }
             BinaryOperator::GreaterThan => (Bound::Excluded(value), Bound::Unbounded),

@@ -531,8 +531,6 @@ pub enum Identifier {
     Else,
     End,
     Between,
-    Is,
-    Distinct,
     Cast,
     TryCast,
     TryParse,
@@ -749,9 +747,6 @@ impl Identifier {
                 | Self::End
                 | Self::In
                 | Self::Between
-                | Self::Is
-                | Self::Distinct
-                | Self::From
                 | Self::Udf
         )
     }
@@ -1140,8 +1135,8 @@ mod tests {
     fn lexes_the_keywords_of_expression_forms_case_insensitively() {
         assert_eq!(
             keywords(
-                "if CASE when Then ELSE end in NOT Between is Distinct fRoM CAST try_cast paRSE \
-                 TRY_PARSE Json_Value TRY_JSON_VALUE json_exists"
+                "if CASE when Then ELSE end in NOT Between fRoM CAST try_cast paRSE TRY_PARSE \
+                 Json_Value TRY_JSON_VALUE json_exists"
             ),
             [
                 Identifier::If,
@@ -1153,8 +1148,6 @@ mod tests {
                 Identifier::In,
                 Identifier::Not,
                 Identifier::Between,
-                Identifier::Is,
-                Identifier::Distinct,
                 Identifier::From,
                 Identifier::Cast,
                 Identifier::TryCast,
@@ -1183,7 +1176,7 @@ mod tests {
     fn an_expression_reserves_only_the_keywords_of_its_own_grammar() {
         let reserved = "WHERE SET INHERIT ALL EXCEPT LEAK SENSITIVE INVOKE TRY_CAST JSON_VALUE \
                         TRY_JSON_VALUE JSON_EXISTS AND OR NOT TRUE FALSE NULL IF CASE WHEN THEN \
-                        ELSE END IN BETWEEN IS DISTINCT FROM UDF";
+                        ELSE END IN BETWEEN UDF";
         for keyword in keywords(reserved) {
             let keyword = keyword.expect("every reserved word is a keyword");
             assert!(
@@ -1192,13 +1185,14 @@ mod tests {
             );
         }
         let names = "max min sum first last count input output message branch left right error \
-                     status key time timestamp type value replace filter by method path as";
+                     status key time timestamp type value replace filter by method path as from";
         for keyword in keywords(names).into_iter().flatten() {
             assert!(
                 !keyword.is_expression_keyword(),
                 "{keyword:?} must name a term"
             );
         }
+        assert_eq!(keywords("is distinct"), [None, None]);
     }
 
     #[test]

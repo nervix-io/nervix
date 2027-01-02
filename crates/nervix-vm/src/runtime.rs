@@ -2471,14 +2471,12 @@ fn execute_binary_bool(
             registers.column::<BooleanArray>(right)?,
         )
         .map_err(|error| arrow_kernel_error("boolean or kernel failed", error))?,
-        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
-            compare_with_arrow_ord(
-                &registers.operand::<BooleanArray>(left)?,
-                &registers.operand::<BooleanArray>(right)?,
-                op,
-                "boolean comparison",
-            )?
-        }
+        BinaryOp::Eq | BinaryOp::NotEq => compare_with_arrow_ord(
+            &registers.operand::<BooleanArray>(left)?,
+            &registers.operand::<BooleanArray>(right)?,
+            op,
+            "boolean comparison",
+        )?,
         _ => {
             return Err(Report::new(RuntimeError::InvalidRegisterType {
                 reg: RegisterRef::new(RegisterSpace::Temp, RegisterType::Boolean, 0),
@@ -2512,19 +2510,16 @@ fn compare_with_arrow_ord(
         BinaryOp::And | BinaryOp::Or => Err(Report::new(RuntimeError::InvalidBatch {
             message: format!("{context} comparison helper received boolean operator {op:?}"),
         })),
-        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
-            match op
-                .equality()
-                .verified("this arm matches the four equality operators")
-            {
-                Equality::Equal => not_distinct(left, right).map_err(|error| {
-                    arrow_kernel_error(&format!("{context} eq kernel failed"), error)
-                }),
-                Equality::Unequal => distinct(left, right).map_err(|error| {
-                    arrow_kernel_error(&format!("{context} neq kernel failed"), error)
-                }),
-            }
-        }
+        BinaryOp::Eq | BinaryOp::NotEq => match op
+            .equality()
+            .verified("this arm matches the two equality operators")
+        {
+            Equality::Equal => not_distinct(left, right)
+                .map_err(|error| arrow_kernel_error(&format!("{context} eq kernel failed"), error)),
+            Equality::Unequal => distinct(left, right).map_err(|error| {
+                arrow_kernel_error(&format!("{context} neq kernel failed"), error)
+            }),
+        },
     }
 }
 

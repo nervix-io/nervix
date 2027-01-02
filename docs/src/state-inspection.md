@@ -140,8 +140,10 @@ table is ordered by the values of the branch key, field by field in the order th
 schema declares them, so the owner seeks the first branch a condition can select and stops after the
 last one:
 
-- An equality with a constant on the first field of the key, on the first two, and so on, leaves
-  only the branches whose keys begin with those values. With a key of `(tenant, user_id)`,
+- An equality (`=`) with a constant on the first field of the key, on the first two, and so on, leaves
+  only the branches whose keys begin with those values. Ordinary `=` and `!=` compare missing values
+  directly (two missing values are equal; one missing value is unequal), and state-table seeks
+  extract branch-key equalities and ranges directly from `=` and ordered comparisons. With a key of `(tenant, user_id)`,
   `branch.tenant = 'acme'` examines the branches of `acme` and no other, however many branches the
   partition holds.
 - `<`, `<=`, `>`, `>=` or `BETWEEN` on the first field no equality fixes narrows the read to that

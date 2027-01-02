@@ -775,8 +775,8 @@ impl BinaryOp {
 
     pub(crate) const fn equality(self) -> Option<Equality> {
         match self {
-            Self::Eq | Self::IsNotDistinctFrom => Some(Equality::Equal),
-            Self::NotEq | Self::IsDistinctFrom => Some(Equality::Unequal),
+            Self::Eq => Some(Equality::Equal),
+            Self::NotEq => Some(Equality::Unequal),
             _ => None,
         }
     }
@@ -784,14 +784,7 @@ impl BinaryOp {
     /// Whether the operator compares its operands: an ordering or an equality.
     pub(crate) const fn is_comparison(self) -> bool {
         match self {
-            Self::Gt
-            | Self::Lt
-            | Self::GtEq
-            | Self::LtEq
-            | Self::Eq
-            | Self::NotEq
-            | Self::IsDistinctFrom
-            | Self::IsNotDistinctFrom => true,
+            Self::Gt | Self::Lt | Self::GtEq | Self::LtEq | Self::Eq | Self::NotEq => true,
             Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::And | Self::Or => {
                 false
             }
@@ -830,17 +823,15 @@ pub const fn binary_descriptor(op: BinaryOp) -> BinaryDescriptor {
                 null_propagation: NullPropagation::Custom,
             },
         },
-        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
-            BinaryDescriptor {
-                semantics: OperationSemantics {
-                    volatility: Volatility::Immutable,
-                    dependency_scope: DependencyScope::Constant,
-                    has_side_effects: false,
-                    can_error: false,
-                    null_propagation: NullPropagation::NeverNull,
-                },
-            }
-        }
+        BinaryOp::Eq | BinaryOp::NotEq => BinaryDescriptor {
+            semantics: OperationSemantics {
+                volatility: Volatility::Immutable,
+                dependency_scope: DependencyScope::Constant,
+                has_side_effects: false,
+                can_error: false,
+                null_propagation: NullPropagation::NeverNull,
+            },
+        },
     }
 }
 
@@ -936,9 +927,7 @@ pub const fn binary_arm_execution(op: BinaryOp) -> ArmExecution {
         | BinaryOp::GtEq
         | BinaryOp::LtEq
         | BinaryOp::And
-        | BinaryOp::Or
-        | BinaryOp::IsDistinctFrom
-        | BinaryOp::IsNotDistinctFrom => ArmExecution::WholeBatch,
+        | BinaryOp::Or => ArmExecution::WholeBatch,
     }
 }
 
@@ -2720,18 +2709,11 @@ mod tests {
             BinaryOp::LtEq,
             BinaryOp::And,
             BinaryOp::Or,
-            BinaryOp::IsDistinctFrom,
-            BinaryOp::IsNotDistinctFrom,
         ] {
             let semantics = binary_op_semantics(op);
             assert_eq!(semantics.volatility, Volatility::Immutable);
         }
-        for op in [
-            BinaryOp::Eq,
-            BinaryOp::NotEq,
-            BinaryOp::IsDistinctFrom,
-            BinaryOp::IsNotDistinctFrom,
-        ] {
+        for op in [BinaryOp::Eq, BinaryOp::NotEq] {
             let semantics = binary_op_semantics(op);
             assert_eq!(semantics.null_propagation, NullPropagation::NeverNull);
             assert!(!semantics.can_error);

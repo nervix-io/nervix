@@ -288,10 +288,10 @@ fn an_embedded_rejection_is_reported_at_its_token_with_the_standalone_message() 
             standalone: expression("input.a < 1e3"),
         },
         EmbeddedRejection {
-            statement: "CREATE JUNCTION peaks FROM sensors FILTER WHERE input.a IS NOT 'x' \
+            statement: "CREATE JUNCTION peaks FROM sensors FILTER WHERE input.a NOT 'x' \
                         UNPARAMETRIZED TO alerts INHERIT ALL FLUSH IMMEDIATE;",
             token: "'x'",
-            standalone: expression("input.a IS NOT 'x'"),
+            standalone: expression("input.a NOT 'x'"),
         },
         EmbeddedRejection {
             statement: "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET total = input.a / * 2 \
@@ -396,7 +396,7 @@ fn completion_after_an_embedded_expression_offers_the_clauses_that_follow_it() {
             ],
         ),
         (
-            "CREATE JUNCTION j FROM r FILTER WHERE input.a IS DISTINCT FROM 1 ",
+            "CREATE JUNCTION j FROM r FILTER WHERE input.a != 1 ",
             vec!["PARAMETRIZED BY", "UNPARAMETRIZED"],
         ),
         (
@@ -423,16 +423,12 @@ fn completion_after_an_embedded_expression_offers_the_clauses_that_follow_it() {
 
 #[test]
 fn completion_at_a_non_operand_position_keeps_expression_syntax_internal() {
-    for input in [
-        "CREATE SUBSCRIPTION s TO r WHERE input.a IS ",
-        "CREATE JUNCTION j FROM r FILTER WHERE input.a NOT ",
-    ] {
-        assert_eq!(
-            crate::client_statement::suggest_client_statement(input, input.len()),
-            Vec::<String>::new(),
-            "{input}"
-        );
-    }
+    let input = "CREATE JUNCTION j FROM r FILTER WHERE input.a NOT ";
+    assert_eq!(
+        crate::client_statement::suggest_client_statement(input, input.len()),
+        Vec::<String>::new(),
+        "{input}"
+    );
 }
 
 #[test]
@@ -459,8 +455,6 @@ fn completion_offers_a_keyword_only_expressions_read_at_no_statement_position() 
         "ELSE",
         "END",
         "BETWEEN",
-        "IS",
-        "DISTINCT",
         "TRY_CAST",
         "JSON_VALUE",
         "TRY_JSON_VALUE",

@@ -108,9 +108,6 @@ fn is_reserved_word(word: &str) -> bool {
             | "end"
             | "in"
             | "between"
-            | "is"
-            | "distinct"
-            | "from"
             | "udf"
     )
 }
@@ -128,7 +125,8 @@ mod tests {
     #[test]
     fn a_plain_word_no_position_reserves_is_written_bare() {
         for name in [
-            "status", "to", "on", "by", "max", "path", "output", "as", "_", "a1_b",
+            "status", "to", "on", "by", "max", "path", "output", "as", "_", "a1_b", "is",
+            "distinct", "from",
         ] {
             for position in [
                 NamePosition::Qualified,
@@ -142,7 +140,7 @@ mod tests {
 
     #[test]
     fn a_reserved_word_is_quoted_wherever_a_keyword_may_stand() {
-        for name in ["end", "from", "in", "null", "set", "udf"] {
+        for name in ["end", "in", "null", "set", "udf"] {
             assert_eq!(NamePosition::Qualified.spell(name), name);
             assert_eq!(NamePosition::Called.spell(name), format!("`{name}`"));
             assert_eq!(NamePosition::Bare.spell(name), format!("`{name}`"));

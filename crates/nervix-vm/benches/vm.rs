@@ -2500,7 +2500,7 @@ fn membership_kernel_benches(c: &mut Criterion) {
         ),
         (
             "distinct_utf8",
-            "SET hit = input.label IS DISTINCT FROM 'label-3'",
+            "SET hit = input.label != 'label-3'",
             DataType::Boolean,
         ),
         (
