@@ -770,6 +770,9 @@ struct ScenarioWorld {
     last_pulsar_times: Option<PulsarMessageTimes>,
     bigquery_dataset: Option<String>,
     bigquery_peer: Option<bigquery::ActiveBigQueryPeer>,
+    /// Google's services as this scenario's server processes reach them, which outlive the
+    /// processes.
+    google_cloud: Option<bigquery::workload_identity::GoogleCloud>,
     clickhouse_table: Option<String>,
     clickhouse_tls: bool,
     postgres_table: Option<String>,
@@ -1077,6 +1080,7 @@ impl fmt::Debug for ScenarioWorld {
             .field("node_start_attempt", &self.node_start_attempt)
             .field("bigquery_dataset", &self.bigquery_dataset)
             .field("bigquery_peer_active", &self.bigquery_peer.is_some())
+            .field("google_cloud_replaced", &self.google_cloud.is_some())
             .field("clickhouse_table", &self.clickhouse_table)
             .field("clickhouse_tls", &self.clickhouse_tls)
             .field("postgres_table", &self.postgres_table)
@@ -47903,6 +47907,15 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                         "scenario teardown failed: isolated RabbitMQ: {error}"
                     ));
                 }
+                let google_cleanup = match world.google_cloud.take() {
+                    Some(cloud) => cloud.shutdown().await,
+                    None => Ok(()),
+                };
+                if let Err(error) = &google_cleanup {
+                    append_cucumber_log_line(&format!(
+                        "scenario teardown failed: Google's local stand-ins: {error}"
+                    ));
+                }
                 let kafka_cleanup = world.kafka_producers.shutdown().await;
                 if let Some(Err(error)) = &kafka_cleanup {
                     append_cucumber_log_line(&format!(
@@ -47949,6 +47962,8 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                         "the scenario-owned RabbitMQ broker is removed after all other cleanup",
                     );
                 }
+                google_cleanup
+                    .assured("Google's local stand-ins are removed after all other cleanup");
                 if let Some(cleanup) = kafka_cleanup {
                     cleanup.assured(
                         "the scenario-owned Kafka broker is removed after all other cleanup",

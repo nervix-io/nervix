@@ -185,6 +185,16 @@ impl HostTrustStore {
     }
 }
 
+/// A TLS client configuration, with the trust anchors it confirms a server against.
+///
+/// A connector that reaches one system through two drivers gives this configuration to the first
+/// and the same anchors to the second, which builds its own TLS client from them, so both trust
+/// exactly the same servers.
+pub struct AnchoredClientConfig {
+    pub config: StdArc<RustlsClientConfig>,
+    pub anchors: StdArc<RootCertStore>,
+}
+
 pub struct RustlsClientConfigProvider<'a> {
     reader: ClientConfigReader<'a>,
     policy: &'a nervix_tls::OutwardTlsPolicy,
@@ -213,6 +223,19 @@ impl<'a> RustlsClientConfigProvider<'a> {
         self.build_with_server_trust(ServerCertificateTrust::NamedAndAnchored)
     }
 
+    /// Build a TLS client from the default roots, and keep the anchors it trusts: those roots and
+    /// every certificate of the client's CA file.
+    pub fn build_with_anchors(&self) -> Result<AnchoredClientConfig, Report<TlsClientConfigError>> {
+        let tls = client_tls_paths(self.reader);
+        let anchors = Self::anchors(&tls)?;
+        let config = self.build_anchored(
+            &tls,
+            StdArc::clone(&anchors),
+            ServerCertificateTrust::NamedAndAnchored,
+        )?;
+        Ok(AnchoredClientConfig { config, anchors })
+    }
+
     /// Build a TLS client from the default roots that confirms as much of a server's certificate
     /// as `trust` says.
     pub fn build_with_server_trust(
@@ -227,13 +250,30 @@ impl<'a> RustlsClientConfigProvider<'a> {
         tls: &ClientTlsPaths,
         trust: ServerCertificateTrust,
     ) -> Result<StdArc<RustlsClientConfig>, Report<TlsClientConfigError>> {
-        nervix_crypto::tls::install_default_provider();
+        let anchors = Self::anchors(tls)?;
+        self.build_anchored(tls, anchors, trust)
+    }
 
+    /// The default roots, and with them every certificate of the CA file `tls` names.
+    fn anchors(
+        tls: &ClientTlsPaths,
+    ) -> Result<StdArc<RootCertStore>, Report<TlsClientConfigError>> {
         let mut anchors = Self::root_store_with_default_roots();
         if let Some(ca_file) = tls.ca_file.as_ref() {
             Self::add_ca_file(&mut anchors, ca_file)?;
         }
-        let client = Self::trusting(self.policy, StdArc::new(anchors), trust)?;
+        Ok(StdArc::new(anchors))
+    }
+
+    fn build_anchored(
+        &self,
+        tls: &ClientTlsPaths,
+        anchors: StdArc<RootCertStore>,
+        trust: ServerCertificateTrust,
+    ) -> Result<StdArc<RustlsClientConfig>, Report<TlsClientConfigError>> {
+        nervix_crypto::tls::install_default_provider();
+
+        let client = Self::trusting(self.policy, anchors, trust)?;
         let client_config = Self::presenting(client, tls)?;
         Ok(StdArc::new(self.policy.client_config(client_config)))
     }
@@ -540,6 +580,27 @@ mod tests {
         fixture
             .dial(unconfirmed, "other.example")
             .expect("a client that confirms nothing accepts any certificate");
+    }
+
+    #[test]
+    fn a_second_driver_trusts_the_same_servers_through_the_anchors_of_the_first() {
+        let fixture = TlsFixture::generate();
+        let entries = [fixture.authority()];
+        let AnchoredClientConfig { config, anchors } =
+            RustlsClientConfigProvider::new(tls_reader(&entries), &Default::default())
+                .build_with_anchors()
+                .expect("the client names a complete authority");
+        fixture
+            .dial(config, TlsFixture::NAME)
+            .expect("the configuration trusts the client's own authority");
+        let second = RustlsClientConfig::builder()
+            .with_root_certificates(StdArc::clone(&anchors))
+            .with_no_client_auth();
+        fixture
+            .dial(StdArc::new(second), TlsFixture::NAME)
+            .expect("the anchors hold the client's own authority");
+        let default_roots = RustlsClientConfigProvider::root_store_with_default_roots();
+        assert_eq!(anchors.len(), default_roots.len() + 1);
     }
 
     #[test]

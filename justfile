@@ -2221,7 +2221,7 @@ test-deadlock-probes features="deloxide" *args:
 # The packages whose `shuttle_` checks `test-shuttle` explores, as the Shuttle inventory lists them,
 # and whose test builds `shuttle-clippy-targets` lints. scripts/tests/test_shuttle_checks.py holds
 # this list to the inventory.
-shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-elasticsearch", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-prometheus", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-staging-room", "nervix-storage-keys"]
+shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-bigquery", "nervix-connector-elasticsearch", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-prometheus", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-staging-room", "nervix-storage-keys"]
 
 # Explore every registered Shuttle check of a production owner, each in its own process: under the
 # exploration it declares, then under the uncontrolled-nondeterminism detector. The inventory in
@@ -4946,7 +4946,7 @@ clippy_messaging_connector_packages_2 := ["nervix-connector-redis", "nervix-conn
 # The libraries linted under the Shuttle mode, by lane: the connectors, and the runtime below them.
 clippy_shuttle_connector_packages_1 := ["nervix-connector-fake", "nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-prometheus", "nervix-connector-sentry", "nervix-connector-clickhouse"]
 
-clippy_shuttle_connector_packages_2 := ["nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-snowflake", "nervix-connector-mqtt", "nervix-connector-nats"]
+clippy_shuttle_connector_packages_2 := ["nervix-connector-bigquery", "nervix-connector-elasticsearch", "nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-snowflake", "nervix-connector-mqtt", "nervix-connector-nats"]
 
 clippy_shuttle_connector_packages_3 := [
     "nervix-connector-pulsar",
@@ -4966,6 +4966,7 @@ clippy_shuttle_test_packages_1 := ["nervix-tls", "nervix-execution", "nervix-int
 
 clippy_shuttle_test_packages_2 := [
     "nervix-connector",
+    "nervix-connector-bigquery",
     "nervix-connector-elasticsearch",
     "nervix-connector-kafka",
     "nervix-connector-mqtt",
@@ -5429,7 +5430,7 @@ validate-targets: fmt lint-targets validate-skill validate-client-suites validat
 validate-dns-dependencies:
     #!/usr/bin/env bash
     set -euo pipefail
-    for package in nervix-connector-http nervix-connector-prometheus nervix-connector-sentry nervix-connector-otel nervix-connector-iceberg nervix-connector-elasticsearch nervix-connector-snowflake; do
+    for package in nervix-connector-http nervix-connector-prometheus nervix-connector-sentry nervix-connector-otel nervix-connector-iceberg nervix-connector-elasticsearch nervix-connector-snowflake nervix-connector-bigquery; do
         graph="$(cargo tree --package "${package}" --edges normal --format '{p} {f}' --prefix none)"
         if ! rg -q '^reqwest v0\.13\.[0-9]+ .*hickory-dns' <<< "${graph}"; then
             echo "${package} lacks Reqwest 0.13 Hickory DNS" >&2
@@ -6617,6 +6618,12 @@ test-chaos-iceberg-commit-drop:
 # Docker.
 test-chaos-snowflake-appends:
     exec bash scripts/chaos/tests/snowflake-appends-self-test.sh
+
+# Run the bigquery-renewal option checks, the certificate and deployment that lead Google's names to
+# the run, its reading of the ledgers, its search for tokens, its verdict, and its identity services
+# and tables client against a stub service, without the other external harness checks or a container.
+test-chaos-bigquery-renewal:
+    exec bash scripts/chaos/tests/bigquery-renewal-self-test.sh
 
 # Run the paused-subscriber option checks, its record generator, its client and transcript, the proof
 # that gossip gave the frozen node up and its strict verdict without the other external harness

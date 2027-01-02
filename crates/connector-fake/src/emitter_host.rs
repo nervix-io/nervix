@@ -14,14 +14,15 @@ use nervix_connector::{
     ConnectorEventCounter, ConnectorEventProvider, EmitterBatchFailureHandler,
     EmitterBoundedExecution, EmitterEventReporter, EmitterHost, EmitterNameResolution,
     EmitterOutwardTls, EmitterPayloadMeasurement, EmitterPayloadObserver,
-    EmitterRecordAcknowledgements, EmitterStagingDirectory, EmitterTaskEnd,
+    EmitterRecordAcknowledgements, EmitterSignInObserver, EmitterStagingDirectory, EmitterTaskEnd,
     EmitterTransientErrorStatus, HostServiceError, OutwardTlsPolicy, PooledClient,
     PooledClientLease, UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine, HeldMemory};
 use nervix_models::{
-    BufferName, ConnectorEvent, DeclaredEvents, HeldMemoryHolder, MessageErrorClass,
+    BufferName, ConnectorEvent, DeclaredEvents, HeldMemoryHolder, MessageErrorClass, SignInOutcome,
+    SignInStep,
 };
 use nervix_primitives::sync::{
     Arc, CancellationToken,
@@ -35,6 +36,8 @@ pub struct EmitterHostObservations {
     pub payloads: Vec<EmitterPayloadMeasurement>,
     pub subdivisions: u64,
     pub events: BTreeMap<ConnectorEvent, u64>,
+    /// Every request the emitter's client signed in with, in order, and how it ended.
+    pub sign_ins: Vec<(SignInStep, SignInOutcome)>,
     /// The transient status the emitter shows now, as `DESCRIBE EMITTER` would.
     pub transient_error: Option<String>,
     /// The retained client's configuration failure, if it reported one.
@@ -135,7 +138,7 @@ impl FakeEmitterHost {
 
     /// The handle of an emitter whose host leased `lease` for it before opening it.
     pub fn leasing<K: PooledClient>(&self, lease: PooledClientLease<K>) -> EmitterHost {
-        EmitterHost::leasing(self.clone(), lease)
+        EmitterHost::leasing(self.host(), lease)
     }
 
     /// Ends the emitter's task as the host ending it does, which cancels the token the handle
@@ -221,6 +224,21 @@ impl EmitterPayloadObserver for FakeEmitterHost {
             .1
             .store(max_series.get(), Ordering::Relaxed);
         self.exposition_series.0.store(active, Ordering::Release);
+    }
+}
+
+impl EmitterSignInObserver for FakeEmitterHost {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one native emitter observation log",
+            bound = "one synchronous caller-bounded observation append; no guard crosses await",
+            reason = "the harness records a request of a sign-in before its test inspects it"
+        )
+    )]
+    fn record_sign_in(&self, step: SignInStep, outcome: SignInOutcome, _elapsed: Duration) {
+        self.observations.lock().sign_ins.push((step, outcome));
     }
 }
 

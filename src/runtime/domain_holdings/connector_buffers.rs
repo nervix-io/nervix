@@ -28,11 +28,11 @@ use nervix_models::{
     BufferLimitUnit as Unit, BufferMemory, BufferName, BufferOwner, BufferOwners, BufferReading,
     ClientConfigKey, ClientConfigReader, ClientDeclaration, ClientName, ClientPoolBounds,
     ClusterParameterKey, ConnectorKind, DeclaredBuffer, DomainName, DomainNodeRef,
-    DomainNodeUnitRef, EmitterBatchPolicy, EmitterName, HttpBodyReading, IngestQuiesceMode,
-    IngestorName, ModelKind, NodeUnitRef,
+    DomainNodeUnitRef, EmitterBatchPolicy, EmitterEntityCapabilities, EmitterName, HttpBodyReading,
+    IngestQuiesceMode, IngestorName, ModelKind, NodeUnitRef,
 };
 
-use super::super::Runtime;
+use super::super::{Runtime, shared_clients::ObservedClient};
 use crate::registry::{
     ExecutionRevision, HttpIngestorStartPlan, IngestorConnectorPlan, IngestorInputPlan,
     PrometheusIngestorStartPlan,
@@ -49,8 +49,7 @@ pub(in crate::runtime) struct ConnectorReading<'a> {
 #[derive(Default)]
 struct Settings<'a> {
     client: Option<ClientConfigReader<'a>>,
-    pool: Option<(&'a ClientName, ClientPoolBounds)>,
-    live_pool: bool,
+    shared: Option<SharedByEmitters<'a>>,
     batch: Option<EmitterBatchPolicy>,
     response_body: Option<BufferLimit>,
     acknowledgements: Option<u64>,
@@ -60,7 +59,21 @@ struct Settings<'a> {
     partition_consumers: Option<u64>,
 }
 
+/// What the emitters of one named client share on this server: a pool of connections, or something
+/// else its connector opens once for all of them.
+#[derive(Clone, Copy)]
+struct SharedByEmitters<'a> {
+    client: &'a ClientName,
+    /// The bounds of the open pool, or those the client declares while none is open.
+    pool: Option<ClientPoolBounds>,
+    open: bool,
+}
+
 impl Settings<'_> {
+    fn pool(&self) -> Option<ClientPoolBounds> {
+        self.shared?.pool
+    }
+
     fn client_amount(
         &self,
         key: &ClientConfigKey,
@@ -88,7 +101,7 @@ impl ConnectorReading<'_> {
     pub(in crate::runtime) fn buffers(
         &self,
         unit: &NodeUnitRef,
-        pools: &mut BTreeMap<ClientName, Option<ClientPoolBounds>>,
+        shared: &mut BTreeMap<ClientName, Option<ObservedClient>>,
         counted: impl Fn(BufferName) -> u64,
     ) -> Vec<BufferMemory> {
         let read = |buffer: &DeclaredBuffer, settings: &Settings<'_>| {
@@ -181,12 +194,22 @@ impl ConnectorReading<'_> {
                             &client.config.entries,
                         )
                     });
-                    if let Some(configured) = connector.buffer_pool() {
-                        let observed = *pools.entry(client.name.clone()).or_insert_with(|| {
-                            self.runtime.observed_client_pool(self.domain, &client.name)
+                    let buffers = EmitterEntityCapabilities::of(kind).bounds.buffers;
+                    if buffers
+                        .iter()
+                        .any(|buffer| buffer.owner == BufferOwner::ClientPool)
+                    {
+                        let observed = *shared.entry(client.name.clone()).or_insert_with(|| {
+                            self.runtime.observed_client(self.domain, &client.name)
                         });
-                        settings.pool = Some((&client.name, observed.unwrap_or(configured)));
-                        settings.live_pool = observed.is_some();
+                        settings.shared = Some(SharedByEmitters {
+                            client: &client.name,
+                            pool: match observed {
+                                Some(observed) => observed.pool,
+                                None => connector.buffer_pool(),
+                            },
+                            open: observed.is_some(),
+                        });
                     }
                 }
                 BufferMemory::of_emitter(kind, |buffer| read(buffer, &settings))
@@ -206,16 +229,16 @@ impl ConnectorReading<'_> {
             self.read_limits(capacity, settings, &mut limits);
         }
         let owner = buffer.owner;
-        let owners = match (owner, settings.pool) {
-            (BufferOwner::ClientPool, Some((client, _))) => {
+        let owners = match (owner, settings.shared) {
+            (BufferOwner::ClientPool, Some(shared)) => {
                 // A MongoDB client owns a separate pool per database server. Its driver has no
                 // stable count of those pools alongside this node's shared client handle.
                 let per_database = limits
                     .iter()
                     .any(|limit| limit.scope == Scope::PerDatabaseServer);
-                let pools = (!per_database).then_some(u64::from(settings.live_pool));
+                let pools = (!per_database).then_some(u64::from(shared.open));
                 BufferOwners::SharedClient {
-                    client: client.clone(),
+                    client: shared.client.clone(),
                     pools,
                 }
             }
@@ -261,8 +284,8 @@ impl ConnectorReading<'_> {
                 .client_amount(key, driver_default, overhead)
                 .map(|amount| limit(amount, unit, scope)),
             BufferCapacity::PoolConnections(scope) => settings
-                .pool
-                .map(|(_, pool)| limit(u64::from(pool.maximum().get()), Unit::Connections, scope)),
+                .pool()
+                .map(|pool| limit(u64::from(pool.maximum().get()), Unit::Connections, scope)),
             BufferCapacity::BatchBytes(scope) => settings
                 .batch
                 .map(|batch| limit(batch.max_size.bytes().get(), Unit::Bytes, scope)),

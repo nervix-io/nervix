@@ -179,6 +179,11 @@ those archives with the same sensitivity as the private keys themselves:
   authorized to hold those credentials, and rebind restored clients to environment-specific keys
   whenever cloning a domain into a staging or secondary cluster.
 
+A BigQuery client that signs in as a [Google service
+account](emitters.md#signing-in-to-bigquery) mounts no credential. Its archive holds the account's
+address and never a token, and each node of the target cluster needs its own right to act as that
+account.
+
 ## From The Command Line
 
 `nervix-cli backup` runs one backup and exits:

@@ -1015,7 +1015,9 @@ name and before the optional mount. See [Database Client Connection Pools](datab
 `HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
 requests per node. A [BigQuery client](emitters.md#bigquery), an
 [Elasticsearch client](emitters.md#elasticsearch) or a [Snowflake client](emitters.md#snowflake)
-requires that limit, a mounted resource, and an `EMITTER` configuration block. See [Limiting active
+requires that limit and an `EMITTER` configuration block. It also requires a mounted resource for
+its credential, except a BigQuery client that [signs in as a Google service
+account](emitters.md#signing-in-to-bigquery). See [Limiting active
 requests](database-client-pools.md#limiting-active-requests). `DROP CLIENT`, `SHOW CREATE CLIENT`,
 and `DESCRIBE CLIENT` address the client's name without a connector in their head;
 `ALTER <CONNECTOR> CLIENT` repeats the client's connector. `DESCRIBE CLIENT <name>` reports the

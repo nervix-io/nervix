@@ -18,7 +18,7 @@
 use std::convert::Infallible;
 
 use chumsky::prelude::*;
-use nervix_arbitrary::{Arbitrary, Domain, ModelVariant, StatementVariant};
+use nervix_arbitrary::{Arbitrary, Domain, Entropy, ModelVariant, StatementVariant};
 use nervix_models::{
     CreateStatement, CreateSubscription, DeleteSubscription, DescribeBackup, EmitterEntityKind,
     Expression, IngestorEntityKind, InspectionFormat, Model, RequestedResourceVersion, Statement,
@@ -422,33 +422,79 @@ fn bolero_elasticsearch_client_credentials_keep_their_pinned_model() {
                      {version} CONFIG {{ endpoint = 'https://search.example.com', \
                      connect_timeout_ms = 5000, {credential} }} EMITTER {{ timeout_ms = 15000 }};"
                 );
-                let parsed = parse_client_statement(&source).expect("the credential choice parses");
-                assert_statement_round_trips(&parsed);
-                let ClientStatement::Server(Statement::Create(create)) = parsed else {
-                    panic!("the client statement must create a Model");
-                };
-                let original = *create.body;
-                let stored = original
-                    .clone()
-                    .try_map_resource_versions(|resource, requested| {
-                        assert_eq!(resource.as_str(), "identity");
-                        assert_eq!(requested, RequestedResourceVersion::Number(version));
-                        Ok::<_, Infallible>(version)
-                    })
-                    .expect("the fixture resolves its explicit version");
-                let encoded = serde_json::to_vec(&stored).expect("the complete Model serializes");
-                let decoded: Model =
-                    serde_json::from_slice(&encoded).expect("the stored Model reloads");
-                assert_eq!(decoded, stored);
-                let exported = decoded
-                    .to_canonical_plexus()
-                    .expect("the pinned Model renders for backup");
-                assert_eq!(
-                    crate::conformance_support::created_model(&exported),
-                    Some(original)
-                );
+                assert_client_survives_storage(&source, version);
             }
         });
+}
+
+#[test]
+fn bolero_bigquery_client_sign_ins_keep_their_pinned_model() {
+    bolero::check!()
+        .with_iterations(128)
+        .with_max_len(128)
+        .for_each(|bytes: &[u8]| {
+            let mut entropy = Entropy::new(bytes);
+            let version = entropy.between(1..=u64::MAX);
+            let mut name = String::from("writer");
+            for _ in 0..entropy.count(58) {
+                name.push_str(entropy.pick(["a", "Z", "0", "-", "_", "."]));
+            }
+            let account = format!("{name}@nervix-test.iam.gserviceaccount.com");
+            for [mount, sign_in] in [
+                [
+                    format!("MOUNT identity VERSION {version} "),
+                    format!("token_file = '{{{{ identity }}}}/{name}'"),
+                ],
+                [
+                    String::new(),
+                    format!("workload_service_account = '{account}'"),
+                ],
+            ] {
+                let source = format!(
+                    "CREATE BIGQUERY CLIENT writer MAX REQUESTS 4 {mount}CONFIG {{ endpoint = \
+                     'https://bigquery.googleapis.com', project = 'nervix-test', dataset = 'lab', \
+                     {sign_in}, connect_timeout_ms = 5000 }} EMITTER {{ write_endpoint = \
+                     'https://bigquerystorage.googleapis.com', timeout_ms = 30000 }};"
+                );
+                assert_client_survives_storage(&source, version);
+            }
+            let alteration = format!(
+                "ALTER BIGQUERY CLIENT writer SET CONFIG {{ workload_service_account = \
+                 '{account}' }};"
+            );
+            let parsed = parse_client_statement(&alteration).expect("the alteration parses");
+            assert_statement_round_trips(&parsed);
+        });
+}
+
+/// Asserts that the client `source` creates keeps every setting: in canonical Plexus, in the Model
+/// that a node stores once it has pinned `version` of the mount `identity`, and in the text a
+/// backup writes.
+fn assert_client_survives_storage(source: &str, version: u64) {
+    let parsed = parse_client_statement(source).expect("the client statement parses");
+    assert_statement_round_trips(&parsed);
+    let ClientStatement::Server(Statement::Create(create)) = parsed else {
+        panic!("the client statement must create a Model");
+    };
+    let original = *create.body;
+    let stored = original
+        .clone()
+        .try_map_resource_versions(|resource, requested| {
+            assert_eq!(resource.as_str(), "identity");
+            assert_eq!(requested, RequestedResourceVersion::Number(version));
+            Ok::<_, Infallible>(version)
+        })
+        .expect("the fixture resolves its explicit version");
+    let encoded = serde_json::to_vec(&stored).expect("the complete Model serializes");
+    let decoded: Model = serde_json::from_slice(&encoded).expect("the stored Model reloads");
+    assert_eq!(decoded, stored);
+    let exported = decoded
+        .to_canonical_plexus()
+        .expect("the pinned Model renders for backup");
+    assert_eq!(
+        crate::conformance_support::created_model(&exported),
+        Some(original)
+    );
 }
 
 #[test]

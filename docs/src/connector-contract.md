@@ -286,10 +286,10 @@ Every public method of a handle hands over one service:
 | `dns` | `dns` | Both | The node's resolver, through which a connector dials every host it names. |
 | `tls_policy` | `tls_policy` | Both | The node's committed outward TLS policy. The handle hands over the node's own publication, so a client built from it follows a later commit as [Live Outward TLS Algorithms](#live-outward-tls-algorithms) describes. |
 | `cancellation` | `cancellation` | Both | A token cancelled once the host has let the instance go, for work a connector started beside its reads or publishes. |
-| `metrics` | `event_counter`, `read_ahead_overflow` on an ingestor, `record_prepared_payload` and `record_payload_subdivisions` on an emitter | Both | The recorders of what only the connector can count. No connector crate names a metrics type. |
+| `metrics` | `event_counter`, `read_ahead_overflow` on an ingestor, `record_prepared_payload`, `record_payload_subdivisions` and `begin_sign_in` on an emitter | Both | The recorders of what only the connector can count. No connector crate names a metrics type. |
 | `staging` | `staging_directory` | Emitter | The directory an emitter stages local files in. |
 | `batch_failures` | `handle_batch_failure` | Emitter | The failure of a batch no row of which is at fault, reported and refused on the acknowledgements the emitter retained. |
-| `pool` | `pool::<K>` | Emitter | The pooled client the host leased for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
+| `pool` | `pool::<K>` | Emitter | What the emitters of one named client share on a node: its connection pool, or the sign-in of a [client that obtains its own credential](#clients-that-obtain-their-own-credential). The host leased it for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them, and registers for the next change of the partitions the cluster commits for it, through `DomainOffsets`, which the contract defines. |
 | `session_retirement` | `session_retirement` | Ingestor | The retirement an instance owes the broker session it resumes, which the cluster committed with the alteration that left the session holding a subscription the replacement does not declare. An MQTT topic ingestor takes it once when it opens, retires the session unless the handle says the host already did, records the retirement through `SessionRetirement` and only then subscribes, as [MQTT session retirement](#mqtt-session-retirement) describes. |
 | `listener` | `listener_bind_addr` | Ingestor | The address this node's listener binds. The service returns the client's configured address, with a per-node override available to the test harness. `SYSLOG LISTENER` takes the address at `open` and uses it whenever `resume` needs to bind a socket. |
@@ -351,9 +351,12 @@ over, and the fake connectors stand in for any real one, so neither declares ser
 
 A connector whose client pools its connections says how the client opens by implementing
 `PooledClient` for its pool type: the connector kind whose `CLIENT` statement the pool serves, the
-typed failure of its open, and `open`, which takes the client's resolved entries, its declared
-`POOL SIZE` bounds and a `PooledClientHost` that hands it the node's resolver, executor and outward
-TLS policy. MySQL, Postgres, MongoDB and Redis implement it.
+typed failure of its open, and `open`, which takes the client's resolved entries, its bounds and a
+`PooledClientHost` that hands it the node's resolver, executor and outward TLS policy. MySQL,
+Postgres, MongoDB and Redis implement it with the `POOL SIZE` their client declares
+(`ClientPoolBounds`). A connector whose emitters share something other than connections implements it
+with `WithoutPool`: the host opens and leases it in the same way, but reports no pool and no wait for
+it, because its client declares no pool size.
 
 The host opens a pool once for one named client in one domain on one node, however many local
 emitters of that client start together, from the first user's resolved configuration, and keeps the
@@ -423,6 +426,53 @@ If the driver needs help reaching the declared minimum, its connector supplies t
 work with its validated interval. The host starts that work once per shared client and cancels it
 when the last emitter leaves. The maintenance task keeps its resource mounts until it ends.
 
+### Clients that obtain their own credential
+
+Some clients name an identity, and the node obtains a short-lived credential for it. A `BIGQUERY`
+client with `workload_service_account` is one: the node asks Google's metadata server for a token of
+the machine's own identity, and with it Google's IAM service for a token of the named service
+account. [Signing in to BigQuery](./emitters.md#signing-in-to-bigquery) describes what an operator
+sees. These rules hold for it, and for a client that later obtains its credential in the same way:
+
+- **One owner for each client and node.** The credential belongs to what the client shares
+  (`BigQuerySignIn`, a `PooledClient` with `WithoutPool`), never to one emitter. A change to the
+  client ends the shared instance with its last emitter and opens a new one, so no credential
+  outlives the settings it was asked for with.
+- **Asked for by the work that needs it.** An emitter asks when it checks its entity or is about to
+  write. No timer and no background task renews a credential. Emitters that need one at the same
+  time share one exchange. If the emitter that runs it is cut off, the next one starts its own.
+- **Between two writes.** The emitter keeps the connection to its store for as long as the
+  credential it was opened with may be used. Before it opens the next one, every write on the old one
+  has its answer. A credential the store refuses is marked as refused, and the next attempt asks for
+  a new one. A connector never repeats a write in order to renew a credential.
+- **Inside the emitter's own limits.** The emitter takes its place under `MAX REQUESTS` first and
+  signs in while it holds it, so local waiting uses no time of a deadline and one place is enough.
+  The exchange, together with waiting for one that another emitter runs, has `timeout_ms`. The
+  request that follows has its own `timeout_ms`: what a slow sign-in used up would otherwise turn a
+  write into one without an answer.
+- **The outcome is the emitter's.** An exchange makes one attempt at each step. What can pass by
+  itself is a transient failure and follows the emitter's retry policy, with any valid
+  [back-off hint](#back-off-hints). A refusal is a misconfiguration and names the identity as the
+  entity that refused (`EntityVerificationError::Refused`), so an operator can tell it from a refusal
+  at the table. The write that needed the credential was never made, which the connector reports as
+  `NotWritten`.
+- **Nothing of an answer is repeated.** The report of a failed step keeps the HTTP status and the
+  reason code the service documents, and drops the rest of the answer. A service can also end an
+  HTTP/2 connection with a text of its choice, which an HTTP client's error repeats: the report
+  keeps the reason code of that ending alone. The credential is held in storage that is cleared
+  when it is dropped, and neither its type nor the request that carries it prints it.
+- **Each step is recorded once** through `EmitterHost::begin_sign_in`, which yields one
+  [sign-in attempt](./metrics-and-observability.md#sign-in-attempts). Dropping the attempt unanswered
+  records it as transient. The composition of an emitter whose client signs in creates the metric
+  children with `register_sign_in` before it leases the client. A request only records through them,
+  so one without them ends the process.
+
+The credential of the first step may only go to the identity service, and the credential of the
+second only to the store. The declaration therefore decides where such a client may connect:
+`SignInMethod::validate_endpoint` admits Google's own origins alone, and the schema excludes
+`tls_ca_file`, so no statement can name another receiver or vouch for one. `CREATE` and `ALTER` apply
+this before the commit.
+
 ### Host test fixtures
 
 `nervix-connector-fake` is a test harness outside the product layer order and a server
@@ -432,16 +482,16 @@ family kinds use the vocabulary's existing entity declarations; it introduces no
 kind or Plexus statement. `FakeEntityIngestor` is the scripted ingestor of any one entity a
 connector serves, so a test observes what a host makes of that entity's own declaration.
 
-`FakeIngestorHost` and `FakeEmitterHost` put scripted services behind the two host handles. A
-test gives its host exactly the services its connector takes, such as a resolver, an executor, a
-TLS policy, domain offsets, a compiled signaling protocol or declared events, and a service it left
-out is refused as a node without it would refuse. Their observations show what the connector did
-through its handle: the status it published and withdrew, the errors it reported, the events and
-read-ahead drops it recorded, and, for an emitter, readiness, payload measurements and general
-errors. Each host ends its instance on request, which cancels the token its handle hands the
-connector. `FakePooledClient` and `OtherFakePooledClient` are scripted pools of two connectors
-that open through the pooled-client contract, and `FakePooledClientWaits` records the waits a
-lease publishes. The fake connectors keep the handle they were opened with, and the fake ingestor
+`FakeIngestorHost` and `FakeEmitterHost` put scripted services behind the two host handles. A test
+gives its host exactly the services its connector takes, such as a resolver, an executor, a TLS
+policy, domain offsets, a compiled signaling protocol or declared events, and a service it left out
+is refused as a node without it would refuse. Their observations show what the connector did through
+its handle: the status it published and withdrew, the errors it reported, the events and read-ahead
+drops it recorded, and, for an emitter, readiness, payload measurements, sign-in attempts and
+general errors. Each host ends its instance on request, which cancels the token its handle hands the
+connector. `FakePooledClient` and `OtherFakePooledClient` are scripted pools of two connectors that
+open through the pooled-client contract, and `FakePooledClientWaits` records the waits a lease
+publishes. The fake connectors keep the handle they were opened with, and the fake ingestor
 publishes its failed resumes and reads through the handle it is driven with when a test scripts it
 to report its own connection. A test builds a `PooledClientHost` or a `PartitionInspectorHost`
 itself from the services it gives the handle, because neither handle hides a host type behind it.
@@ -905,16 +955,15 @@ An `HTTP CLIENT` means the same transport whichever statement uses it, and three
 one contract:
 
 - The shared `HttpClientConfig` in `nervix-connector` builds every Reqwest client an HTTP-speaking
-  connector sends through: HTTP polling, Prometheus, Sentry, OTEL HTTP, Elasticsearch and
-  Snowflake. Such a client resolves names through the node resolver, never reads `HTTP_PROXY`,
-  `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` or their lowercase forms, follows no redirect by itself,
-  bounds each request by the client's `timeout_ms` where the client sets it, and presents the
-  client's TLS trust and identity. A connector whose wait does not end with one exchange takes the
-  client without that bound and applies the deadline itself: HTTP polling, whose response body may
-  go on arriving, and Snowflake, whose statement can take several requests. A connector that
+  connector sends through: HTTP polling, Prometheus, Sentry, OTEL HTTP, Elasticsearch, Snowflake and
+  the sign-in of BigQuery. Such a client resolves names through the node resolver, never reads
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` or their lowercase forms, follows no redirect
+  by itself, bounds each request by the client's `timeout_ms` where the client sets it, and presents
+  the client's TLS trust and identity. A connector whose wait does not end with one exchange takes
+  the client without that bound and applies the deadline itself: HTTP polling, whose response body
+  may go on arriving, and Snowflake, whose statement can take several requests. A connector that
   declares `connect_timeout_ms`, as Elasticsearch and Snowflake do, hands that deadline over as
-  well. Name resolution, every address attempt and the TLS handshake of one new connection share
-  it.
+  well. Name resolution, every address attempt and the TLS handshake of one new connection share it.
   It sends each request once. Reqwest's own policy, which would send a request again after an
   HTTP/2 `REFUSED_STREAM` or graceful `GOAWAY`, is off, so the refusal fails the attempt and the
   connector's retry policy decides about the next one. The connection pool beneath still writes a
@@ -1613,7 +1662,7 @@ look like an empty one there. So every `DeclaredBuffer` has a `BufferName` and a
 | `WithHolder` | The host, among everything the ingestor or emitter holds. What the connector reserves through its `executor` counts there too. | The bytes in that sum, and no line for the buffer. |
 | `Unknown` | Nobody. A driver keeps the bytes and does not say how many. | The buffer as not measured, with its declared capacity. Every sum it belongs to reads `at least`. |
 | `SharedListener` | The node's listener, which serves every domain. | Nothing in the domain. |
-| `NoData` | Nobody has to. It keeps connections, positions, receipts or commands, or records on disk. | Nothing. |
+| `NoData` | Nobody has to. It keeps connections, positions, receipts, commands or credentials, or records on disk. | Nothing. |
 
 The name is a short word such as `receive_queue`. It is a metric label and part of what `DESCRIBE DOMAIN`
 prints, so it names the buffer and never its size, a record or a branch. Declarations of one entity share a
@@ -1816,6 +1865,11 @@ selected authentication and certificate file, and Snowflake's access token and c
 They create no connection, consumer, producer, DNS lookup or remote side effect. Checks requiring
 the remote service still belong to client initialization. The registry names no connector crate
 and runtime receives entries and pinned mounts rather than a Model.
+
+A BigQuery client takes exactly one of `token_file` and `workload_service_account`. The declaration's
+`SignInMethod` decides which endpoints the chosen one admits, and the Model, the preflight and the
+connector all ask it. Checking a service account's name contacts nobody: whether Google lets the
+node act as that account shows when an emitter first signs in.
 
 The Elasticsearch preflight and open read one encoded API key file, a username and password file,
 or a bearer token file through the same declared keys. The mount owner checks the selected file's
@@ -4970,8 +5024,8 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter and ingestor on every status their `ON RESPONSE` arms call `RETRY`, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and the PROMETHEUS QUERY ingestor on `429` and `503` |
-| `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter and ingestor on every status their `ON RESPONSE` arms call `RETRY`, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, the two Elasticsearch emitters on an answer that refuses the request or one of its documents for now, and, on `429` and `503`, the PROMETHEUS QUERY ingestor, the SNOWFLAKE TABLE emitter and the BIGQUERY TABLE emitter, in its table check and in its client's sign-in |
+| `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable, and the BIGQUERY TABLE emitter on a refused append |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 
 The contract owns the one reading of `Retry-After`, as RFC 9110 section 10.2.3 defines it:
@@ -4983,9 +5037,9 @@ does any other value (fractional seconds, a signed number, a date in a zone othe
 number beyond 64 bits, a date already past or after 2262, and a delay that would end after 2262.
 A wait of zero states no hint either. `BackoffHint::slow_down` reads the hint of an HTTP answer
 asking its client to slow down, a `429 Too Many Requests` or a `503 Service Unavailable`, and of no
-other status; the PROMETHEUS QUERY ingestor reads its answers' hints so. An HTTP REQUEST entity reads
-the hint of every status its `ON RESPONSE` arms call `RETRY` with `BackoffHint::retry_after`. No
-connector parses `Retry-After` itself.
+other status; the PROMETHEUS QUERY ingestor and the SNOWFLAKE TABLE and BIGQUERY TABLE emitters read
+their answers' hints so. An HTTP REQUEST entity reads the hint of every status its `ON RESPONSE` arms
+call `RETRY` with `BackoffHint::retry_after`. No connector parses `Retry-After` itself.
 
 A connector attaches the hint to a transient failure report. The host applies it within the
 entity's own schedule.
@@ -6425,7 +6479,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `ELASTICSEARCH DATA STREAM` | The emitter resolves one standard data stream and reads the effective settings and mapping of its write index. It checks the stream metadata after a reply names a previously unverified index. | `view_index_metadata` on the provisioned data stream. |
 | `SNOWFLAKE TABLE` | The emitter reads the user's `AUTOCOMMIT` with `SHOW PARAMETERS`, the facts of the table and its columns from `INFORMATION_SCHEMA` and the whole column types with `DESCRIBE TABLE`, before its first write and after an answer that shows the definition may have changed. Snowflake shows a role only the tables it has a privilege on, so a table without a grant is reported as missing. Each insert compares the facts again in its own statement. | `USAGE` on the database, schema and warehouse, and a privilege that shows the table's structure, such as `REFERENCES`. [Snowflake access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges) |
 | `CLICKHOUSE TABLE` | The emitter reads the mapped column types with `DESCRIBE TABLE` before its first write and after an answer that invalidates the cached definition. | `SHOW COLUMNS` on the table, which the emitter’s `INSERT` privilege implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
-| `BIGQUERY TABLE` | The emitter verifies the literal table in the configured project and dataset with a read-only REST `tables.get` call on resume, reconnect, schema mismatch, or after a confirmed response reports `updated_schema`. It validates table kind, mapped columns, modes, lengths, decimal precision/scale, nested `RECORD`/`STRUCT` depth (at most 15), and unmapped column omission rules, and compiles a self-contained proto2 `DescriptorProto`. | `bigquery.tables.get` for verification and `bigquery.tables.updateData` on the target table's `_default` stream for appends. No query job permission is required. |
+| `BIGQUERY TABLE` | The emitter verifies the literal table in the configured project and dataset with a read-only REST `tables.get` call on resume, reconnect, schema mismatch, or after a confirmed response reports `updated_schema`. It validates table kind, mapped columns, modes, lengths, decimal precision/scale, nested `RECORD`/`STRUCT` depth (at most 15), and unmapped column omission rules, and compiles a self-contained proto2 `DescriptorProto`. | `bigquery.tables.get` for verification and `bigquery.tables.updateData` on the target table's `_default` stream for appends. No query job permission is required. With `workload_service_account`, the service account needs them, and the identity of every node that can run the emitter needs `iam.serviceAccounts.getAccessToken` on that account. |
 | `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |

@@ -977,8 +977,8 @@ and the one- and fifteen-minute wall EMA rates. Their domain-rate fields are `-`
 observations have no domain timestamp. Duration histograms print `count` and `sum_seconds`.
 The emitter preparation summaries and the ingestor's scalar lines are described below.
 
-Publish, commit, poll and transport-settlement durations share finite buckets of `0.001`, `0.005`,
-`0.01`, `0.05`, `0.1`, `0.5`, `1`, `5` and `30` seconds, followed by `+Inf`.
+Publish, commit, sign-in, poll and transport-settlement durations share finite buckets of `0.001`,
+`0.005`, `0.01`, `0.05`, `0.1`, `0.5`, `1`, `5` and `30` seconds, followed by `+Inf`.
 
 ### Connector-declared events
 
@@ -1037,6 +1037,30 @@ These two lines show two successful publish attempts on the node running `notifi
 destination:
   nervix_emitter_publish_attempts_total{domain="prod",emitter="notifications_out",physical_node_id="node-1",instance="-",connector="REDIS",entity="PUBSUB",operation="publish",outcome="succeeded"} total=2 wall_rate_per_sec=0.5 domain_rate_per_sec=- wall_rate_ema_1m_per_sec=0.4 wall_rate_ema_15m_per_sec=0.1 domain_rate_ema_1m_per_sec=- domain_rate_ema_15m_per_sec=-
   nervix_emitter_publish_duration_seconds{domain="prod",emitter="notifications_out",physical_node_id="node-1",instance="-",connector="REDIS",entity="PUBSUB",operation="publish"} count=2 sum_seconds=0.003
+```
+
+### Sign-in attempts
+
+Some clients name an identity instead of a secret, and the node obtains their credential itself. A
+BigQuery client with `workload_service_account` is the only one today: it first asks for the
+machine's own token and then for one of the service account
+([Signing in to BigQuery](./emitters.md#signing-in-to-bigquery)). Only an emitter of such a client
+has these two families. Their children appear at zero when it starts.
+
+| Family | Additional labels | Meaning |
+| --- | --- | --- |
+| `nervix_emitter_sign_in_attempts_total` | `step="machine_identity\|service_account"`, `outcome="succeeded\|transient\|misconfigured"` | Requests sent to sign in, one for each step that started. `misconfigured` is a refusal that someone has to repair, such as a missing permission to act as the service account. Everything that can pass by itself is `transient`: no answer in time, an unusable answer, a request to slow down, or an attempt that a stop or a move cut off. |
+| `nervix_emitter_sign_in_duration_seconds` | `step` | Elapsed wall seconds of each of those requests, including the failed ones. |
+
+Emitters of one client on a node share a token, so the emitter that signed in counts the requests
+and the others count none. The publish attempt that waits for a sign-in counts the wait in its own
+duration. In this example, the emitter has signed in three times and was refused once:
+
+```text
+destination:
+  nervix_emitter_sign_in_attempts_total{domain="prod",emitter="archive_readings",physical_node_id="node-1",instance="-",connector="BIGQUERY",entity="TABLE",step="service_account",outcome="succeeded"} total=3
+  nervix_emitter_sign_in_attempts_total{domain="prod",emitter="archive_readings",physical_node_id="node-1",instance="-",connector="BIGQUERY",entity="TABLE",step="service_account",outcome="misconfigured"} total=1
+  nervix_emitter_sign_in_duration_seconds{domain="prod",emitter="archive_readings",physical_node_id="node-1",instance="-",connector="BIGQUERY",entity="TABLE",step="service_account"} count=4 sum_seconds=0.52
 ```
 
 ### Emitter outcomes and lifecycle

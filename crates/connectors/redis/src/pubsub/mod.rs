@@ -602,6 +602,7 @@ impl ConnectorDeclarations for RedisCommandPool {
 impl PooledClient for RedisCommandPool {
     const CONNECTOR: ConnectorKind = ConnectorKind::Redis;
 
+    type Bounds = ClientPoolBounds;
     type OpenError = RedisCommandPoolError;
 
     /// The pool keeps what its connections open through: the node's resolver, its outward TLS

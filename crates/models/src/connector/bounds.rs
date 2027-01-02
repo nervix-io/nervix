@@ -374,8 +374,8 @@ pub enum BufferCounting {
     /// The buffer belongs to a listener that every domain of the node shares, so it is no single
     /// domain's memory.
     SharedListener,
-    /// The buffer keeps no graph data in memory: connections, positions, receipts and commands, or
-    /// records on disk.
+    /// The buffer keeps no graph data in memory: connections, positions, receipts, commands and
+    /// credentials, or records on disk.
     NoData,
 }
 

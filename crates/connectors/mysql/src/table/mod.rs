@@ -328,6 +328,7 @@ impl ConnectorDeclarations for MySqlPool {
 impl PooledClient for MySqlPool {
     const CONNECTOR: ConnectorKind = ConnectorKind::MySql;
 
+    type Bounds = ClientPoolBounds;
     type OpenError = EmitterOpenError;
 
     /// The driver resolves and dials the server itself, so the pool takes from its node only the

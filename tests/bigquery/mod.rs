@@ -13,6 +13,8 @@
     nervix::layer(harness, reason = "owns the BigQuery public scenario steps")
 )]
 
+pub(super) mod workload_identity;
+
 use std::{collections::VecDeque, convert::Infallible, net::Ipv4Addr};
 
 use futures_util::stream::try_unfold;
