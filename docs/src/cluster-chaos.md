@@ -4494,6 +4494,9 @@ fixture generator and its verdict without Docker.
 
 ### Password Rotation
 
+See [Cluster User Management](./cluster-user-management.md) for the session cutoff and account
+lifecycle invariants verified by `password-rotation`, `user-access`, and `user-deletion`.
+
 The `password-rotation` scenario follows a domain clock from a follower with its own
 account, then stops the leader while the Kafka workload continues. The new leader changes the
 account's password. The original clock client must end with revoked authentication, the previous

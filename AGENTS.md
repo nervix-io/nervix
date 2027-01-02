@@ -274,6 +274,36 @@ ownership. State the target contract and name any contradiction and the layer it
   or streaming observer returns 0. [Exit Status](docs/src/client-tools-cli.md#exit-status) owns
   the mappings.
 
+  [Cluster User Management](docs/src/cluster-user-management.md) owns the directory authority,
+  immutable account identity, session cutoff, redaction, and FIPS boundary rules;
+  [Cluster Users](docs/src/cluster-users.md) owns the operator walkthrough.
+
+### Cluster users
+
+- Cluster user management lives in one persistent consensus directory with equal cluster-wide
+  administrative authority across all domains and no data-plane awareness. Changes commit through
+  ordinary Raft; no separate revocation protocol, lease, or poll exists.
+- Anchor ownership of cluster work (command executions, replicated transactions, restore
+  executions, resource upload namespaces, backup downloads, and credential sessions) to the
+  monotonic immutable `UserAccountId`, never to `UserName`. Deleting a user removes its record,
+  credential, and labels atomically; reusing a deleted name allocates a fresh `UserAccountId` that
+  never inherits prior ownership.
+- Initial provisioning (`InitializeUserDirectory`) commits one permanent
+  `UserDirectoryBootstrap::Initialized` transition when the directory is empty. Once initialized,
+  startup password settings never recreate a deleted initial login or overwrite existing accounts.
+- Authenticate every client and console transport once through `src/application/authentication.rs`,
+  bound to `(UserAccountId, UserName, CredentialRevision)` via `CredentialSessions`. Check password
+  profile bounds before PBKDF2 work behind the password semaphore, keep unauthenticated refusals
+  uniform across missing, disabled, and wrong-password attempts, and publish local session
+  revocation atomically with both log application and snapshot installation. Guard admissions and
+  protected outbound frames with `while_current` and wake idle or backpressured callers on
+  `revoked()` with `SessionEnding::AuthenticationRevoked` without revealing why credentials changed.
+- Keep user passwords out of persisted state, REPL and console history, diagnostics, autocomplete,
+  `SHOW CREATE USER` (`<redacted>`), logs, and metrics, and zeroize temporary credential buffers.
+- Every change adding a command, credential writer, user-bearing consensus/archive record,
+  observer, or session transport must follow the
+  [Contributor Checklists](docs/src/cluster-user-management.md#contributor-checklists).
+
 ### Client host bindings
 
 - A host-language binding is a Rust crate on its host's Rust binding library: pyo3 for Python,
@@ -736,6 +766,12 @@ own contract.
   interconnect TLS, outward policy and paths, non-approved hashes and their purpose records,
   cryptography dependencies in the `nervix-server` graph, authored-cryptography check,
   `non_aws_lc_crypto` and FIPS migration. [Cryptography](docs/src/cryptography.md)
+- Persistent cluster user directory, immutable `UserAccountId` ownership, single-decision
+  bootstrap, ordered mutation and restore safety decisions, password profile and admission,
+  atomic local session cutoff across all transports, redaction boundaries, contributor checklists,
+  and FIPS claim limits. [Cluster User Management](docs/src/cluster-user-management.md) Operator
+  walkthrough, syntax, outputs, and operational recovery procedures belong in
+  [Cluster Users](docs/src/cluster-users.md).
 - Cluster identity and trust, licensing record and commands, committed time, policy publication
   and enforcement, disconnected operation, transitions, inspection and test service integration.
   [Licensing Architecture](docs/src/licensing-architecture.md) The signed contract belongs in
