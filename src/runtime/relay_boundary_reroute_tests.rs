@@ -10,7 +10,8 @@
 //!   gave it back because another node owns the unit by now. It goes on along the route that
 //!   replaces the owner, or to that owner again once it returned or a later revision kept it, and
 //!   it fails only when its admission bound passes, its node is stopping, or the node installs its
-//!   next route only after work it has in hand.
+//!   next route only after work it has in hand. And which of these senders count as waiting for the
+//!   relay on this node.
 //! - **Depends on.** The runtime relay boundary, a loopback cluster, authenticated loopback
 //!   transports between two nodes and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -31,6 +32,7 @@ use nervix_primitives::{
 
 use super::*;
 use crate::{
+    metrics::CountedSends,
     runtime::{
         remote_dispatch::RemoteDispatchError,
         test_fixtures::{
@@ -603,6 +605,48 @@ async fn a_sender_behind_another_delivery_or_a_hold_waits_on_its_own_node() {
         .expect("the delivery task joins")
         .expect("the owner admits the second batch");
     assert_eq!(waiting_senders(runtime), 0);
+    former.stop_with_nothing_more().await;
+}
+
+/// A delivery can set out along a route at the moment another one replaces it. Its channel ended
+/// before it asked for a turn, so its sender waited for nothing, and the batch goes the new way.
+#[nervix_primitives::test]
+async fn a_delivery_that_sets_out_as_its_route_ends_counts_no_waiting_sender() {
+    let ForwardingNode {
+        node,
+        services,
+        former,
+    } = ForwardingNode::start().await;
+    let (batch, _acks, _completion) = acknowledged_batch();
+    let part = services
+        .bind_part(&batch.key, None)
+        .expect("the relay's one unit is installed here");
+    let unit = part.part().unit();
+    let replaced = unit.owner_route();
+    let mut installation = FailoverInstallation::begin(&services);
+    installation.wait_quiescent().await;
+    let _new_owner = installation.complete(&services);
+
+    let (domain, relay) = (domain("default"), named("orders"));
+    let delivery = services
+        .deliver_to_owner(
+            Sending {
+                runtime: &node.runtime,
+                domain: &domain,
+                relay: &relay,
+                part: part.part(),
+                batch: &batch,
+                executor: node.runtime.executor(),
+                producer: None,
+                departure: None,
+            },
+            &replaced,
+        )
+        .await;
+
+    assert!(matches!(delivery, OwnerDelivery::Rerouted(_)));
+    let waits = node.runtime.relay_unit_waits(&domain, &relay, unit);
+    assert_eq!(waits.counted(), CountedSends::default());
     former.stop_with_nothing_more().await;
 }
 

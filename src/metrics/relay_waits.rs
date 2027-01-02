@@ -359,16 +359,14 @@ impl RelayWaits {
     }
 
     /// The ten-second step of the recent windows that holds `now`.
-    #[cfg(not(feature = "shuttle"))]
-    fn step_at(&self, now: Instant) -> u64 {
-        now.saturating_duration_since(self.opened_at).as_secs() / WALL_HISTOGRAM_1M_STEP.as_secs()
-    }
-
+    ///
     /// Shuttle does not model elapsed time. A step that ends while an execution runs would lock the
-    /// windows once more than the recorded schedule does, so here the first one never ends.
-    #[cfg(feature = "shuttle")]
-    fn step_at(&self, _now: Instant) -> u64 {
-        0
+    /// windows once more than the recorded schedule does, so there the first one never ends.
+    fn step_at(&self, now: Instant) -> u64 {
+        if cfg!(feature = "shuttle") {
+            return 0;
+        }
+        now.saturating_duration_since(self.opened_at).as_secs() / WALL_HISTOGRAM_1M_STEP.as_secs()
     }
 
     fn start_of(step: u64) -> i64 {
@@ -415,6 +413,13 @@ impl RelayWaits {
 }
 
 impl Drop for RelayWaits {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the last holder of a relay unit's series withdraws them once"
+        )
+    )]
     fn drop(&mut self) {
         self.metrics.retire(&self.key, std::ptr::from_ref(self));
     }

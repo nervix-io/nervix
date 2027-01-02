@@ -215,13 +215,20 @@ impl RelayOutboundSlot {
         }
     }
 
-    /// The turn on this channel, if its route still stands and no delivery has the turn now.
+    /// The turn on this channel, if no delivery has it now.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "an admitted delivery tries its retained channel once before it waits for it",
+            key = "delivery channel lifetime",
+            bound = "one attempt that never waits; the guard it gives is the channel's one gate \
+                     holder"
+        )
+    )]
     pub(super) fn try_lock_for_delivery(
         &self,
     ) -> Option<nervix_primitives::sync::MutexGuard<'_, ()>> {
-        if self.cancellation.is_cancelled() {
-            return None;
-        }
         self.gate.try_lock().ok()
     }
 

@@ -230,7 +230,12 @@ fn relay_interaction_benches(criterion: &mut Criterion) {
     branches.throughput(Throughput::Elements(1));
     for live in LIVE_BRANCHES {
         measure_branch_batches(&mut branches, "live", live, RelayBranchPathBenchmark::new);
-        measure_branch_batches(&mut branches, "owned", live, RelayBranchPathBenchmark::owned);
+        measure_branch_batches(
+            &mut branches,
+            "owned",
+            live,
+            RelayBranchPathBenchmark::owned,
+        );
     }
     branches.finish();
 }

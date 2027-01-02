@@ -271,6 +271,25 @@ fn series_stay_with_their_last_holder_and_start_at_zero_afterwards() {
     assert_eq!(node.samples(&["nervix_relay_wait_seconds_count"]), ["0"]);
 }
 
+/// The last holder of a unit's series takes them off the list a moment after nobody can hold them
+/// any more. An execution that starts in between gets series of its own, and they stay listed.
+#[test]
+fn a_unit_that_starts_while_its_last_holder_leaves_has_series_of_its_own() {
+    let node = Families::new();
+    let leaving = node.waits(Unit::SINGLE);
+    leaving.found_free(Instant::now());
+    node.metrics
+        .units
+        .insert(leaving.key.clone(), StdWeak::new());
+
+    let next = node.waits(Unit::SINGLE);
+    assert!(!StdArc::ptr_eq(&next, &leaving));
+    drop(leaving);
+    assert_eq!(node.samples(&["nervix_relay_wait_seconds_count"]), ["0"]);
+    next.found_free(Instant::now());
+    assert_eq!(node.samples(&["nervix_relay_wait_seconds_count"]), ["1"]);
+}
+
 #[test]
 fn a_node_reads_every_unit_of_one_relay_in_order() {
     let metrics = RuntimeMetrics::default();
