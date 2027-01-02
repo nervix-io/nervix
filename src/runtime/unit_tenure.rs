@@ -21,6 +21,9 @@ pub(in crate::runtime) enum UnitTenure {
     /// The unit ends here, and whatever goes on from its state goes on from what it leaves. It no
     /// longer waits for an answer that only comes once it has ended.
     Leaves,
+    /// The unit's local replacement reads through the same relay registrations. Input that has
+    /// yet to reach a branch task stays in those registrations while the unit empties.
+    LeavesWaitingInput,
     /// The unit ends here, and another node has gone on from an earlier copy of its state. What
     /// the unit still adds to its state is lost with it, so it confirms no row into that state.
     LeavesStateBehind,
@@ -32,9 +35,20 @@ impl UnitTenure {
         unit.send_if_modified(|tenure| tenure.step(Self::Stays, Self::Leaves));
     }
 
+    /// As [`Self::leave`], keeping the input that waits for a branch in the unit's relays.
+    pub(in crate::runtime) fn leave_waiting_input(unit: &watch::Sender<Self>) {
+        unit.send_if_modified(|tenure| tenure.step(Self::Stays, Self::LeavesWaitingInput));
+    }
+
     /// Takes [`Self::leave`] back, for a unit that goes on running after all.
     pub(in crate::runtime) fn stay(unit: &watch::Sender<Self>) {
-        unit.send_if_modified(|tenure| tenure.step(Self::Leaves, Self::Stays));
+        unit.send_if_modified(|tenure| match tenure {
+            Self::Leaves | Self::LeavesWaitingInput => {
+                *tenure = Self::Stays;
+                true
+            }
+            Self::Stays | Self::LeavesStateBehind => false,
+        });
     }
 
     /// Tells the unit that it ends and that nobody goes on from what it still adds to its state.
@@ -55,7 +69,7 @@ impl UnitTenure {
     pub(in crate::runtime) fn ends(unit: &watch::Receiver<Self>) -> bool {
         match *unit.borrow() {
             Self::Stays => false,
-            Self::Leaves | Self::LeavesStateBehind => true,
+            Self::Leaves | Self::LeavesWaitingInput | Self::LeavesStateBehind => true,
         }
     }
 

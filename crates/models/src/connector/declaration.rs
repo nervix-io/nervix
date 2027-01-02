@@ -27,6 +27,8 @@ use strum::EnumIter;
 
 mod events;
 pub use events::{ConnectorEvent, DeclaredEvents};
+mod sign_in;
+pub use sign_in::{SignInOutcome, SignInStep};
 
 use crate::{
     ClientConfigKey, ConnectorKind, DeclaredBounds, EmitterPublishingModeKind,

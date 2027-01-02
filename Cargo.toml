@@ -688,6 +688,9 @@ futures-channel = "0.3"
 futures-util = "0.3"
 globwalk = "0.9.1"
 gloo-net = "0.8.0"
+# Google's published list of error reasons, which the BigQuery connector reads in the answers to a
+# sign-in. The generated clients below depend on the same crate.
+googleapis-tonic-google-api = "0.30.0"
 # Generated Storage Write API client and messages for the BigQuery test dependency.
 googleapis-tonic-google-cloud-bigquery-storage-v1 = "0.34.0"
 # The generated Cloud KMS gRPC messages and client, for the storage keys' Google Cloud KMS
@@ -987,6 +990,9 @@ reedline = { git = "https://github.com/nushell/reedline.git", rev = "c8d81b22274
 regex = "1"
 regex-automata = "0.4"
 reqsign-core = "3.0.0"
+# The BigQuery connector exchanges a machine's Google identity for a service account's token with
+# it. OpenDAL's Google Cloud Storage service, which Iceberg uses, depends on the same crate.
+reqsign-google = "3.4.0"
 reqwest = { version = "0.13", features = ["hickory-dns", "rustls"] }
 # Iceberg's REST catalog uses Reqwest 0.12 independently of OpenDAL's Reqwest 0.13.
 reqwest_iceberg = { package = "reqwest", version = "0.12.28", default-features = false, features = [

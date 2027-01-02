@@ -364,3 +364,100 @@ Feature: Each branch of a relay holds back only its own senders
       | 1            | on 1 node                                 | node-1     | node-1      | SHOW CLUSTER STATUS;                                                                                                                                                                                                                                                      |
       | 3            | one of them on another node               | node-2     | node-1      | RELOCATE INGESTOR first_in, INGESTOR small_in, INGESTOR large_in, INGESTOR globex_in, RELAY orders, EMITTER orders_out ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE INGESTOR remote_in ONTO NODE node-1 IGNORE PREFERENCES;                                              |
       | 3            | one of them and the reader on other nodes | node-2     | node-1      | RELOCATE INGESTOR first_in, INGESTOR small_in, INGESTOR large_in, INGESTOR globex_in, RELAY orders ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE INGESTOR remote_in ONTO NODE node-1 IGNORE PREFERENCES; RELOCATE EMITTER orders_out ONTO NODE node-3 IGNORE PREFERENCES; |
+
+  # Under four partitions, gamma and beta both live in partition 1 of the deduplicator; under eight,
+  # gamma stays in partition 1 while beta moves to partition 5. After interleaved records seed both
+  # branches in partition 1 and the parametrizer grows to eight partitions, gamma's receiver holds
+  # its responses and 64 single-row batches fill every place back to gamma's input at partition 1.
+  # Partition 5 then claims beta from partition 1, which answers the release without waiting for
+  # gamma's full branch, and once gamma's receiver responds every record of both branches arrives
+  # exactly once.
+  Scenario Outline: A processor unit answers a partition move for another branch while one branch is full, on <cluster_size> nodes
+    Given the production sticky scheduler is configured
+    And HTTP receiver "gamma" is running
+    And HTTP receiver "gamma" answers unscripted requests with "respond 200"
+    And HTTP receiver "beta" is running
+    And HTTP receiver "beta" answers unscripted requests with "respond 200"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA distinct_orders_key (id STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE WIRE JSON SCHEMA incoming_wire MODE STRICT (id string, amount integer, tenant string);
+      CREATE WIRE JSON CODEC incoming_codec FROM WIRE SCHEMA incoming_wire TO SCHEMA incoming;
+      CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_orders SCHEMA incoming PARAMETRIZED BY by_tenant;
+      CREATE RELAY gamma_orders SCHEMA incoming PARAMETRIZED BY by_tenant;
+      CREATE RELAY beta_orders SCHEMA incoming PARAMETRIZED BY by_tenant;
+      CREATE CLIENT PRODUCER INGESTOR gamma_in FROM SCHEMA incoming
+        MODE ACK PARALLEL MAX 64 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 1m MAX BATCH SIZE 1B;
+      CREATE CLIENT PRODUCER INGESTOR beta_in FROM SCHEMA incoming
+        MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR distinct_orders FROM orders
+        DEDUPLICATE ON SCHEMA distinct_orders_key INHERIT id MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO unique_orders INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION split FROM unique_orders PARAMETRIZED BY by_tenant
+        TO gamma_orders INHERIT ALL WHERE input.tenant = 'gamma' FLUSH IMMEDIATE
+        TO beta_orders INHERIT ALL WHERE input.tenant = 'beta' FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT gamma_api CONFIG { endpoint = '{{http_receiver.gamma}}', timeout_ms = 600000 };
+      CREATE HTTP CLIENT beta_api CONFIG { endpoint = '{{http_receiver.beta}}', timeout_ms = 600000 };
+      CREATE HTTP REQUEST EMITTER gamma_out FROM gamma_orders ATTACHED
+        TO gamma_api METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING incoming_codec INHERIT ALL FLUSH IMMEDIATE;
+      CREATE HTTP REQUEST EMITTER beta_out FROM beta_orders ATTACHED
+        TO beta_api METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING incoming_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And the active domain is "{{domain}}"
+    Given client "app" is connected to node "node-1"
+    When client "app" opens producer "gamma" on ingestor "gamma_in" expecting fields "id STRING, amount I64, tenant STRING" with a window of 64 batches and "1MiB"
+    And client "app" opens producer "beta" on ingestor "beta_in" expecting fields "id STRING, amount I64, tenant STRING"
+    And producer "gamma" submits 1 batch of tenant "gamma" with 16-byte ids as "seed_gamma"
+    And producer "beta" submits 1 batch of tenant "beta" with 16-byte ids as "seed_beta"
+    And producer "gamma" submits 1 batch of tenant "gamma" with 16-byte ids as "seed_gamma"
+    And producer "beta" submits 1 batch of tenant "beta" with 16-byte ids as "seed_beta"
+    Then every batch of "seed_gamma" completes
+    And every batch of "seed_beta" completes
+    And HTTP receiver "gamma" eventually has every record of "seed_gamma" once and in order
+    And HTTP receiver "beta" eventually has every record of "seed_beta" once and in order
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      partitions: 8
+      partition epoch: 2
+      previous partitions: 4
+      """
+    When HTTP receiver "gamma" answers unscripted requests with "hold response until released"
+    And producer "gamma" submits 64 batches of tenant "gamma" with 16-byte ids at once as "gamma"
+    Then HTTP receiver "gamma" eventually receives at least 3 requests
+    And HTTP receiver "gamma" eventually receives no further request for "2s"
+    When producer "beta" submits 12 batches of tenant "beta" with 16-byte ids as "beta"
+    Then every batch of "beta" completes
+    And HTTP receiver "beta" eventually has every record of "beta" once and in order
+    And HTTP receiver "gamma" has captured exactly 3 requests
+    When HTTP receiver "gamma" releases its held responses with "respond 200"
+    Then every batch of "gamma" completes
+    And HTTP receiver "gamma" eventually has every record of "gamma" once
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

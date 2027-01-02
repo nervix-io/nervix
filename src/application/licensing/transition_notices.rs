@@ -320,4 +320,26 @@ mod tests {
             "{text}"
         );
     }
+
+    #[test]
+    fn removing_audit_log_and_streaming_together_gives_one_notice_for_each() {
+        let audit_caps = ["audit.log", "audit.log.streaming"];
+        let changes = condition_changes(AffectedConditions::Capabilities(
+            audit_caps
+                .iter()
+                .map(|name| AffectedCapability {
+                    condition: (*name).to_owned(),
+                })
+                .collect(),
+        ));
+        assert_eq!(changes.len(), 2);
+        for (affected, capability) in changes.iter().zip(audit_caps) {
+            assert_eq!(affected.condition, capability);
+            let text = started(&affected.condition, affected.change);
+            assert!(
+                text.contains(&format!("removed the capability {capability}; deadline ")),
+                "{text}"
+            );
+        }
+    }
 }

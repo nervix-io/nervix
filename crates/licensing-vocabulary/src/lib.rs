@@ -68,6 +68,10 @@ pub enum CapabilityName {
     /// Permits storage encryption to keep its wrapping keys in one external key provider. It is an
     /// add-on beside `StorageEncryption`, and a license grants each provider on its own.
     ExternalKeyProvider(ExternalKeyProvider),
+    /// Permits Nervix to collect audit events and read retained audit history directly.
+    AuditLog,
+    /// Permits Nervix to stream copies of audit events to external destinations beside `AuditLog`.
+    AuditLogStreaming,
 }
 
 /// An external service that holds the wrapping keys of protected state. A license grants the use
@@ -100,13 +104,15 @@ impl ExternalKeyProvider {
 }
 
 impl CapabilityName {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Dummy,
         Self::StorageEncryption,
         Self::ExternalKeyProvider(ExternalKeyProvider::Vault),
         Self::ExternalKeyProvider(ExternalKeyProvider::AwsKms),
         Self::ExternalKeyProvider(ExternalKeyProvider::GoogleKms),
         Self::ExternalKeyProvider(ExternalKeyProvider::AzureKeyVault),
+        Self::AuditLog,
+        Self::AuditLogStreaming,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -121,6 +127,8 @@ impl CapabilityName {
             Self::ExternalKeyProvider(ExternalKeyProvider::AzureKeyVault) => {
                 "storage.encryption.azure_key_vault"
             }
+            Self::AuditLog => "audit.log",
+            Self::AuditLogStreaming => "audit.log.streaming",
         }
     }
 }
@@ -187,6 +195,8 @@ mod tests {
                 "storage.encryption.aws_kms",
                 "storage.encryption.google_kms",
                 "storage.encryption.azure_key_vault",
+                "audit.log",
+                "audit.log.streaming",
             ]
         );
         assert!(
@@ -203,7 +213,7 @@ mod tests {
             .collect();
         assert_eq!(
             granting.as_slice(),
-            &CapabilityName::ALL[2..],
+            &CapabilityName::ALL[2..6],
             "the providers' capabilities follow storage.encryption in the catalog, one each"
         );
         for provider in ExternalKeyProvider::ALL {
@@ -219,5 +229,24 @@ mod tests {
                 "{provider:?} is an add-on of storage.encryption"
             );
         }
+    }
+
+    #[test]
+    fn audit_log_capabilities_follow_their_catalog_spelling() {
+        assert_eq!(
+            &CapabilityName::ALL[6..],
+            &[CapabilityName::AuditLog, CapabilityName::AuditLogStreaming]
+        );
+        assert_eq!(CapabilityName::AuditLog.as_str(), "audit.log");
+        assert_eq!(
+            CapabilityName::AuditLogStreaming.as_str(),
+            "audit.log.streaming"
+        );
+        assert!(
+            CapabilityName::AuditLogStreaming
+                .as_str()
+                .starts_with("audit.log."),
+            "audit.log.streaming is an add-on of audit.log"
+        );
     }
 }

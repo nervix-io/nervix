@@ -39,16 +39,19 @@ use std::ops::Range;
 use nervix_interconnect::{RelayDelivery, RelayPayload, RelayPayloadRoute};
 
 use super::*;
-use crate::runtime::{
-    relay_batch_delivery::{BatchDelivery, BatchRecords, DeliveryEnd, UndeliveredRows},
-    relay_batch_parts::{PartsOut, SentPart},
-    relay_delivery_charge::{DeliveryCourse, PayloadOf},
-    relay_part::RelayPart,
-    relay_sending::{Departure, Sending},
-    relay_slicing::{EncodedRelayBody, OutboundRelayBody},
-    relay_transit::RelayOwnerSend,
-    relay_unit::{OwnerRoute, RelayUnit},
-    remote_dispatch::RemoteDispatchError,
+use crate::{
+    metrics::SenderWait,
+    runtime::{
+        relay_batch_delivery::{BatchDelivery, BatchRecords, DeliveryEnd, UndeliveredRows},
+        relay_batch_parts::{PartsOut, SentPart},
+        relay_delivery_charge::{DeliveryCourse, PayloadOf},
+        relay_part::RelayPart,
+        relay_sending::{Departure, Sending},
+        relay_slicing::{EncodedRelayBody, OutboundRelayBody},
+        relay_transit::RelayOwnerSend,
+        relay_unit::{OwnerRoute, RelayUnit},
+        remote_dispatch::RemoteDispatchError,
+    },
 };
 
 /// How a delivery of a batch to the owner of its relay unit on another node ended.
@@ -115,6 +118,14 @@ struct RefusedOwnerSend {
     records: BatchRecords,
 }
 
+/// A delivery's turn on its channel, past every gate before the relay. The delivery keeps it until it
+/// ends, so the branch's batches reach their owner in the order in which their senders got here.
+struct OwnerTurn<'slot> {
+    _turn: nervix_primitives::sync::MutexGuard<'slot, ()>,
+    /// Whether the delivery had to wait for the turn or at a gate.
+    waited: bool,
+}
+
 #[derive(Clone, Copy)]
 struct OwnerDeliveryContext<'a> {
     runtime: &'a Runtime,
@@ -142,6 +153,52 @@ impl OwnerDeliveryContext<'_> {
         if let Some(departure) = self.departure {
             departure.announce();
         }
+    }
+
+    /// Counts the delivery's sender among those that wait for the relay on this node, until what
+    /// this gives back is dropped.
+    fn begin_to_wait(self) -> SenderWait {
+        self.runtime
+            .begin_relay_wait(self.domain, self.relay, self.part.unit())
+    }
+
+    /// Takes the delivery's turn on `channel` and waits until no gate holds `batch` back, or gives
+    /// nothing once the channel ended. A closed gate starts no delivery.
+    async fn take_turn<'slot>(
+        self,
+        batch: &RelayRecordBatch,
+        channel: RelayDeliveryChannel<'slot>,
+    ) -> Option<OwnerTurn<'slot>> {
+        if channel.is_cancelled() {
+            return None;
+        }
+        let mut waiting = None;
+        let turn = match channel.slot.try_lock_for_delivery() {
+            Some(turn) => turn,
+            None => {
+                waiting = Some(self.begin_to_wait());
+                channel
+                    .while_producer_lives(channel.slot.lock_for_delivery())
+                    .await
+                    .flatten()?
+            }
+        };
+        let unit = self.part.unit();
+        let branch = self.part.fingerprint_of(batch);
+        if unit.try_pass_gates(branch).is_err() {
+            waiting.get_or_insert_with(|| self.begin_to_wait());
+            nervix_primitives::select! {
+                biased;
+                () = channel.cancelled() => return None,
+                () = unit.wait_for_open_gates(branch) => {}
+            }
+        } else if channel.is_cancelled() {
+            return None;
+        }
+        Some(OwnerTurn {
+            _turn: turn,
+            waited: waiting.is_some(),
+        })
     }
 
     fn payload_of<'a>(
@@ -388,13 +445,7 @@ impl RelayBoundaryServices {
         }
         let slot = context.part.ingress(&way);
         let channel = RelayDeliveryChannel::new(&slot, context.producer, context.executor);
-        // The delivery keeps its turn on the channel until it ends, so the branch's batches reach
-        // their owner in the order in which their senders got here.
-        let Some(_turn) = channel
-            .while_producer_lives(channel.slot.lock_for_delivery())
-            .await
-            .flatten()
-        else {
+        let Some(turn) = context.take_turn(batch, channel).await else {
             return OwnerRound::Ended(self.end_unsent_owner_delivery(
                 context,
                 way.owner(),
@@ -402,20 +453,6 @@ impl RelayBoundaryServices {
                 channel,
             ));
         };
-        // A closed gate starts no delivery.
-        let gates_open = unit.wait_for_open_gates(context.part.fingerprint_of(batch));
-        nervix_primitives::select! {
-            biased;
-            () = channel.cancelled() => {
-                return OwnerRound::Ended(self.end_unsent_owner_delivery(
-                    context,
-                    way.owner(),
-                    batch,
-                    channel,
-                ));
-            }
-            () = gates_open => {}
-        }
         // The unit's route may have changed while the batch waited. One that a later revision put in
         // the place of this one, and that leads to the same owner, goes on where this one was.
         let route = unit.owner_route();
@@ -473,8 +510,14 @@ impl RelayBoundaryServices {
         // What is left is the batch's way to its owner, on which each of the relay's branches has one
         // batch at a time.
         context.announce_departure();
+        let now = Instant::now();
+        if !turn.waited {
+            context
+                .runtime
+                .count_free_relay_send(context.domain, context.relay, unit, now);
+        }
         let timing = dispatcher.registry.timing();
-        let deadline = dispatcher.delivery_deadline(timing);
+        let deadline = RemoteDispatcher::delivery_deadline_from(now, timing);
         let whole = !in_parts
             && dispatcher
                 .delivers_whole(
@@ -694,6 +737,7 @@ impl RemoteDispatcher {
             && !channel.slot.cancellation().is_cancelled()
         {
             if RemoteDispatchError::receiver_left(&error) {
+                let _waiting = context.begin_to_wait();
                 match self
                     .wait_for_departed_owner(
                         owner_node,
@@ -721,6 +765,7 @@ impl RemoteDispatcher {
                     }
                 }
             } else if let RemoteDispatchError::OwnedElsewhere { .. } = error.current_context() {
+                let _waiting = context.begin_to_wait();
                 let later_route = context.runtime.later_owner_route(unit, followed);
                 let standstill = self.stand_still(later_route, channel, deadline);
                 let outcome = nervix_primitives::select! {

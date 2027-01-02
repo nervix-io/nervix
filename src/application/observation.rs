@@ -83,6 +83,7 @@ use super::{
         ordered_placement_corridor, placement_claim_owner, placement_groups_claimed_by_rule,
         placement_rule_coverage_status, placement_rule_endpoint_nodes,
         placement_rule_runtime_nodes, placement_rule_scope, runtime_ingestor_describe_to_envelope,
+        with_relay_waits,
     },
     memory_report::DomainMemoryText,
     model_mutation::{command_described, command_error, command_failure, command_ok},
@@ -98,6 +99,7 @@ use crate::{registry::RegistryView, runtime::RelayPartitioning, runtime_schema};
 mod emitter_instances;
 mod ingestor_units;
 mod relay_units;
+mod relay_waits;
 mod wasm_state;
 
 /// A model as `DESCRIBE` reads it: the configuration it was created with, and the schedule entry
@@ -381,16 +383,23 @@ impl SessionServiceImpl {
             .scheduled_model_node(domain, ModelKind::Relay, &relay.name)
             .await;
         let scheduled = scheduled.as_ref();
-        let metrics = match self
-            .describe_metrics_for_scheduled_node(domain, ModelKind::Relay, &relay.name, scheduled)
-            .await
-        {
+        let (metrics, waits) = futures_util::future::join(
+            self.describe_metrics_for_scheduled_node(
+                domain,
+                ModelKind::Relay,
+                &relay.name,
+                scheduled,
+            ),
+            self.describe_relay_waits(domain, &relay.name),
+        )
+        .await;
+        let metrics = match metrics {
             Ok(metrics) => metrics,
             Err(message) => return command_error(format!("{message:#}")),
         };
         command_ok(append_metrics_lines(
             format_relay_describe_output(&relay, &parametrization, scheduled),
-            metrics,
+            with_relay_waits(metrics, waits),
         ))
     }
 

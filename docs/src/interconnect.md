@@ -777,7 +777,9 @@ domain it names, and the answer that adds to that reading what the domain holds 
 and what each of its graph nodes holds, with its limits and the buffers of its connector
 ([Domain Memory Observation](#domain-memory-observation)), the `count_branches` request with the domain it
 names, and the answer with the branches of each partition the asked node owns and the epoch it owns
-them in ([Live Branch Counts](#live-branch-counts)), and the
+them in ([Live Branch Counts](#live-branch-counts)), the `describe_relay_waits` request with the
+domain and the relay it names, and the answer with the waiting senders and the latest waits of each
+unit of the relay ([Waiting Senders Of A Relay](#waiting-senders-of-a-relay)), and the
 `client_endpoints_awaited` request with the client endpoints it names and the answer that names
 those executing ([Awaited Client Endpoints](#awaited-client-endpoints)). It covers the
 `materialized_units_awaited` request with the materialized relay units it names, what the asking
@@ -3687,11 +3689,12 @@ before accepting state, then synchronize only the new placement. A reset does no
 through an unbounded cluster sweep; generation-addressed reads make them unreachable immediately,
 and the existing bounded state-store retention removes them locally.
 
-The leader forwards coordinated reset requests with a typed reason, so a guest request, operator
-request, transaction effect, and rejected-snapshot recovery keep their provenance across nodes.
-[WASM State Page Operation](#wasm-state-page-operation) lists a unit's lifetimes and copies branch by
-branch, and [WASM Processor Description Operation](#wasm-processor-description-operation) counts
-them. Neither makes a save, has one offered or written, or takes ownership.
+The leader forwards coordinated reset requests with a typed reason, so a guest request and
+rejected-snapshot recovery keep their provenance across nodes.
+[WASM State Page Operation](#wasm-state-page-operation) serves
+`SHOW WASM PROCESSOR ... STATE <table>` across units, and [WASM Processor Description
+Operation](#wasm-processor-description-operation) counts them. Neither makes a save, has one
+offered or written, or takes ownership.
 
 A replica acknowledges a checkpoint of what a processor keeps for its branches, of the branch
 lifecycle that names the branches, of a relay's materialized rows and of a graph node's metric
@@ -5190,6 +5193,27 @@ does, and never waits for work of a branch. The request has no timer of its own:
 peer's answer, or when the transport's liveness gives up on the peer. The `branch-counts-wire` Bolero
 target checks the request and every answer through the production typed-request codec.
 
+## Waiting Senders Of A Relay
+
+`DESCRIBE RELAY` shows how the relay's senders wait ([Waiting
+Senders](metrics-and-observability.md#waiting-senders)). A sender waits on the node that owns the
+relay or on a node that sends to it, and the schedule does not name the nodes that send. The node that
+answers the command therefore reads its own senders and sends every other live node a
+`describe_relay_waits` request at the same time, in the Commands class.
+
+The asked node answers with each unit of the relay that it owns, or that it had a sender for in the last
+fifteen minutes: how many senders wait there now, and the 50th, 90th and 99th percentile of how long its
+sends waited in the last minute and in the last fifteen. A window without a send has no percentiles. An
+answer names no branch key.
+
+The command shows one line for each node and unit. It adds nothing up, because percentiles of several
+nodes cannot be combined into one. A node that gives no answer has a line with the reason instead.
+
+The figures are read when they are asked for. Gossip never carries them and no node publishes them on a
+timer. The request has no timer of its own: it ends with the peer's answer, or when the transport's
+liveness gives up on the peer. The `relay-waits-wire` Bolero target checks the request and every answer
+through the production typed-request codec.
+
 ## Cluster Parameter Observations
 
 The existing authenticated gossip exchange publishes a coherent `cluster_parameters` value: the
@@ -5205,7 +5229,7 @@ partition over the real transport, without claiming whole-node Raft or Fjall cra
 
 ## State Table Page Operation
 
-[State Inspection](./state-inspection.md) describes the read this operation serves: the order of its
+[State Tables](./state-inspection.md) describes the read this operation serves: the order of its
 rows, the coordinator that asks one unit after another, the reply it assembles and its refusals.
 
 `read_state_table_page` is a process-targeted Bulk stream request on the `transfer` subquota. It asks

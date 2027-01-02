@@ -5086,6 +5086,16 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The branch-state workloads publish and clear each owner's current unit during a quiesced cut. The timeout workloads read the coordinator's last checkpoint report after a held cut expires. No other lock is taken while updating or reading this map. Interconnect response frames and processor supervisor waits use async channels and are outside Deloxide."
+path = "src/application/backup/cut_progress.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "scenario.backup-cut-diagnostics",
+  "stress.branch-state-resume",
+  "stress.backup-cut-diagnostics",
+]
+
+[[owner]]
 path = "src/application/backup/interconnect.rs"
 workloads = [
   "scenario.wasm-kafka-restore",
@@ -5459,6 +5469,18 @@ workloads = [
   "scenario.diagnostic-server-processes",
   "stress.diagnostic-nodes",
   "stress.diagnostic-server-processes",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads send through relays for longer than one ten-second step and make senders wait, which is when a relay unit's tracked lock on its recent waits is taken; a description and the periodic graph snapshot take it as well. It is a leaf lock: nothing else is acquired and nothing waits while it is held. The Shuttle checks in src/runtime/relay_boundary_waits_shuttle_tests.rs cover the counts beside it."
+path = "src/metrics/relay_waits.rs"
+workloads = [
+  "scenario.diagnostic-nodes",
+  "stress.diagnostic-nodes",
+  "scenario.forced-failover-delivery",
+  "stress.forced-failover-delivery",
+  "scenario.relay-partition-failover",
+  "stress.relay-partition-failover",
 ]
 
 [[owner]]

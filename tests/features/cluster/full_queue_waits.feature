@@ -195,7 +195,8 @@ Feature: Work no caller waits on waits for the capacity it needs
       """
       {"tenant":"alpha","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" branch "{ tenant = 'alpha' }" of WASM PROCESSOR "counting_guest" has published revision 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """

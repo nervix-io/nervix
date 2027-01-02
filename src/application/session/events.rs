@@ -469,7 +469,7 @@ impl SessionServiceImpl {
                 continue;
             }
             let relay = RelayName::from(&identifier);
-            node.statistics = runtime.dataflow_relay_buffer_statistics(domain, &relay);
+            node.statistics = runtime.dataflow_relay_statistics(domain, &relay);
             let mut listed = std::collections::BTreeSet::new();
             for branch in &node.branches {
                 listed.insert(branch.branch.clone());

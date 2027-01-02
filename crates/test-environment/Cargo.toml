@@ -22,6 +22,7 @@ googleapis-tonic-google-cloud-kms-v1 = { workspace = true }
 hickory-proto = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
+humantime = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 memchr = { workspace = true }
@@ -29,6 +30,7 @@ meticulous = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
+percent-encoding = { workspace = true }
 prost = { workspace = true }
 rcgen = { workspace = true }
 redis = { workspace = true }

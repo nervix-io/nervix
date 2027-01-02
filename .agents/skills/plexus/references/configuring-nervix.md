@@ -65,6 +65,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | MongoDB collection names and implicit creation on the first write, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
+| BigQuery sign-in as a Google service account or with a token file, what each node and the account need at Google, endpoints, value types and list columns, request size limits, lost answers, and which codes reject a row, show the emitter as misconfigured or retry | `Emitters` → `BigQuery`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | Snowflake names and their case, grants, access tokens and their rotation, the check of the table and its columns, value types and native arrays, request size and list limits, lost answers and request IDs, and which codes reject a row, show the emitter as misconfigured or retry | `Emitters` → `Snowflake`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
 | Domain `PROMETHEUS ENDPOINT` scraping, `PROMETHEUS EXPOSITION EMITTER` (`COUNTER`, `GAUGE`, `HISTOGRAM BUCKETS`), `MAX SERIES`, unquoted `VALUES { value = ... }`, `LABELS`, failover counter resets and `DESCRIBE EMITTER` `exposition_series` | `Metrics And Observability` → `Domain Prometheus Endpoints`, `Emitters` → `Prometheus`, then `Connector Capabilities` → `PROMETHEUS EXPOSITION` |
@@ -87,7 +88,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Writing Rust WASM guests with the SDK | `Rust WASM Guest SDK` |
 
 For the memory stateful steps keep, use the private and shared resident counts in
-[State Inspection](../../../../docs/src/state-inspection.md#resident-memory). For a node-wide
+[State Tables](../../../../docs/src/state-inspection.md#resident-memory). For a node-wide
 reading, use the `state` holder in `DESCRIBE CLUSTER` or `SHOW NODES`. A row slice can keep a
 whole input allocation alive. Each step reports the backing it retains and the physical node
 total counts each allocation once.
@@ -98,7 +99,7 @@ directly. It is an architecture chapter and is outside the curated Plexus index.
 
 For how a `SHOW ... STATE` read is answered (the order of its rows, seeks, owner routing,
 continuations, refusals, bounds and sensitivity) and how a `DELETE ... STATE` or
-`UPDATE ... STATE` runs, read [State Inspection](https://docs.nervix.io/state-inspection.html)
+`UPDATE ... STATE` runs, read [State Tables](https://docs.nervix.io/state-inspection.html)
 directly. It is an architecture chapter and is outside the curated Plexus index.
 
 For native application graphs, endpoint ownership, Arrow/credit limits, ACK boundaries, ALTER,

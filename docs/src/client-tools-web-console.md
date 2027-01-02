@@ -641,6 +641,12 @@ their own between the processing columns, drawn as labelled capsules with a bar 
 and the p50/p90/p99 depths on hover, so a relay reads as the port its producers converge on and its
 consumers fan out from. A pipeline with no parametrization or fan-out is drawn as a single straight line.
 
+While senders wait for a place in a relay, its capsule shows their number in a badge. Hovering over
+the capsule tells how many wait now and how long the latest sends waited, as p50, p90 and p99. The
+console shows what the leader itself knows, so a sender that waits on another node is missing from
+these figures. `DESCRIBE RELAY` asks every node; see [Waiting
+Senders](metrics-and-observability.md#waiting-senders).
+
 Edges run horizontally and vertically with rounded corners, through gutters kept clear of the
 items, so no edge ever passes under a node, a capsule, or a label. Each edge leaves and arrives at
 its own attachment point, so a node with several outputs fans out visibly rather than from one
@@ -1026,7 +1032,8 @@ The top bar's **Users** button opens the cluster-level **Users** panel inline ab
 you can manage cluster logins before selecting a domain while keeping both the selected domain and
 the Plexus command editor available. The panel uses only the Plexus user commands and their typed
 results — it introduces no separate administration API or authorization service — so every change
-appears identically in `nervix-cli` and in other connected console sessions.
+appears identically in `nervix-cli` and in other connected console sessions. See
+[Cluster Users](./cluster-users.md) and [Cluster User Management](./cluster-user-management.md).
 
 ### Directory, Identity, And Inspection
 

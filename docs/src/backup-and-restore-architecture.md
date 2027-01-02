@@ -419,16 +419,25 @@ The hold begins with a node's own capture and not with the pause, because a drai
 key that is moving. The former partition of an inherited key refuses the key's older records from
 its release until the key's new partition has it, and the drain waits for such a record.
 
-A partition's capture waits until the partition has finished what it is doing at that moment:
-reading the other partitions' lists of keys, or taking one key over. During the hold neither a
-partition nor a unit of a materialized relay begins to take over a key that no record needs. So the
-pause does not wait for the keys that still have to move.
+A paused backup copies a parametrizer's registry under the partition owner's lock. Looking up a
+former partition's keys and asking it to release a key happen outside that lock. A claim that
+installs a lifetime locally can finish that step before the registry is copied. During the hold
+neither a partition nor a materialized relay unit starts taking over a key that no record needs.
+When a processor has all the state a backup needs already published, its unit reads the installed
+branch lifecycles beside the commands that open or move those branches. A junction, for example,
+has no branch state to publish for the cut, so it can return its branch list while a move waits.
+Each server reports the lifecycle checkpoint it is waiting for, so a timed-out backup can name
+the partition or processor unit that did not answer.
 
-An archive can hold a key in both units for this reason. A restore keeps the copy in the key's own
-unit, as [State Installation](#state-installation) describes. [Data-Plane
+Two owners can stage the same key's state. After the domain resumes, the coordinator compares
+the staged sections and writes only the authoritative copy of each piece of state into the
+archive. A direct key keeps the copy in its current unit when available. For inherited keys the
+archive keeps the newest admitted origin. A key with one staged copy keeps it, including when
+only its former unit captured it. The archive records the unit that supplied each retained copy
+so [State Installation](#state-installation) can place it in the restored layout. [Data-Plane
 Concurrency](./data-plane-concurrency.md#partition-transitions-and-key-claims) owns the steps of a
-claim. A cut `WITHOUT PAUSE` has no such hold, and [Guarantees And Limits](#guarantees-and-limits) says
-what it can miss.
+claim. A cut `WITHOUT PAUSE` has no such hold, and [Guarantees And Limits](#guarantees-and-limits)
+says what it can miss.
 
 ## Capture On The Owners
 
@@ -969,11 +978,11 @@ restored layout and stages every piece of the key's state for its authoritative 
 - each unit of a materialized relay holds the archived rows of the keys it owns, regrouped from
   every archived unit into the unit's own checkpoint.
 
-A backup cut [while the branch's keys moved between units](#keys-that-move-during-the-cut) can hold a
-claimed key twice: in the unit the count current at the cut places it in, where its claim installed
-it, and in the unit that released it and had not forgotten it yet. The restore keeps the copy in the
-key's own unit, since the released copy stopped changing when it was released; a lifecycle entry
-archived in neither keeps the one last active. A direct parametrizer begins its first partition
+A paused backup [while keys move between units](#keys-that-move-during-the-cut) writes one copy of
+each piece of a claimed key's state. Restore also accepts earlier backups that kept a copy both
+where the claim installed it and where the former unit released it. The copy in the key's own
+unit wins because the released copy stopped changing when it was released. Among equal-ranking
+lifecycle entries the last active wins. A direct parametrizer begins its first partition
 epoch with every key in its partition. An inherited parametrizer's `partitions.rkyv` restores the
 captured external observations, partition epochs, holding units and installed intake counts before
 discovery. Copy selection retains the newest admitted origin; equal-authority ambiguity is refused.

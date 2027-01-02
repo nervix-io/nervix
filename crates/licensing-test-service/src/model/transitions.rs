@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, TimeDelta, Utc};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_licensing_protocol::{
-    conditions::OperatingConditions,
-    documents::{Decision, Transition},
+    conditions::{Capability, OperatingConditions},
+    documents::{AffectedConditions, Decision, DecisionStatus, Transition},
     impact::TransitionPolicy,
     problems::ProblemKind,
 };
@@ -86,6 +86,20 @@ pub(super) fn acknowledge(
             .ok_or(ProblemKind::BindingMismatch)?;
         accepted.insert(acknowledged.transition_id, acknowledged);
     }
+    if decision.status == DecisionStatus::Active {
+        for transition in accepted.values_mut() {
+            if let AffectedConditions::Capabilities(capabilities) = &mut transition.affected {
+                capabilities.retain(|affected| {
+                    !matches!(
+                        decision.conditions.usage.capability(&affected.condition),
+                        Ok(Capability::Enabled)
+                    )
+                });
+            }
+        }
+        accepted.retain(|_, transition| !transition.affected.is_empty());
+    }
+    accepted.retain(|_, transition| transition.deadline > decision.issued_at);
     decision.transitions = accepted.into_values().collect();
     Ok(())
 }

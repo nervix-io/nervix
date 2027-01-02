@@ -220,15 +220,7 @@ fn ClientConfigEditor(signals: CreateSignals) -> impl IntoView {
                                 disabled=pending
                                 on:input=move |event| {
                                     let value = event_target_value(&event);
-                                    signals.client.update(|draft| {
-                                        let declared = draft.config_schema().and_then(|schema| schema.key(&value));
-                                        if let Some(entry) = draft.config.get_mut(index) {
-                                            if let Some(declared) = declared {
-                                                entry.block = declared.block;
-                                            }
-                                            entry.key = value;
-                                        }
-                                    });
+                                    signals.client.update(|draft| draft.set_config_key(index, value));
                                     signals.edit();
                                 } />
                         </label>

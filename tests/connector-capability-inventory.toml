@@ -2948,6 +2948,7 @@ capability = "STALLED PEER connect_timeout_ms"
 entity = "BIGQUERY TABLE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/bigquery_emission.feature", scenario = "A BigQuery emitter whose peer never completes TLS connect is reported within connect_timeout_ms" },
+  { feature = "tests/features/runtime/bigquery_workload_identity.feature", scenario = "A reading waits out every answer of Google's IAM service that holds no usable token" },
 ]
 
 [[capability]]
@@ -2955,6 +2956,8 @@ capability = "STALLED PEER timeout_ms"
 entity = "BIGQUERY TABLE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/bigquery_emission.feature", scenario = "A BigQuery emitter whose peer stops answering an append is reported within timeout_ms" },
+  { feature = "tests/features/runtime/bigquery_workload_identity.feature", scenario = "A reading waits out every answer of Google's metadata server that holds no usable token" },
+  { feature = "tests/features/runtime/bigquery_workload_identity.feature", scenario = "A reading waits out every answer of Google's IAM service that holds no usable token" },
 ]
 
 [[capability]]

@@ -81,6 +81,7 @@ fn statement_kind(kind: &str) -> &'static str {
         "correlator" => "CORRELATOR",
         "deduplicator" => "DEDUPLICATOR",
         "window" => "WINDOW PROCESSOR",
+        "wasm_processor" => "WASM PROCESSOR",
         other => panic!("the scenario names an inspected processor kind, got {other:?}"),
     }
 }

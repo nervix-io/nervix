@@ -2411,9 +2411,14 @@ pub(super) fn input_value(batch: &RelayRecordBatch) -> i64 {
 }
 
 pub(super) fn emitter_context() -> EmitterConnectorContext {
+    emitter_context_on(&Runtime::default(), "output")
+}
+
+/// The context of `emitter` on the node of `runtime`, which several emitters of a test can share.
+pub(super) fn emitter_context_on(runtime: &Runtime, emitter: &str) -> EmitterConnectorContext {
     let domain = DomainName::parse("emitter_tests").expect("valid domain");
-    let runtime = Runtime::default();
-    let emitter = EmitterName::parse("output").assured("fixture emitter name is valid");
+    let runtime = runtime.clone();
+    let emitter = EmitterName::parse(emitter).assured("fixture emitter name is valid");
     let key = DomainNodeUnitRef::single(DomainNodeRef::node_in(
         domain.clone(),
         ModelKind::Emitter,

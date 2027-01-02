@@ -44,8 +44,8 @@ use super::{
         finish_release,
     },
     processor_unit_steps::{
-        StepDone, StepReach, UnitSteps, begin_owner_removals, finish_branch_stops,
-        finish_checkpoint, start_checkpoint,
+        StepDone, StepReach, UnitSteps, begin_owner_removals, checkpointed_lifecycle,
+        finish_branch_stops, finish_checkpoint, start_checkpoint,
     },
     processor_wasm_state_reset::{
         AfterPreparation, CommitStart, PreparationAsked, ProcessorWasmStateResetContext,
@@ -575,6 +575,11 @@ pub(in crate::runtime) type BranchSavesResponse =
 /// A read of a processor unit, answered from the unit's own state at once, beside whatever its
 /// lifecycle commands and its data work wait for.
 pub(super) enum ProcessorUnitRead {
+    /// Copies the branch list for a paused cut that needs no live checkpoint from these branches.
+    /// The unit can read its installed lifetimes even while an opening or move waits.
+    BackupLifecycle {
+        response: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
+    },
     /// Names the task of every branch the unit runs, without waiting for any of them.
     ListStateBranches {
         response:

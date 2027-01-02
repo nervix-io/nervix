@@ -3727,7 +3727,7 @@ outcome adds a client notice or a second success result.
 ### State Inspection
 
 A state read projects every failure to one of the fixed refusal reasons of
-[State Inspection](./state-inspection.md#refusals) where the response is constructed: the
+[State Tables](./state-inspection.md#refusals) where the response is constructed: the
 coordinator or owner logs the complete report at `debug` beside the reason it chose, and the
 command fails with that reason in its typed envelope, rendered in the requested format. A refusal
 names no branch field value. Materialized-state inspection refuses a missing scheduled payload
@@ -5235,8 +5235,8 @@ administrator. A removed capability's notice, such as one for `storage.encryptio
 its existing uses stay permitted until the deadline, that the capability is disabled from then on,
 and that remediation means restoring the plan or contacting the organization administrator. A
 transition that removes several capabilities at once, such as two of `storage.encryption`'s
-external key providers, gives one notice for each of them, all with the same transition identity
-and deadline. Licensing does not remove existing work at the deadline. The current catalog declares no cluster
+external key providers or `audit.log` and `audit.log.streaming` together, gives one notice for each
+of them, all with the same transition identity and deadline. Licensing does not remove existing work at the deadline. The current catalog declares no cluster
 quota, so no quota transition starts until a capability's own limit brings one.
 
 An unacknowledged grant also ends at its original signed offline deadline, even if a later refresh renews the

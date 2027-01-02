@@ -1119,7 +1119,7 @@ digit of a decimal, and bytes. Go on with `AFTER` until a reply has no continuat
 few rows, or none, and still carry it.
 `state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident
 memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembered-keys) and
-[State Inspection](state-inspection.md).
+[State Tables](state-inspection.md).
 
 `SHOW WASM PROCESSOR guest STATE <table> [WHERE ...] [LIMIT 10];` returns the same flat
 `StateTablePage` through `StateInspectionResult::Table` — for the built-in `header` table as well

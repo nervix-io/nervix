@@ -38,7 +38,8 @@ use crate::{client_deadline::ConfiguredDeadline, tls::RustlsClientConfigProvider
 /// The HTTP/2 receive windows of an HTTP client: how many bytes of one response, and of all the
 /// responses on one connection, the server may send before the client reads them. The client's
 /// `http2_stream_window_bytes` and `http2_connection_window_bytes` set them, or the defaults their
-/// declarations give, so they are always written into the driver explicitly.
+/// declarations give, or its connector fixes them where the client declares neither key, so they
+/// are always written into the driver explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Http2Windows {
     pub stream: u32,
@@ -110,6 +111,8 @@ pub struct HttpClientConfig<'a> {
     dns: &'a DnsResolver,
     policy: &'a nervix_tls::OutwardTlsPolicy,
     connect_deadline: Option<ConfiguredDeadline>,
+    /// The windows the connector fixes for a client whose schema declares no key for them.
+    fixed_windows: Option<Http2Windows>,
 }
 
 /// The one proxy a client declares with its `proxy` key. Every request the client sends travels
@@ -200,6 +203,7 @@ impl<'a> HttpClientConfig<'a> {
             dns,
             policy,
             connect_deadline: None,
+            fixed_windows: None,
         }
     }
 
@@ -212,6 +216,13 @@ impl<'a> HttpClientConfig<'a> {
     /// Bounds DNS, connection establishment and TLS negotiation as one wait.
     pub fn with_connect_deadline(mut self, deadline: ConfiguredDeadline) -> Self {
         self.connect_deadline = Some(deadline);
+        self
+    }
+
+    /// Gives the client the HTTP/2 windows its connector fixes, for a client whose schema declares
+    /// no key for them.
+    pub fn with_http2_windows(mut self, windows: Http2Windows) -> Self {
+        self.fixed_windows = Some(windows);
         self
     }
 
@@ -271,6 +282,20 @@ impl<'a> HttpClientConfig<'a> {
         Ok(Some(proxy))
     }
 
+    /// The client's HTTP/2 windows: its own keys where its schema declares them, and otherwise the
+    /// ones its connector fixes, where it fixes any.
+    fn http2_windows(&self) -> Result<Option<Http2Windows>, Report<HttpClientConfigError>> {
+        if self
+            .reader
+            .declared_shared_key(&ClientConfigKey::HTTP2_STREAM_WINDOW)
+            .is_none()
+        {
+            return Ok(self.fixed_windows);
+        }
+        let windows = Http2Windows::read(self.reader, self.label)?;
+        Ok(Some(windows))
+    }
+
     fn builder(
         &self,
         deadline: RequestDeadline,
@@ -281,12 +306,7 @@ impl<'a> HttpClientConfig<'a> {
         let mut builder = HttpClient::builder()
             .dns_resolver(self.dns.clone())
             .retry(reqwest::retry::never());
-        if self
-            .reader
-            .declared_shared_key(&ClientConfigKey::HTTP2_STREAM_WINDOW)
-            .is_some()
-        {
-            let windows = Http2Windows::read(self.reader, self.label)?;
+        if let Some(windows) = self.http2_windows()? {
             builder = builder
                 .http2_initial_stream_window_size(windows.stream)
                 .http2_initial_connection_window_size(windows.connection);
@@ -714,6 +734,126 @@ mod tests {
             "the refused request is its caller's to send again: {described}"
         );
         assert_eq!(streams, 1, "the client sends a refused request once");
+        Ok(())
+    }
+
+    /// What a client lets the endpoint send before it reads any of it: on its first stream, and on
+    /// a second one while the first has taken that much.
+    #[derive(Debug, PartialEq, Eq)]
+    struct OpenedWindows {
+        first_stream: usize,
+        second_stream: usize,
+    }
+
+    /// Serves one HTTPS connection over HTTP/2 and reports how many bytes the client's windows
+    /// admit on its first two streams.
+    async fn measure_windows(
+        listener: TcpListener,
+        tls: StdArc<rustls::ServerConfig>,
+    ) -> OpenedWindows {
+        let (stream, _) = listener.accept().await.assured("the client connects");
+        let stream = tokio_rustls::TlsAcceptor::from(tls)
+            .accept(stream)
+            .await
+            .assured("the client completes TLS");
+        let mut connection = h2::server::handshake(stream)
+            .await
+            .assured("the client speaks HTTP/2");
+        let mut bodies = Vec::new();
+        while let Some(accepted) = connection.accept().await {
+            nervix_primitives::task::consume_budget().await;
+            let (_request, mut respond) = accepted.assured("the client sends its requests");
+            let mut body = respond
+                .send_response(http::Response::new(()), false)
+                .assured("the client waits for its answer");
+            body.reserve_capacity(1024 * 1024);
+            bodies.push(body);
+            if let [first, second] = bodies.as_mut_slice() {
+                let windows = OpenedWindows {
+                    first_stream: first.capacity(),
+                    second_stream: second.capacity(),
+                };
+                for body in [first, second] {
+                    body.send_data(bytes::Bytes::new(), true)
+                        .assured("an empty end needs no window");
+                }
+                while connection.accept().await.is_some() {
+                    nervix_primitives::task::consume_budget().await;
+                }
+                return windows;
+            }
+        }
+        panic!("the client sends two requests")
+    }
+
+    /// A client opens the windows its connector fixes where its schema declares no key for them,
+    /// and its own where it does.
+    #[nervix_primitives::test]
+    async fn a_client_without_window_keys_opens_the_windows_its_connector_fixes()
+    -> Result<(), Report<DnsConfigurationError>> {
+        const WITHOUT_WINDOW_KEYS: ClientConfigSchema = ClientConfigSchema::new(
+            &[ClientConfigKey::TIMEOUT, ClientConfigKey::TLS_CA],
+            &[],
+            &[],
+        );
+        let dns = DnsResolver::load(
+            DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await?;
+        let fixed = Http2Windows {
+            stream: 100_000,
+            connection: 150_000,
+        };
+        let written = [
+            entry("http2_stream_window_bytes", "70000"),
+            entry("http2_connection_window_bytes", "120000"),
+        ];
+        for (schema, windows, expected) in [
+            (
+                WITHOUT_WINDOW_KEYS,
+                [].as_slice(),
+                OpenedWindows {
+                    first_stream: 100_000,
+                    second_stream: 50_000,
+                },
+            ),
+            (
+                TEST_HTTP_SCHEMA,
+                written.as_slice(),
+                OpenedWindows {
+                    first_stream: 70_000,
+                    second_stream: 50_000,
+                },
+            ),
+        ] {
+            let endpoint = Http2Endpoint::issue();
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .assured("a loopback listener binds");
+            let address = listener.local_addr().assured("the listener has an address");
+            let server =
+                nervix_primitives::task::spawn(measure_windows(listener, endpoint.tls.clone()));
+            let mut entries = vec![
+                entry("timeout_ms", "5000"),
+                entry("tls_ca_file", &endpoint.ca.to_string_lossy()),
+            ];
+            entries.extend_from_slice(windows);
+            let reader = ClientConfigReader::new(ConnectorKind::Http, schema, &entries);
+            let client = HttpClientConfig::new(reader, "HTTP", &dns, &Default::default())
+                .with_http2_windows(fixed)
+                .build()
+                .assured("a client that trusts the endpoint's authority builds");
+
+            let url = format!("https://{address}/events");
+            let first = client.get(&url).send().await.expect("the first answer");
+            let second = client.get(&url).send().await.expect("the second answer");
+            drop((first, second, client));
+            let opened = server
+                .await
+                .assured("the endpoint served its one connection");
+            assert_eq!(opened, expected);
+        }
         Ok(())
     }
 

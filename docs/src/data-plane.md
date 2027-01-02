@@ -193,7 +193,7 @@ the task replaces whole when a newer record arrives. So a page shows each branch
 turn comes. It takes no assignment barrier, captures no unit whole and copies none of the rows it
 only passes. The number that tells one constructed state from the next belongs to the Runtime and is
 assigned once, when the state is built, without per-record work or an ambient atomic. [State
-Inspection](state-inspection.md#the-order-of-a-read) owns the order, the positions and the
+Tables](state-inspection.md#the-order-of-a-read) owns the order, the positions and the
 continuations.
 
 A page counts the rows before it gathers their columns and ends at its own scratch limit

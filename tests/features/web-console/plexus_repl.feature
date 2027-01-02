@@ -2590,6 +2590,83 @@ Feature: Web console Plexus REPL
       p99>=0
       """
 
+  # acme's reader is stuck, so its source waits at the relay both keys share, while globex's records
+  # go on. The relay's card says how many senders wait, next to waiting times that look healthy.
+  @relay_wait_statistics
+  Scenario: Web console shows the senders that wait for a relay and how long they waited
+    Given HTTP receiver "acme" is running
+    And HTTP receiver "acme" answers unscripted requests with "hold response until released"
+    And HTTP receiver "globex" is running
+    And HTTP receiver "globex" answers unscripted requests with "respond 200"
+    And a 1 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE WIRE JSON SCHEMA incoming_wire MODE STRICT (id string, amount integer, tenant string);
+      CREATE WIRE JSON CODEC incoming_codec FROM WIRE SCHEMA incoming_wire TO SCHEMA incoming;
+      CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY by_tenant;
+      CREATE RELAY acme_orders SCHEMA incoming PARAMETRIZED BY by_tenant;
+      CREATE RELAY globex_orders SCHEMA incoming PARAMETRIZED BY by_tenant;
+      CREATE CLIENT PRODUCER INGESTOR acme_in FROM SCHEMA incoming
+        MODE ACK PARALLEL MAX 64 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE CLIENT PRODUCER INGESTOR globex_in FROM SCHEMA incoming
+        MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE JUNCTION split FROM orders PARAMETRIZED BY by_tenant
+        TO acme_orders INHERIT ALL WHERE input.tenant = 'acme' FLUSH IMMEDIATE
+        TO globex_orders INHERIT ALL WHERE input.tenant = 'globex' FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT acme_api CONFIG { endpoint = '{{http_receiver.acme}}', timeout_ms = 600000 };
+      CREATE HTTP CLIENT globex_api CONFIG { endpoint = '{{http_receiver.globex}}', timeout_ms = 600000 };
+      CREATE HTTP REQUEST EMITTER acme_out FROM acme_orders ATTACHED
+        TO acme_api METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING incoming_codec INHERIT ALL FLUSH IMMEDIATE;
+      CREATE HTTP REQUEST EMITTER globex_out FROM globex_orders ATTACHED
+        TO globex_api METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING incoming_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And the active domain is "{{domain}}"
+    And client "app" is connected to node "node-1"
+    When client "app" opens producer "acme" on ingestor "acme_in" expecting fields "id STRING, amount I64, tenant STRING" with a window of 32 batches and "1MiB"
+    And client "app" opens producer "globex" on ingestor "globex_in" expecting fields "id STRING, amount I64, tenant STRING"
+    And producer "acme" submits 32 batches of tenant "acme" with 16-byte ids at once as "acme"
+    And producer "globex" submits 12 batches of tenant "globex" with 16-byte ids as "globex"
+    Then every batch of "globex" completes
+    And HTTP receiver "acme" eventually receives no further request for "2s"
+    When the web console is opened on the leader node
+    Then graph relay item "orders" has sender wait statistics
+      """
+      waiting_senders=1
+      p50=0
+      """
+    And selector ".relay-hit[data-label='orders'] .relay-waiting" contains "1"
+    And graph relay item "globex_orders" has sender wait statistics
+      """
+      waiting_senders=0
+      p99=0
+      """
+    When HTTP receiver "acme" releases its held responses with "respond 200"
+    Then every batch of "acme" completes
+    And graph relay item "orders" has sender wait statistics
+      """
+      waiting_senders=0
+      """
+    And graph relay item "acme_orders" has sender wait statistics
+      """
+      waiting_senders=0
+      p99>=1
+      """
+
   Scenario: Web console relayouts existing graph items after incremental snapshots
     Given a 3 node nervix cluster is started
     When the web console is opened on the leader node

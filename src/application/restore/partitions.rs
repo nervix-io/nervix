@@ -124,13 +124,13 @@ pub(super) struct RestoredKeyHolder {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct RestoredHolderRank {
+pub(in crate::application) struct RestoredHolderRank {
     direct_owner: bool,
     origin_epoch: Option<nervix_models::PartitionEpochNumber>,
     own_unit: bool,
 }
 
-pub(super) fn holder_rank(
+pub(in crate::application) fn holder_rank(
     node: PlacedNode<'_>,
     unit: Unit,
     key: &BranchKeyFingerprint,

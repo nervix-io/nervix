@@ -86,8 +86,9 @@ base features such as joining a node, creating a domain, taking a backup or rest
 `licensing.dummy` is an observation that exercises verified licensing. The catalog also defines
 `storage.encryption`, its four independent external key provider add-ons
 (`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
-`storage.encryption.azure_key_vault`) and their capability removal behavior. The capability owner
-is responsible for enforcing the policy verdict wherever it adds a licensed use.
+`storage.encryption.azure_key_vault`), `audit.log` and `audit.log.streaming`, and their capability
+removal behavior. The capability owner is responsible for enforcing the policy verdict wherever it
+adds a licensed use.
 
 A use of storage encryption reads one combined verdict, `LicensingPolicy::storage_encryption`,
 from one published cut rather than combining separate capability reads that could come from two
@@ -109,6 +110,18 @@ scope's own declared choice, never a fallback. An update still needs access to a
 it reads. A provider outage, throttle, denial, invalid material, expired credential or failed
 integrity check never selects plaintext, unrelated scopes keep operating, and no renewal rewrites
 stored data.
+
+A use of audit logging reads one combined verdict, `LicensingPolicy::audit_log` (and
+`PolicyHandle::audit_log`), from one published cut rather than combining separate capability reads
+that could come from two cuts. `AuditLogUse::Collection` covers collecting audit events and
+directly reading retained audit history and requires `audit.log` alone; `AuditLogUse::Streaming`
+covers external delivery and requires both `audit.log` and `audit.log.streaming` at once. An
+`audit.log.streaming` grant listed on its own authorizes no export even while `DESCRIBE LICENSE`
+reports that listed grant as `enabled`. When either required capability is disabled, the effective
+verdict is disabled; when one or both are permitted only under removal grace, the effective verdict
+ends at the earliest effective deadline; committed grace, regrant, persistent offline freeze on
+new uses and firm ephemeral expiry reach it through the capability verdicts it combines. The
+verdict makes no licensing network call. No audit owner reads it yet.
 
 ### Refresh, Disconnection And Release
 
@@ -139,10 +152,10 @@ start and deadline travel with the record. An acknowledged transition keeps its 
 later refreshes or leadership changes. A signed service acknowledgement or administrator
 extension is the authority for moving a deadline later. The signed offline deadline bounds an
 unacknowledged grant. A decision that enables the capability again ends its grace. The current
-catalog has capability removal grace for `storage.encryption` and each of its four external key
-providers, and no capability usage quota to reduce. Capabilities one decision removes share one
-transition and deadline; another decision's removal starts a transition of its own, so each
-capability keeps the deadline its own removal set.
+catalog has capability removal grace for `storage.encryption`, each of its four external key
+providers, `audit.log` and `audit.log.streaming`, and no capability usage quota to reduce.
+Capabilities one decision removes share one transition and deadline; another decision's removal
+starts a transition of its own, so each capability keeps the deadline its own removal set.
 
 An ephemeral activation has a firm expiry from its activation binding. At that committed
 instant, the stop gate closes and all capabilities end, including grants under grace. The
@@ -172,7 +185,7 @@ until it can publish progress. Time spent waiting counts toward the same 60-seco
 
 `DESCRIBE LICENSE` presents `summary`, `capabilities` and `transitions` from one policy
 revision. Text and structured clients render the same typed facts. [State
-Inspection](state-inspection.md) owns the envelope and [Cluster
+Tables](state-inspection.md) owns the envelope and [Cluster
 Licensing](node-settings.md#cluster-licensing) owns the columns. The stop has a separate cause
 and enforced work report in `DESCRIBE DOMAIN`.
 

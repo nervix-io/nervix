@@ -961,11 +961,11 @@ restored from an archive keeps its own UUID and key.
 ## Cluster Licensing
 
 A cluster starts with the embedded free policy, which disables every capability: the catalog's
-`licensing.dummy`, `storage.encryption` and its four external key providers,
-`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
-`storage.encryption.azure_key_vault`, are disabled. Licensing never limits base features: it
-refuses no node join, domain creation or restore, so a cluster has only the limits it has without a
-license.
+`licensing.dummy`, `storage.encryption`, its four external key providers
+(`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
+`storage.encryption.azure_key_vault`), `audit.log` and `audit.log.streaming` are disabled.
+Licensing never limits base features: it refuses no node join, domain creation or restore, so a
+cluster has only the limits it has without a license.
 Free mode contacts no licensing service, including after restart. [Licensing](licensing.md)
 describes what a license adds and how to obtain one. [Licensing Architecture](licensing-architecture.md)
 explains how the cluster publishes policy, preserves authority through leader changes and
@@ -1219,7 +1219,11 @@ read by the provider that protected the state, a write by the provider selected 
 by the provider of the metadata secret, all from one published cut. The use is disabled when one of
 them is, permitted until the earliest grace deadline among them when one is permitted only under a
 grace, and enabled otherwise; a provider named twice counts once, and the node's local keys need no
-add-on. A follower marks the leader's incarnation- and tenure-bound connectivity observation as
+add-on. `audit.log` and `audit.log.streaming` likewise each have a row of their own, granted,
+removed and kept under a grace independently: `LicensingPolicy::audit_log` judges collection and
+direct administrative reads of retained history by `audit.log` alone, and external delivery by both
+`audit.log` and `audit.log.streaming` from one published cut, ending at the earliest effective
+grace deadline and authorizing no export from `audit.log.streaming` alone. A follower marks the leader's incarnation- and tenure-bound connectivity observation as
 reported. Connectivity distinguishes reachable service,
 transport outage and non-retryable service refusal, retaining each outage or refusal's start and
 typed cause. Connectivity grants nothing; a failed request renews no deadline.
@@ -1227,10 +1231,11 @@ A degraded inspection also reports its decision-verification rejection.
 The command carries the same observation in a typed cluster-license state-inspection envelope
 with one unit and shared Row sections, so applications need not parse display text.
 
-A signed decision that removes `storage.encryption` or one of its external key providers while the
-conditions in force enable it starts a committed grace period at receipt: the capability stays
-`permitted` until the start plus the signed `transition.capability_removal_grace`, and is disabled
-from that deadline on; a grace of zero disables it at once. Capabilities one decision removes
+A signed decision that removes `storage.encryption`, one of its external key providers, `audit.log`
+or `audit.log.streaming` while the conditions in force enable it starts a committed grace period at
+receipt: the capability stays `permitted` until the start plus the signed
+`transition.capability_removal_grace`, and is disabled from that deadline on; a grace of zero
+disables it at once. Capabilities one decision removes
 together share one transition and one deadline; a later decision that removes another capability
 starts a transition of its own and moves no running deadline. A decision that takes a capability
 away again while it is still under grace starts no second grace. Removing `licensing.dummy`, which nothing uses, takes effect at once. A signed
@@ -2533,6 +2538,7 @@ status; disabling ends the account's sessions on each server that applies the ch
 requires a fresh sign-in. `DELETE USER <name>` permanently removes the account, credential, and
 labels together and ends its active sessions; each account is identified internally by a monotonic
 immutable account identity so recreating a login name never inherits the former account's work.
+See [Cluster User Management](cluster-user-management.md) and [Cluster Users](cluster-users.md).
 Verification uses a persisted common work count that never falls below any cost the cluster has
 admitted, preserving equal work for enabled, disabled and unknown names across changes, restart and
 restore.

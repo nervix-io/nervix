@@ -2,13 +2,14 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Parsing validated BigQuery client entries into typed runtime settings, reading the
-//!   mounted `token_file` through the node's bounded executor into a zeroized buffer, and
-//!   network-free pre-commit validation of BigQuery client configuration and mounted files.
+//! - **Owns.** Parsing validated BigQuery client entries into typed runtime settings, which name
+//!   the one way the client signs in, the access token that is cleared from memory on drop, reading
+//!   the mounted `token_file` through the node's bounded executor, and network-free pre-commit
+//!   validation of BigQuery client configuration and mounted files.
 //! - **Depends on.** The connector contract's configuration reader, deadlines, TLS file parser and
 //!   bounded executor, driver-free BigQuery declarations, and `zeroize`.
-//! - **Must not know.** Network connections, BigQuery table schemas, protobuf encoding or graph
-//!   state.
+//! - **Must not know.** Network connections, how a service account's token is obtained, BigQuery
+//!   table schemas, protobuf encoding or graph state.
 
 #![cfg_attr(
     nervix_lint,
@@ -23,7 +24,6 @@ use std::{
     fs::File,
     io::Read as _,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use error_stack::{Report, ResultExt as _};
@@ -31,7 +31,9 @@ use nervix_connector::{
     ClientConfigError, ClientConfigReader, ClientConfigReaderExt as _, ConfiguredDeadline,
     EmitterOpenError, EmitterStartResult, OfflineClientConfigError, TlsFile, client_tls_paths,
 };
-use nervix_connector_bigquery_declarations::{self as bigquery_decl, BigQueryDeclarations};
+use nervix_connector_bigquery_declarations::{
+    self as bigquery_decl, BigQueryDeclarations, ServiceAccountEmail, SignInMethod,
+};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{ClientConfigEntry, ConnectorKind};
 use thiserror::Error;
@@ -51,7 +53,8 @@ const BIGQUERY: ConnectorKind = ConnectorKind::BigQuery;
 )]
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 
-/// A confidential OAuth access token read from a mounted file and cleared from memory on drop.
+/// A confidential OAuth access token, read from a mounted file or granted by Google, that is
+/// cleared from memory on drop.
 ///
 /// `Debug` never reveals the token text, and no `Display` or serialization exists.
 pub(crate) struct AccessToken {
@@ -59,6 +62,23 @@ pub(crate) struct AccessToken {
 }
 
 impl AccessToken {
+    /// The token Google granted as `value`, or nothing for text that no request can carry as one.
+    ///
+    /// The text becomes the token's own, so it is cleared from memory either way.
+    pub(crate) fn granted(value: String) -> Option<Self> {
+        let token = Self { value };
+        if Self::is_header_safe(&token.value) {
+            Some(token)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `text` is one visible word, which is all an `Authorization` header can carry.
+    pub(crate) fn is_header_safe(text: &str) -> bool {
+        !text.is_empty() && !text.bytes().any(|byte| byte <= 0x20 || byte >= 0x7f)
+    }
+
     /// Parses raw token file bytes into a validated header-safe bearer token.
     ///
     /// Trailing CR/LF line endings are stripped. Any remaining whitespace, control characters or
@@ -67,7 +87,7 @@ impl AccessToken {
         let result = (|| {
             let text = std::str::from_utf8(&raw).change_context(TokenReadError::Invalid)?;
             let trimmed = text.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() || trimmed.bytes().any(|byte| byte <= 0x20 || byte >= 0x7f) {
+            if !Self::is_header_safe(trimmed) {
                 return Err(Report::new(TokenReadError::Invalid));
             }
             Ok(Self {
@@ -176,97 +196,23 @@ pub(crate) enum TokenReadError {
     Executor,
 }
 
-/// Maximum size of a mounted PEM CA bundle read for gRPC TLS.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "1 MiB comfortably holds any PEM trust bundle while bounding memory"
-    )
-)]
-const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
-
-/// Reads an optional mounted TLS CA PEM file on the node's bounded executor so open never blocks
-/// an async worker thread.
-pub(crate) async fn read_ca_pem_on_executor(
-    executor: &Executor,
-    path: PathBuf,
-) -> Result<Vec<u8>, Report<TokenReadError>> {
-    let reservation = executor
-        .reserve(MemoryClass::Commands, MAX_CA_FILE_BYTES)
-        .await
-        .change_context(TokenReadError::Executor)?;
-    executor
-        .run_blocking(reservation, move |_charge, cancellation| {
-            if cancellation.is_cancelled() {
-                return Err(Report::new(TokenReadError::Executor));
-            }
-            let file = File::open(&path).change_context(TokenReadError::Unreadable)?;
-            let metadata = file.metadata().change_context(TokenReadError::Unreadable)?;
-            if !metadata.is_file() {
-                return Err(Report::new(TokenReadError::Unreadable));
-            }
-            if metadata.len() > MAX_CA_FILE_BYTES {
-                return Err(Report::new(TokenReadError::TooLarge {
-                    limit: MAX_CA_FILE_BYTES,
-                }));
-            }
-            let mut raw = Vec::new();
-            let read_limit = MAX_CA_FILE_BYTES
-                .checked_add(1)
-                .unwrap_or(MAX_CA_FILE_BYTES);
-            let mut limited = file.take(read_limit);
-            limited
-                .read_to_end(&mut raw)
-                .change_context(TokenReadError::Unreadable)?;
-            if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_CA_FILE_BYTES {
-                return Err(Report::new(TokenReadError::TooLarge {
-                    limit: MAX_CA_FILE_BYTES,
-                }));
-            }
-            Ok(raw)
-        })
-        .await
-        .change_context(TokenReadError::Executor)?
-}
-
-/// Validated runtime settings parsed once from a `BIGQUERY CLIENT`'s emitter entries.
+/// The one way a client signs in, as its statement chose it.
 #[derive(Debug, Clone)]
-pub(crate) struct BigQuerySettings {
-    pub(crate) endpoint: Url,
-    pub(crate) write_endpoint: Url,
-    pub(crate) project: String,
-    pub(crate) dataset: String,
-    pub(crate) token_file: PathBuf,
-    pub(crate) connect_timeout: Duration,
-    pub(crate) request_timeout: Duration,
+pub(crate) enum SignInSettings {
+    /// With the access token the operator's mounted file holds.
+    TokenFile(PathBuf),
+    /// As this Google service account, through the identity of the node's own machine.
+    WorkloadServiceAccount(ServiceAccountEmail),
 }
 
-impl BigQuerySettings {
-    pub(crate) fn parse(config: &[ClientConfigEntry]) -> EmitterStartResult<Self> {
-        let reader = ClientConfigReader::for_connector::<BigQueryDeclarations>(config);
-        let endpoint_raw = reader
-            .required_config(&bigquery_decl::ENDPOINT)
-            .map_err(invalid_configuration)?;
-        let endpoint =
-            bigquery_decl::validate_https_origin(bigquery_decl::ENDPOINT.name, endpoint_raw)
-                .map_err(invalid_configuration)?;
-        let write_endpoint_raw = reader
-            .required_config(&bigquery_decl::WRITE_ENDPOINT)
-            .map_err(invalid_configuration)?;
-        let write_endpoint = bigquery_decl::validate_https_origin(
-            bigquery_decl::WRITE_ENDPOINT.name,
-            write_endpoint_raw,
-        )
-        .map_err(invalid_configuration)?;
-        let project = reader
-            .required_config(&bigquery_decl::PROJECT)
-            .map_err(invalid_configuration)?;
-        bigquery_decl::validate_project_id(project).map_err(invalid_configuration)?;
-        let dataset = reader
-            .required_config(&bigquery_decl::DATASET)
-            .map_err(invalid_configuration)?;
-        bigquery_decl::validate_dataset_id(dataset).map_err(invalid_configuration)?;
+impl SignInSettings {
+    /// Reads the way the client of `reader` signs in. The declared schema refuses a client that
+    /// writes both or neither before it is stored.
+    fn read(reader: ClientConfigReader<'_>) -> EmitterStartResult<Self> {
+        if let Some(account) = reader.optional(&bigquery_decl::WORKLOAD_SERVICE_ACCOUNT) {
+            let account = ServiceAccountEmail::parse(account).map_err(invalid_configuration)?;
+            return Ok(Self::WorkloadServiceAccount(account));
+        }
         let token_file = reader
             .required_config(&bigquery_decl::TOKEN_FILE)
             .map_err(invalid_configuration)?;
@@ -278,9 +224,56 @@ impl BigQuerySettings {
                 },
             )));
         }
-        let connect_timeout = ConfiguredDeadline::connect(reader)
-            .map_err(invalid_configuration)?
-            .bound();
+        Ok(Self::TokenFile(PathBuf::from(token_file)))
+    }
+
+    /// The method, which decides the services the client's credential may go to.
+    fn method(&self) -> SignInMethod {
+        match self {
+            Self::TokenFile(_) => SignInMethod::TokenFile,
+            Self::WorkloadServiceAccount(_) => SignInMethod::WorkloadServiceAccount,
+        }
+    }
+}
+
+/// Validated runtime settings parsed once from a `BIGQUERY CLIENT`'s emitter entries.
+#[derive(Debug, Clone)]
+pub(crate) struct BigQuerySettings {
+    pub(crate) endpoint: Url,
+    pub(crate) write_endpoint: Url,
+    pub(crate) project: String,
+    pub(crate) dataset: String,
+    pub(crate) sign_in: SignInSettings,
+    pub(crate) connect_timeout: ConfiguredDeadline,
+    pub(crate) request_timeout: ConfiguredDeadline,
+}
+
+impl BigQuerySettings {
+    pub(crate) fn parse(config: &[ClientConfigEntry]) -> EmitterStartResult<Self> {
+        let reader = ClientConfigReader::for_connector::<BigQueryDeclarations>(config);
+        let sign_in = SignInSettings::read(reader)?;
+        let method = sign_in.method();
+        let endpoint_raw = reader
+            .required_config(&bigquery_decl::ENDPOINT)
+            .map_err(invalid_configuration)?;
+        let endpoint = method
+            .validate_endpoint(endpoint_raw)
+            .map_err(invalid_configuration)?;
+        let write_endpoint_raw = reader
+            .required_config(&bigquery_decl::WRITE_ENDPOINT)
+            .map_err(invalid_configuration)?;
+        let write_endpoint = method
+            .validate_write_endpoint(write_endpoint_raw)
+            .map_err(invalid_configuration)?;
+        let project = reader
+            .required_config(&bigquery_decl::PROJECT)
+            .map_err(invalid_configuration)?;
+        bigquery_decl::validate_project_id(project).map_err(invalid_configuration)?;
+        let dataset = reader
+            .required_config(&bigquery_decl::DATASET)
+            .map_err(invalid_configuration)?;
+        bigquery_decl::validate_dataset_id(dataset).map_err(invalid_configuration)?;
+        let connect_timeout = ConfiguredDeadline::connect(reader).map_err(invalid_configuration)?;
         let request_timeout = ConfiguredDeadline::timeout(reader)
             .map_err(invalid_configuration)?
             .ok_or_else(|| {
@@ -288,14 +281,13 @@ impl BigQuerySettings {
                     connector: BIGQUERY,
                     key: bigquery_decl::TIMEOUT.name.to_owned(),
                 }))
-            })?
-            .bound();
+            })?;
         Ok(Self {
             endpoint,
             write_endpoint,
             project: project.to_owned(),
             dataset: dataset.to_owned(),
-            token_file: PathBuf::from(token_file),
+            sign_in,
             connect_timeout,
             request_timeout,
         })
@@ -323,12 +315,24 @@ pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
     let reader = ClientConfigReader::for_connector::<BigQueryDeclarations>(config);
+    let account = reader.optional(&bigquery_decl::WORKLOAD_SERVICE_ACCOUNT);
+    let method = match account {
+        Some(account) => {
+            ServiceAccountEmail::parse(account).change_context_lazy(|| {
+                OfflineClientConfigError::key(bigquery_decl::WORKLOAD_SERVICE_ACCOUNT.name)
+            })?;
+            SignInMethod::WorkloadServiceAccount
+        }
+        None => SignInMethod::TokenFile,
+    };
     if let Some(endpoint) = reader.optional(&bigquery_decl::ENDPOINT) {
-        bigquery_decl::validate_https_origin(bigquery_decl::ENDPOINT.name, endpoint)
+        method
+            .validate_endpoint(endpoint)
             .change_context_lazy(|| OfflineClientConfigError::key(bigquery_decl::ENDPOINT.name))?;
     }
     if let Some(write_endpoint) = reader.optional(&bigquery_decl::WRITE_ENDPOINT) {
-        bigquery_decl::validate_https_origin(bigquery_decl::WRITE_ENDPOINT.name, write_endpoint)
+        method
+            .validate_write_endpoint(write_endpoint)
             .change_context_lazy(|| {
                 OfflineClientConfigError::key(bigquery_decl::WRITE_ENDPOINT.name)
             })?;

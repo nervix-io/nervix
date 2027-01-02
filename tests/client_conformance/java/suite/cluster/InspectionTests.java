@@ -193,8 +193,8 @@ public final class InspectionTests {
                 assertNull(licenseInspection.rejection()); assertNull(licenseInspection.rejectionDetail());
                 assertNull(licenseInspection.table());
                 var licenseCounts = licenseInspection.counts();
-                assertEquals(new Nervix.InspectionCounts(0, 7, licenseCounts.bytes()), licenseCounts);
-                assertEquals(new Nervix.InspectionCounts(0, 7, licenseCounts.bytes(), null, null), licenseCounts);
+                assertEquals(new Nervix.InspectionCounts(0, 9, licenseCounts.bytes()), licenseCounts);
+                assertEquals(new Nervix.InspectionCounts(0, 9, licenseCounts.bytes(), null, null), licenseCounts);
                 assertEquals(0, licenseCounts.branches());
                 assertNull(licenseCounts.privateStateBytes()); assertNull(licenseCounts.sharedStateInputBytes());
                 assertEquals(1L, licenseInspection.unitCount());
@@ -205,7 +205,7 @@ public final class InspectionTests {
                     assertNotNull(licenseUnit.replicas()); assertEquals(32, licenseUnit.originFingerprint().length);
                     assertTrue(licenseUnit.originGeneration() >= 0 && licenseUnit.originRevision() >= 0);
                     assertEquals(Nervix.InspectionStage.STORED, licenseUnit.originStage());
-                    assertEquals(7, licenseUnit.counts().rows());
+                    assertEquals(9, licenseUnit.counts().rows());
                     for (var licenseSection : licenseUnit.sections()) {
                         try (licenseSection; var columns = licenseSection.schema()) {
                             assertFalse(licenseSection.name().isEmpty()); assertEquals(0, licenseSection.omittedRows());

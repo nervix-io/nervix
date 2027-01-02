@@ -132,8 +132,9 @@ impl EntityHoldPhase {
 /// Where the rows a hold waits for are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeldRows {
-    /// One cluster node runs every graph node or unit the hold covers, every relay it holds and every
-    /// node that writes into one of them.
+    /// One cluster node runs every graph node or unit the hold covers, every held relay, and every
+    /// graph node that writes into a held relay. It also runs every relay the covered nodes read,
+    /// including relays that stay open.
     OnOneClusterNode,
     /// A row can still pass from one cluster node to another on its way to what the hold covers.
     AcrossClusterNodes,

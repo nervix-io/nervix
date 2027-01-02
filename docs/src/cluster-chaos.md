@@ -99,10 +99,11 @@ Bolero obligation, and none of those discharges a suite.
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
-| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, the posts of the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [snowflake-appends](#snowflake-appends) and [hostname-handover](#hostname-handover) scenarios and the [kept-connections](#kept-connections) scenario's connections and posts, which run inside the pinned Python image and write their ledgers to their logs |
+| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, the posts of the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [snowflake-appends](#snowflake-appends), [bigquery-renewal](#bigquery-renewal) and [hostname-handover](#hostname-handover) scenarios and the [kept-connections](#kept-connections) scenario's connections and posts, which run inside the pinned Python image and write their ledgers to their logs |
 | `prometheus-answers.py` | The [stopped-poll](#stopped-poll) scenario's Prometheus server, which runs inside the pinned Python image, gives each answer to one poll and writes its ledger to its log |
 | `iceberg-catalog.py` | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's Iceberg REST catalog client, which runs inside the pinned Python image: the catalog's readiness, the namespace and table the run provisions, and what the table's current snapshot holds |
 | `snowflake-front.py`, `snowflake-tables.py` | The [snowflake-appends](#snowflake-appends) scenario's HTTPS front, which independently verifies RS256 `KEYPAIR_JWT` signatures and access tokens, breaks the answers about inserts or slows inserts down on the run's word and writes its ledger to its log, and the client that creates that scenario's tables and reads their rows. Both run inside the pinned Python image |
+| `google-identity.py`, `bigquery-tables.py` | The [bigquery-renewal](#bigquery-renewal) scenario's metadata server and IAM service, which decide about every token and write their ledger to their log, and the client that creates that scenario's tables and reads their rows. Both run inside the pinned Python image |
 | `endpoint-statements.sh` | What the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [snowflake-appends](#snowflake-appends), [kept-connections](#kept-connections) and [kept-records](#kept-records) scenarios share: a client's ledger and its end, one statement at a time with its record, when the domain began to stop, the restarts of an ingestor in the node logs and the output at rest |
 | `endpoint-answers.jq` | What an HTTP endpoint's answer says about the request of a post, as the [stopped-requests](#stopped-requests) and [snowflake-appends](#snowflake-appends) scenarios read it |
 | `kept-connections-frames.jq` | What became of every connection, frame and post of the [kept-connections](#kept-connections) scenario's client |
@@ -121,6 +122,7 @@ Bolero obligation, and none of those discharges a suite.
 | `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml`, `compose.hourly-scan.yaml`, `compose.claimant-loss.yaml`, `compose.restarted-replica.yaml`, `compose.stopped-owner.yaml`, `compose.bound-group-stop.yaml`, `compose.full-staging.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, which also gives a lifetimes run its [full node](#a-full-node) and sizes the small-Data nodes of [crowded-relays](#crowded-relays), [many-rows](#many-rows), [crowded-sender](#crowded-sender) and [crowded-links](#crowded-links), the two [database-failure](#database-failure) overlays, the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination, the overlay of [replaced-owner](#replaced-owner), [returned-replica](#returned-replica), [missed-move](#missed-move) and [lost-list-owner](#lost-list-owner), which spaces the branch expiration scans of every node an hour apart, the overlay of [moved-branch](#moved-branch) runs with `--fault claimant-loss`, whose new partitions tell their replicas of new branches at most once every ten minutes, the [restarted-replica](#restarted-replica) overlay, which has every node log what the replicas of its states answer to its offers, the [stopped-owner](#stopped-owner) overlay, which gives every stopping node 30 seconds to move its units and keeps the schedule revisions it publishes out of its log, the [bound-group-stop](#bound-group-stop) overlay, which tags each node with its own zone (`zone-1`, `zone-2`, `zone-3`) and gives every stopping node 30 seconds to move its units, and the [full-staging](#full-staging) overlay, which gives each node a small snapshot staging area |
 | `compose.kept-records.yaml` | The overlay that starts the [kept-records](#kept-records) scenario's MQTT broker, its load and its observer |
 | `compose.snowflake-appends.yaml` | The overlay that starts the [snowflake-appends](#snowflake-appends) scenario's Snowflake service, the HTTPS front before it, the client of its tables and its posts |
+| `compose.bigquery.yaml`, `compose.bigquery-renewal.yaml` | The [BigQuery fixture](#bigquery-fixture), and the overlay that leads Google's host names to the [bigquery-renewal](#bigquery-renewal) scenario's identity services and the front before its local BigQuery service |
 | `compose.elasticsearch.yaml` | The secured Elasticsearch fixture for [credential rotation](#elasticsearch-credential-rotation) and [data stream rollover](#elasticsearch-rollover), and the rollover scenario's HTTP producer |
 | `compose.capability-roll.yaml` | The [capability-roll](#capability-roll) overlay, which limits the memory of every node's container |
 | `compose.acknowledgements.yaml` | The overlay that gives node-2 1 GiB of node memory for [acknowledgements](#acknowledgements) |
@@ -201,7 +203,7 @@ digest:
 | Apache Kafka | 3.9.1 | Multi-architecture index digest | The broker, and topic and consumer-group administration |
 | kcat | 1.7.1 | Its single linux/amd64 manifest, the only one published | The continuous loads, the baseline producer and the topic readers |
 | Alpine | 3.22.6 | Multi-architecture index digest | Listener, readiness and metrics probes, the listener observer, link probes and Docker event markers |
-| Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The clients of the [endpoints](#endpoints), [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [snowflake-appends](#snowflake-appends), [hostname-handover](#hostname-handover) and [kept-connections](#kept-connections) scenarios, the [stopped-poll](#stopped-poll) scenario's Prometheus server, the three-node [leader crash](#crash-scenarios)'s TLS probe, the iceberg-commit-drop scenario's catalog client, and the HTTPS front and the client of the tables of the snowflake-appends scenario. All of them use only the standard library |
+| Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The clients of the [endpoints](#endpoints), [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [snowflake-appends](#snowflake-appends), [bigquery-renewal](#bigquery-renewal), [hostname-handover](#hostname-handover) and [kept-connections](#kept-connections) scenarios, the [stopped-poll](#stopped-poll) scenario's Prometheus server, the three-node [leader crash](#crash-scenarios)'s TLS probe, the iceberg-commit-drop scenario's catalog client, the HTTPS front and the client of the tables of the snowflake-appends scenario, and the identity services and the client of the tables of the bigquery-renewal scenario. All of them use only the standard library |
 | PostgreSQL | 17.11 on Alpine 3.24 | Multi-architecture index digest | The [lifetimes](#lifetimes) scenario's database for its table emitters, with its data on a tmpfs |
 | CoreDNS | 1.14.1 | Multi-architecture index digest | The [name server](#network-and-addresses) of a [moved-branch](#moved-branch) run that crashes all three nodes |
 | Eclipse Mosquitto | 2.0.23 | Multi-architecture index digest | The [kept-records](#kept-records) scenario's MQTT broker, the client that publishes its load and the observer that writes down what the broker took |
@@ -211,6 +213,7 @@ digest:
 | AWS CLI | 2.17.65 | Multi-architecture index digest | The creation of that object store's bucket |
 | Apache Iceberg REST catalog fixture | 1.10.1 | Multi-architecture index digest | The same scenario's Iceberg REST catalog |
 | Fakesnow | 0.15.0 | Multi-architecture index digest | The [snowflake-appends](#snowflake-appends) scenario's Snowflake SQL API service, which keeps its tables in memory |
+| grpcurl | 1.9.3 | Multi-architecture index digest | The request that opens a table's default stream in the [BigQuery fixture](#bigquery-fixture) |
 | Ubuntu | 24.04 | Multi-architecture index digest | The privileged helper of the [storage stall](#storage-stalls), whose `mkfs.ext4`, `mount`, `fsfreeze` and `umount` prepare, freeze, thaw and release a node's staging filesystem |
 
 Preflight makes each tool image the scenario uses local. It does so before it resolves the Nervix
@@ -484,6 +487,10 @@ question, who asked it and the answer, is captured with the logs of the other se
 | `snowflake` | Python | The HTTPS front before that service, which the nodes connect to |
 | `snowflake-tables` | Python | Disposable requests to the service and its front: readiness, the tables the run creates and the rows they hold |
 | `snowflake-appends-load` | Python | The same scenario's posts, each record posted once |
+| `google-identity` | Python | The [bigquery-renewal](#bigquery-renewal) scenario's metadata server and IAM service, under Google's host names |
+| `google-bigquery` | nginx | The front of the same scenario's BigQuery service, under BigQuery's host names |
+| `bigquery-tables` | Python | Disposable requests to that service: readiness, the tables the run creates and the rows they hold |
+| `bigquery-streams` | grpcurl | Disposable requests to that service, each of which opens the default stream of one table |
 | `relay-subscriber` | Nervix | The [paused-subscriber](#paused-subscriber) scenario's client, which follows one relay through the node the run freezes |
 
 The shared `admin` and `probe` containers start with the broker and end in the run's labeled
@@ -506,15 +513,24 @@ Packaged-image runs that need a BigQuery service can source `scripts/chaos/fixtu
 call `prepare_bigquery_fixture` with the run's artifact directory, and add
 `scripts/chaos/compose.bigquery.yaml` with the `bigquery` profile. The helper reads the same image
 pins as the [Rust test dependency](./integration-test-lifecycle.md#bigquery) and creates a disposable
-authority for the proxy. The proxy presents a certificate for `bigquery` and `127.0.0.1`. Nodes on
+authority for the proxy. The Compose file starts the emulator with the same database settings as
+that dependency. The proxy presents a certificate for `bigquery` and `127.0.0.1`. Nodes on
 the run network use `https://bigquery:9050` for REST and `https://bigquery:9060` for Storage Write.
+The authority also signs `google.pem`, a certificate for Google's own host names, with which a
+[bigquery-renewal](#bigquery-renewal) run answers nodes that sign in to BigQuery.
 Host probes get the loopback ports from Compose and use `bigquery-tls/ca.pem` to verify the proxy.
-Only the proxy can reach the emulator on its private network.
+Only the proxy and the run's own clients can reach the emulator on its private network.
 
 The scenario provisions and removes its own datasets in `nervix-test`. Its setup checks an
 authenticated datasets read, `SELECT 1`, and `GetWriteStream` for the prepared table before appending
-to `_default`. The fixture self-test validates the rendered images, network and port bindings, and
-certificate names with `bash scripts/chaos/tests/bigquery-fixture-self-test.sh`.
+to `_default`. BigQuery always has that stream, but the emulator has it only after somebody asked for
+it. Until then it refuses every append to the table with `UNKNOWN`, and one such append keeps it from
+ever answering the request for the stream. The `bigquery-streams` service makes that request for a
+scenario, which names the stream on the service's standard input. `fixtures/bigquery-streams.proto`
+holds the fields of the call.
+
+The fixture self-test validates the rendered images, network and port bindings, and certificate names
+with `bash scripts/chaos/tests/bigquery-fixture-self-test.sh`.
 
 ### Elasticsearch Fixture
 
@@ -678,7 +694,7 @@ with the symptoms their verdicts name.
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
 | `--seed N` | `relocate-leader-loss` | 0 to 2,147,483,646, drawn and recorded when omitted; selects where each round's leader kill lands. See [Relocate Leader Loss](#relocate-leader-loss) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `rate-limit-skip`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `correlator-takeover`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `relocate-leader-loss`, `returning-branch`, `moved-branch`, `full-staging`, `replaced-owner`, `returned-replica`, `missed-move`, `missed-inherited-move`, `missed-rows`, `lost-list-owner`, `surviving-copy`, `missing-copy`, `equal-copies`, `replaced-replica`, `replaced-state`, `relocated-chain`, `relay-holds`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `stale-claim`, `long-catalog`, `traded-keys`, `new-keys`, `late-switch`, `failed-swap`, `grown-topic`, `twice-grown-topic`, `grown-timers`, `restarted-partition`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `stopped-retry`, `iceberg-commit-drop`, `snowflake-appends`, `elasticsearch-rollover`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `wasm-change-before-failover`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `rate-limit-skip`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `correlator-takeover`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `relocate-leader-loss`, `returning-branch`, `moved-branch`, `full-staging`, `replaced-owner`, `returned-replica`, `missed-move`, `missed-inherited-move`, `missed-rows`, `lost-list-owner`, `surviving-copy`, `missing-copy`, `equal-copies`, `replaced-replica`, `replaced-state`, `relocated-chain`, `relay-holds`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `stale-claim`, `long-catalog`, `traded-keys`, `new-keys`, `late-switch`, `failed-swap`, `grown-topic`, `twice-grown-topic`, `grown-timers`, `restarted-partition`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `stopped-retry`, `iceberg-commit-drop`, `snowflake-appends`, `elasticsearch-rollover`, `bigquery-renewal`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `wasm-change-before-failover`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 `hostname-handover`, `restarted-replica`, `blocked-replica`, `stopped-owner`, `bound-group-stop`,
 `moved-timers`, `stopped-timers`, `unplaced-reader`, `prometheus-exposition`, `moved-relay-order`
@@ -779,6 +795,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-reset-moving-keys` | The option rules of [reset-moving-keys](#reset-moving-keys), its records and the customers a change moves, what it waits for, how it holds its readings until the reset begins, which resets and changes it takes for done, how its rounds correct the time of the reset, which rounds without a reset follow, and its verdict on customers who kept old state, lost new state, or began again once |
 | `just test-chaos-iceberg-commit-drop` | The option rules of [iceberg-commit-drop](#iceberg-commit-drop), its record generator, where it places the emitter, its summaries of the endpoint's answers and of the drop's answer, when a run caught the commit, and its verdict on posts that were all answered 200 and on refused, unanswered, unrecorded and unexpected posts, missing and repeated records, a refused drop and a drop that discarded records. Also its catalog client against a stub catalog, and the argument rules of the storage stall, without Docker |
 | `just test-chaos-snowflake-appends` | The option rules of [snowflake-appends](#snowflake-appends), its record generator, the certificates and access tokens it makes, how it records a planned step, what it reads from the ledgers of its front and its client, when a run exercised what it is for, what it measures, its search for access tokens, its comparison of the tables, and its verdict on clean evidence and on each of its symptoms. Also its HTTPS front and the client of its tables against a stub service |
+| `just test-chaos-bigquery-renewal` | The option rules of [bigquery-renewal](#bigquery-renewal), the certificate and the deployment that lead Google's host names to the run, what it reads from the ledgers and from `DESCRIBE EMITTER`, its search for tokens, and its verdict on clean evidence and on each of its symptoms. Also its identity services, and the client of its tables against a stub service |
 | `just test-chaos-full-staging` | The option rules of [full-staging](#full-staging), its record generator, the placement it waits for, its reader of the relay's rows, which refuses an answer it cannot judge, the rows and answers it expects from accepted records, and its verdict on exact ledgers, lost rows, unanswered lookups, a stale row and a stale, repeated or unexpected answer |
 | `just test-chaos-backup-moving-keys` | The option rules of [backup-moving-keys](#backup-moving-keys), its record generator, the orders it expects from the domain and from a copy that reads the last two rounds itself, the placement and the archive the run relies on, when the change counts as ended, and its verdict on exact ledgers and on a copy that forgot a customer's order, its row, or both |
 | `just test-chaos-paused-subscriber` | The option rules of [paused-subscriber](#paused-subscriber), its record generator, its client against a stand-in CLI, how the client's transcript splits into rows and gaps, the freezes that count as exercised, and its verdict on exact ledgers, rows the client never received, a row delivered twice, records the graph itself lost and a subscription that ended |
@@ -1471,6 +1488,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `iceberg-commit-drop` | 1 or 3 | A [storage stall](#storage-stalls) of the Iceberg emitter's node, during which the catalog applies the commit of every record and `DROP EMITTER` follows | 1 s, and eight HTTP posts at once, each sent once and waiting for the table | 300, 1,200 s |
 | `snowflake-appends` | 1 or 3 | Lost, cut, refused and late answers about the inserts of two Snowflake emitters, and slow inserts, while the run moves and alters them, rotates their client's RSA signing key via `REBIND RESOURCE` during a pending write, makes three `STOP`s and, on three nodes, stops and starts their node in order | 1 s, and HTTP posts from sixteen senders, each sent once and waiting for both tables | 1,000, 1,200 s |
 | `elasticsearch-rollover` | 3 | A planned move of an attached Elasticsearch stream emitter overlaps a rollover of its stream | 1 s, and 512 HTTP posts that each wait for their write to settle | 1,000, 1,200 s |
+| `bigquery-renewal` | 3 | Two BigQuery emitters renew their access every fifteen seconds while the service that grants it is unavailable, the permission is withdrawn, the emitters move and their node drains | 1 s, and HTTP posts from four senders, each sent once and waiting for both tables | 1,000, 1,200 s |
 | `full-staging` | 1 or 3 | An orderly stop and start of the node that owns a materialized relay, whose saved copies need more room than the node's snapshot staging area has | 1 s, and three steps of rows and lookups of 32 branches, the lookups from a source without acknowledgements | 180, 1,800 s |
 | `paused-subscriber` | 3 | A ten-second pause of the node a client subscribes through, while the relay it follows runs on another node | 1 s, and `subscribed-load` at 200 ms | 180, 1,200 s |
 | `state-defaults` | 3 | None; two junctions whose materialized-state defaults fill a `U8` and an `F32` field and leave a null, while no record of that state arrives | 1 s, and one burst load per source | 1,000, 1,200 s |
@@ -3081,6 +3099,8 @@ then waits up to 180 seconds for the transition to retire, and judges:
   The sum of `nervix_parametrizer_partition_keys_claimed_total` is positive, a node logs
   `retired a partition transition` for epoch 2 after the fault begins, and
   `SHOW RELAY chaos_profiles MATERIALIZED STATE` returns profile version 4 for both branches.
+  After a `holder-crash`, the verdict also fails if a relay fence or a processor waits until the
+  entity gate deadline. It records those log lines even when the transition eventually retires.
 
 `repartition/verdict-*.json` keeps each verdict. A failing verdict is a product finding, and the run
 continues to the baseline ledger before it exits nonzero. `results/repartition-progress.json`
@@ -4491,6 +4511,9 @@ an expected failure matches. `just test-chaos-key-failures` runs the scenario's 
 fixture generator and its verdict without Docker.
 
 ### Password Rotation
+
+See [Cluster User Management](./cluster-user-management.md) for the session cutoff and account
+lifecycle invariants verified by `password-rotation`, `user-access`, and `user-deletion`.
 
 The `password-rotation` scenario follows a domain clock from a follower with its own
 account, then stops the leader while the Kafka workload continues. The new leader changes the
@@ -8731,6 +8754,70 @@ ledgers and of the planned steps, when a run exercised what it is for, the measu
 for tokens, the comparison of the tables and the verdict. It also runs the front and the client of
 the tables against a stub service. None of this needs Docker.
 
+### BigQuery Renewal
+
+```bash
+just chaos run bigquery-renewal --image nervix:al2023
+```
+
+This three-node scenario qualifies the [sign-in with a Google service
+account](./emitters.md#signing-in-to-bigquery) of the packaged image. Two emitters append to
+BigQuery with access that has to be renewed every fifteen seconds. A caller posts readings all the
+while and waits until both tables hold each one. It may notice a longer wait, and nothing else.
+
+**The graph.** `fixtures/bigquery-renewal.plexus` runs in its own domain, `chaos_bigquery`. An
+`HTTP ENDPOINT` ingestor in `MODE ACK` answers a post with 200 once its reading is in both tables.
+Two attached emitters read the relay and append the same readings to `Readings` and `Archive`. They
+share one `BIGQUERY CLIENT` with `MAX REQUESTS 4`, which names the service account. Its settings are
+the ones a real Google Cloud needs, so the packaged nodes ask for Google's own host names.
+
+**Google's services.** The run's network leads those names to two containers.
+`google-identity.py` is the metadata server of every node's machine, told apart by the node's
+address, and the IAM service. nginx presents BigQuery's two host names, asks `google-identity.py`
+about the token of every request, and passes what it admits on to the local BigQuery service. Every
+node trusts the run's authority through its `SSL_CERT_FILE`, as it would trust its machine's store.
+The access of the service account lives 240 seconds, and Nervix renews it once less than 225 seconds
+are left. The machine's own token lives 330 seconds, and a metadata server gives it out again while
+more than 300 are left, so a machine gets a new one about every thirty seconds. Before it installs
+the graph, the run creates both tables and opens their default streams.
+
+**The sequence.** Four senders post readings, each waiting for its answer before the next post.
+Meanwhile the run
+
+1. waits for four sign-ins of `node-2`, which runs both emitters
+2. lets the IAM service answer 503 until it has refused four renewals and `DESCRIBE EMITTER` names
+   the unavailable service
+3. withdraws the machines' permission to act as the service account until `DESCRIBE EMITTER` says
+   that access was refused
+4. moves both emitters to `node-3` and waits for two sign-ins there
+5. drains `node-3`
+
+After each step, posts have to be answered again within 60 seconds. Then the posts end, the domain
+stops, and the run reads both tables from the local service itself.
+
+**The verdict.** `verify-bigquery-renewal.jq` judges the answers, both tables, and the ledgers of
+the identity services and of the front:
+
+| Symptom | When |
+| --- | --- |
+| `failed-answers` | A post was answered with anything but 200, or not at all |
+| `missing-rows`, `duplicate-rows`, `changed-rows` | A table does not hold an answered reading, holds it more than once, or holds another value for it |
+| `unexpected-rows` | A table holds a reading whose post was not answered with 200 |
+| `misdirected-tokens` | A service got a request Google does not document, or a token that is not for it or that another machine was given. The machine's own token may reach only the IAM service, and the account's only BigQuery |
+| `refused-tokens` | A request reached BigQuery after its token had ended |
+| `overdue-streams` | An append stream stayed open for longer than its token lived |
+| `crowded-sign-ins` | A node signed in twice within ten seconds, so its two emitters did not share one renewal |
+| `leaked-tokens` | The log of a node, its metrics or an answer of the CLI shows a token |
+
+**The tokens.** Every token holds a random mark that the run makes for itself in `tls/google/`.
+`leaks.json` names the files that show it. The run removes that directory and the keys of its
+certificates when it ends, and the ledgers number the tokens instead of holding them.
+
+**Evidence.** `bigquery-renewal/` keeps the answers of the CLI, the posts in `posts.ndjson`, the
+ledgers in `identity.ndjson` and `requests.ndjson`, both tables in `rows-Readings.ndjson` and
+`rows-Archive.ndjson`, the nodes' metrics, `leaks.json` and `verdict.json`.
+`just test-chaos-bigquery-renewal` checks the scenario's parts without a container.
+
 ### Full Staging
 
 ```bash
@@ -10032,12 +10119,12 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `missed-move/`, `missed-inherited-move/`, `missed-rows/`, `lost-list-owner/`, `surviving-copy/`, `missing-copy/`, `equal-copies/`, `replaced-replica/`, `restarted-replica/`, `blocked-replica/`, `stopped-owner/`, `bound-group-stop/`, `replaced-state/`, `resumed-owner/`, `lost-relay-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `stale-claim/`, `long-catalog/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `twice-grown-topic/`, `grown-timers/`, `restarted-partition/`, `reset-moving-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `stopped-retry/`, `iceberg-commit-drop/`, `snowflake-appends/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `altered-instances/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `wasm-change-before-failover/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `missed-move/`, `missed-inherited-move/`, `missed-rows/`, `lost-list-owner/`, `surviving-copy/`, `missing-copy/`, `equal-copies/`, `replaced-replica/`, `restarted-replica/`, `blocked-replica/`, `stopped-owner/`, `bound-group-stop/`, `replaced-state/`, `resumed-owner/`, `lost-relay-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `stale-claim/`, `long-catalog/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `twice-grown-topic/`, `grown-timers/`, `restarted-partition/`, `reset-moving-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `stopped-retry/`, `iceberg-commit-drop/`, `snowflake-appends/`, `bigquery-renewal/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `altered-instances/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `wasm-change-before-failover/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
 | `drained-expiry/` | A [drained-expiry](#drained-expiry) run's placement, outage, plan of the steps, readings, counters, observer transcripts and verdicts |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
-| `tls/` | The run's certificates. The private keys are removed when the run ends, and with them the access tokens of a [snowflake-appends](#snowflake-appends) run |
+| `tls/` | The run's certificates. The private keys are removed when the run ends, and with them the access tokens of a [snowflake-appends](#snowflake-appends) run and the mark of a [bigquery-renewal](#bigquery-renewal) run's tokens |
 | `storage/` | The nodes' own filesystems of an [iceberg-commit-drop](#iceberg-commit-drop) or [slow-replica](#slow-replica) run, which cleanup unmounts and removes |
 
 The manifest's `artifact_limits` record the bounds that keep a run directory small:
@@ -10284,7 +10371,7 @@ shards:
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8; `held-rows` 12; `replaced-replica` 10; `interrupted-copy` 15; `full-staging-1` 12 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20; `backup-moving-keys` 12; `node-file-failure` 12; `missed-rows` 15; `bound-group-stop` 12 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12; `stopped-owner` 12; `moved-branch-row-claimant-loss` (`--fault row-claimant-loss`) 15 |
-| 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `new-keys` 12; `stopped-requests-1` 12; `returned-replica` 15; `lost-list-owner` 15 |
+| 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `new-keys` 12; `stopped-requests-1` 12; `returned-replica` 15; `lost-list-owner` 15; `bigquery-renewal` 8 |
 
 A few soak entries need explanation:
 
@@ -11105,6 +11192,10 @@ Its limits:
   stands in for Snowflake. That service knows no roles, grants, warehouses or network policies, and
   its speed says nothing about Snowflake's. The run also never loses an answer while the domain or a
   node stops, so a passing run establishes nothing about that moment.
+- **Google Cloud.** The [bigquery-renewal](#bigquery-renewal) scenario writes to a local service and
+  signs in to stand-ins of Google's metadata server and IAM service. They check the requests Google
+  documents. Whether Google's own services grant access to an account depends on its roles, which no
+  run reads.
 - **State publication.** The stateful and repartition runs take the answer of a `SYNC` for the
   moment their state is safe. Regular snapshots continue between that answer and the fault, so
   these runs would not notice a `SYNC` that answered too early.

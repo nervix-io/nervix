@@ -179,6 +179,11 @@ those archives with the same sensitivity as the private keys themselves:
   authorized to hold those credentials, and rebind restored clients to environment-specific keys
   whenever cloning a domain into a staging or secondary cluster.
 
+A BigQuery client that signs in as a [Google service
+account](emitters.md#signing-in-to-bigquery) mounts no credential. Its archive holds the account's
+address and never a token, and each node of the target cluster needs its own right to act as that
+account.
+
 ## From The Command Line
 
 `nervix-cli backup` runs one backup and exits:
@@ -488,7 +493,8 @@ cluster.
   archive that would disable the initiating account (even if another account stays enabled) or leave
   zero enabled accounts. An enabled credential-only self-replacement remains allowed and ends the
   initiating session under the password-change session rule. A domain archive has no effect on
-  accounts.
+  accounts. See [Cluster Users](cluster-users.md#operational-risks-recovery-and-boundaries) and
+  [Cluster User Management](cluster-user-management.md#backup-restore-and-archive-sensitivity).
 - **Domains.** Each restored domain is initially created stopped, with its archived pace, labels,
   start generation and latest start point. Named placement rules are restored with the Models.
   Complete publication releases its installation
@@ -975,7 +981,7 @@ A running domain's state of the same kinds can be read without an archive: the `
 statements return a materialized relay's rows with their watermarks, a deduplicator's keys with
 `seen_at`, a window's retained inputs with their argument columns, an inferencer's tensors and a
 WASM processor's guest-state facts, each from the owner of its unit, while an archive holds the
-durable copy. See [State Inspection](state-inspection.md). Kafka domain offsets and the branch
+durable copy. See [State Tables](state-inspection.md). Kafka domain offsets and the branch
 lifecycle are archived but not inspected.
 
 Inferencer `state.bin` concatenates the state fields in the state schema's field order and each

@@ -3,8 +3,8 @@
 //! Layer: data plane.
 //! - **Owns.** The emitter host's side of each host-handle service: record acknowledgement, the
 //!   transient-error and misconfiguration status, readiness, error events, the staging directory,
-//!   connector event counters, payload observation, the bounded executor, the node resolver, the
-//!   outward TLS policy, the task's end and the report of a batch failure.
+//!   connector event counters, payload and sign-in observation, the bounded executor, the node
+//!   resolver, the outward TLS policy, the task's end and the report of a batch failure.
 //! - **Depends on.** The emitter task's connector context, the connector contract's host-handle
 //!   traits, the node's runtime services, events and metrics, and acknowledgement sets.
 //! - **Must not know.** Which emitter crate the connector is, how its records are encoded, or the
@@ -193,6 +193,24 @@ impl nervix_connector::EmitterPayloadObserver for EmitterConnectorContext {
     fn record_exposition_series(&self, active: u64, max_series: std::num::NonZeroU64) {
         self.interactions
             .record_exposition_series(active, max_series);
+    }
+}
+
+impl nervix_connector::EmitterSignInObserver for EmitterConnectorContext {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "records one judged request through the retained metric handle"
+        )
+    )]
+    fn record_sign_in(
+        &self,
+        step: nervix_models::SignInStep,
+        outcome: nervix_models::SignInOutcome,
+        elapsed: Duration,
+    ) {
+        self.interactions.record_sign_in(step, outcome, elapsed);
     }
 }
 

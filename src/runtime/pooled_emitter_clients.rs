@@ -1,9 +1,10 @@
-//! The lease one pooled emitter takes on its client's pooled client, before it opens.
+//! The leases an emitter takes on what the emitters of its client share, before it opens.
 //!
 //! Layer: data plane.
 //! - **Owns.** Leasing an emitter's client from this node's pooled-client service as the pooled
-//!   client of the emitter's connector, and pairing the lease with the wait publication of that
-//!   emitter, so its connector takes both through its host handle.
+//!   client of the emitter's connector, pairing the lease of a pool with the wait publication of
+//!   that emitter, and leasing a client's request places, so its connector takes each through its
+//!   host handle.
 //! - **Depends on.** The shared client registry, the vocabulary that names a domain, a client and
 //!   a graph node, and the connector contract's pooled client and its lease.
 //! - **Must not know.** Any connector crate, how a batch is mapped, how a row is encoded, or what
@@ -15,8 +16,7 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{EmitterHost, PooledClient, PooledClientLease};
-use nervix_models::ClientPoolBounds;
+use nervix_connector::{EmitterHost, PooledClient, PooledClientBounds as _, PooledClientLease};
 
 use super::*;
 use crate::runtime::shared_clients::{ClientWaitKind, LeasedPooledClient};
@@ -53,7 +53,8 @@ impl EmitterConnectorContext {
     /// and the declared maximum bounds the node's connections rather than this emitter's. The
     /// lease travels to the emitter in its host handle, so the pool stays open for exactly as long
     /// as the emitter writes through it, and the lease publishes the wait of every checkout the
-    /// pool does not answer at once.
+    /// pool does not answer at once. A client without a pool has no checkout to wait for, and its
+    /// lease leaves the emitter's wait publication to its request places.
     ///
     /// A client that cannot open, or that another connector opened, fails the emitter's
     /// initialization with its typed cause beneath.
@@ -68,13 +69,16 @@ impl EmitterConnectorContext {
     pub(super) async fn lease_pooled_client<K: PooledClient>(
         &self,
         client: &EmitterClientSpec,
-        bounds: ClientPoolBounds,
+        bounds: K::Bounds,
     ) -> EmitterRuntimeResult<PooledClientLease<K>> {
         let LeasedPooledClient { pooled, interest } = self
             .runtime
             .lease_shared_client::<K>(&self.domain, client, bounds)
             .await
             .change_context(EmitterRuntimeError::InitializeConnector)?;
+        if bounds.pool().is_none() {
+            return Ok(PooledClientLease::without_pool(pooled, interest));
+        }
         let waits = self.runtime.register_pool_wait(
             self.registry_key(),
             client.name.clone(),

@@ -519,6 +519,12 @@ defaults.
 - Sustained high `nervix_relay_buffer_len` percentiles show branches whose readers are behind: each
   observation is what one branch's part holds on the relay's owner. The `partition` label names the
   partition of a partitioned relay.
+- `nervix_relay_waiting_senders` shows how many senders stand still because a relay has no place for
+  them now. One branch whose reader is stuck keeps it at `1` while every other branch flows, which no
+  buffer percentile shows. Alert when it stays above zero for longer than your slowest reader takes.
+- `nervix_relay_wait_seconds` shows how much time senders lose that way. A rising `p99` with a `p50`
+  of zero means that a few branches hold their producers back, and a rising `p50` means that most do.
+  See [Waiting Senders](metrics-and-observability.md#waiting-senders).
 - High `nervix_delivery_latency_seconds` percentiles show downstream lag between graph nodes.
 - `DESCRIBE RELAY <relay> WHERE (...)` confirms whether one branch-local relay exists and
   reports its buffer metrics when available.

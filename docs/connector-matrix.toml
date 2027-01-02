@@ -140,7 +140,7 @@ properties = "This entity declares no typed PROPERTIES block; any encoded record
 [entity."BIGQUERY TABLE"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
-mirror = "The BigQuery connector appends mapped rows to an existing table through the Storage Write API `_default` stream using a mounted OAuth access token and verifies table metadata through REST `tables.get`. It declares no query or change-data ingestor."
+mirror = "The BigQuery connector appends mapped rows to an existing table through the Storage Write API `_default` stream and verifies table metadata through REST `tables.get`. It signs in with an access token from a mounted file, or with one it obtains for a Google service account. It declares no query or change-data ingestor."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
 [entity."ELASTICSEARCH INDEX"]

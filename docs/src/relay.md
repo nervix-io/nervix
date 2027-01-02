@@ -273,7 +273,7 @@ moving key once, from the partition that counts when the read comes to it. Only 
 meets half done is refused as `not_ready`; send the statement again. A continuation issued under the
 previous count is refused as `stale_continuation`, because the position it names belongs to the
 partitions of that count. One issued after the change began goes on, also once every key has moved.
-[State Inspection](state-inspection.md#partition-transitions) describes the order of such a read.
+[State Tables](state-inspection.md#partition-transitions) describes the order of such a read.
 
 While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` shows the
 parametrizer's description first and then the progress of each node's units as the node answers.
@@ -460,7 +460,9 @@ Once the places of a branch are taken, its next senders wait in line and get a p
 they came. Each of them has at most one batch in the line. The producers of the branch on another
 node are one sender in the owner's line and take turns among themselves. A sender waits for its
 place before it comes to the relay's gates, so a change that fences the relay never waits for one of
-them.
+them. `nervix_relay_waiting_senders` counts the senders that wait now, and
+`nervix_relay_wait_seconds` how long each send waited; see [Waiting
+Senders](metrics-and-observability.md#waiting-senders).
 
 A route of an ingestor or a reingestor takes nothing further from its source while a batch in its
 hand waits, whatever the branch of the next one. Branches are isolated from each other inside a
@@ -691,7 +693,7 @@ parametrizer's key fields), and `state.<column>` (the relay's fields plus its ap
 `ingested_at_low_watermark` and `ingested_at_high_watermark` columns). A `DECIMAL` field compares
 only with another `DECIMAL`, of any digits, since no literal writes one yet. Every non-WASM
 `SHOW ... STATE` statement shares these clauses, the flat `StateTablePage` envelope, continuations
-and refusals; [State Inspection](state-inspection.md) describes how a read is answered across them.
+and refusals; [State Tables](state-inspection.md) describes how a read is answered across them.
 
 Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope holding
 `StateTablePage`. For a parametrized relay, its columns begin with `partition` (`U32`) and each
@@ -742,10 +744,12 @@ its rendering against the session's reply bound; a row that can never fit is ref
 the command's unsuccessful disposition and use the requested text or JSON format.
 
 `DESCRIBE RELAY <relay>` reports the owner and state replicas immediately after `kind: RELAY`, then
-the logical definition and the owner's buffer-utilization metrics. An ordinary relay reports
+the logical definition, the owner's buffer-utilization metrics and, for every node that runs or
+feeds the relay, how its senders wait
+([`relay_waits`](metrics-and-observability.md#describe-metrics)). An ordinary relay reports
 `replicas: -`. Traffic metrics remain on the producing or consuming runtime-node edge. A partitioned
 relay reports its partition count and then one line per partition in place of the owner and replica
-lines, and its metric lines come from every partition owner, each naming its partition:
+lines, and its buffer metrics come from every partition owner. Each metric line names its partition:
 
 ```text
 partitions: 4
