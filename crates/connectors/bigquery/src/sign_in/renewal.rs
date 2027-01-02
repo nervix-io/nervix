@@ -143,6 +143,12 @@ impl TokenRenewal {
                       running exchanges of their own"
         )
     )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "runs the exchange its caller passes, which ends by the deadline it is given"
+        )
+    )]
     pub(crate) async fn current<E>(
         &self,
         refused: Option<TokenNumber>,

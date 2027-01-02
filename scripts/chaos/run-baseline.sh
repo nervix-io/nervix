@@ -1424,6 +1424,7 @@ export CHAOS_OBJECT_STORE_IMAGE="${chaos_object_store_image}"
 export CHAOS_AWS_CLI_IMAGE="${chaos_aws_cli_image}"
 export CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}"
 export CHAOS_SNOWFLAKE_IMAGE="${chaos_snowflake_image}"
+export CHAOS_GRPC_CLIENT_IMAGE="${chaos_grpc_client_image}"
 export CHAOS_STORAGE_IMAGE="${chaos_storage_image}"
 export CHAOS_MOSQUITTO_IMAGE="${chaos_mosquitto_image}"
 export CHAOS_NAME_SERVER_IMAGE="${chaos_name_server_image}"
@@ -3768,6 +3769,7 @@ fi
 if [[ "${scenario}" == bigquery-renewal ]]; then
     resolve_tool_image bigquery_emulator "${CHAOS_BIGQUERY_EMULATOR_IMAGE}"
     resolve_tool_image bigquery_proxy "${CHAOS_BIGQUERY_PROXY_IMAGE}"
+    resolve_tool_image grpc_client "${CHAOS_GRPC_CLIENT_IMAGE}"
 fi
 if [[ "${scenario}" == elasticsearch-rollover ]]; then
     command -v curl >/dev/null || setup_error 'the secured Elasticsearch fixture requires curl'

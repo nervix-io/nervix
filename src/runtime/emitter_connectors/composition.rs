@@ -94,7 +94,7 @@ impl EmitterUnit<'_> {
             .context
             .lease_pooled_client::<K>(client, bounds)
             .await?;
-        Ok(host.with_pool(lease))
+        Ok(EmitterHost::leasing(host, lease))
     }
 }
 

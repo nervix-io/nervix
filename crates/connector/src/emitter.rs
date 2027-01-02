@@ -1796,9 +1796,9 @@ impl EmitterHost {
         }
     }
 
-    /// This handle, which also carries the client the host leased for its emitter, which the
-    /// emitter takes with [`EmitterHost::pool`]. An entity that waits for request places and shares
-    /// a client takes both through one handle.
+    /// `host` that also carries the client leased for its emitter, which the emitter takes with
+    /// [`EmitterHost::pool`]. An entity that waits for request places and shares a client takes both
+    /// through one handle.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1807,10 +1807,10 @@ impl EmitterHost {
                       shares its client"
         )
     )]
-    pub fn with_pool<K: PooledClient>(self, lease: PooledClientLease<K>) -> Self {
+    pub fn leasing<K: PooledClient>(host: Self, lease: PooledClientLease<K>) -> Self {
         Self {
             pooled_client: Some(lease.erased()),
-            ..self
+            ..host
         }
     }
 

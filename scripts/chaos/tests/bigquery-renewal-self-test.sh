@@ -73,7 +73,8 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
     CHAOS_SUBSCRIBED_LOAD_FILE="${tmp_dir}/load" CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS=200 \
     CHAOS_ENDPOINT_DIR="${tmp_dir}" CHAOS_ENDPOINT_INTERVAL_MS=250 CHAOS_ANSWERS_DIR="${tmp_dir}" CHAOS_RETRY_DIR="${tmp_dir}" \
     CHAOS_BIGQUERY_FILES="${CHAOS_BIGQUERY_FILES}" CHAOS_BIGQUERY_TLS_DIR="${CHAOS_BIGQUERY_TLS_DIR}" \
-    CHAOS_BIGQUERY_EMULATOR_IMAGE=emulator CHAOS_BIGQUERY_PROXY_IMAGE=proxy CHAOS_GOOGLE_DIR="${CHAOS_GOOGLE_DIR}" \
+    CHAOS_BIGQUERY_EMULATOR_IMAGE=emulator CHAOS_BIGQUERY_PROXY_IMAGE=proxy CHAOS_GRPC_CLIENT_IMAGE=grpc-client \
+    CHAOS_GOOGLE_DIR="${CHAOS_GOOGLE_DIR}" \
     docker compose -f "${chaos_dir}/compose.yaml" -f "${chaos_dir}/compose.bigquery.yaml" \
     -f "${chaos_dir}/compose.bigquery-renewal.yaml" --profile tools --profile three-node --profile rolling \
     --profile bigquery --profile bigquery-renewal config --format json >"${tmp_dir}/deployment.json" \

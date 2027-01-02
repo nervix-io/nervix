@@ -138,7 +138,7 @@ impl FakeEmitterHost {
 
     /// The handle of an emitter whose host leased `lease` for it before opening it.
     pub fn leasing<K: PooledClient>(&self, lease: PooledClientLease<K>) -> EmitterHost {
-        self.host().with_pool(lease)
+        EmitterHost::leasing(self.host(), lease)
     }
 
     /// Ends the emitter's task as the host ending it does, which cancels the token the handle

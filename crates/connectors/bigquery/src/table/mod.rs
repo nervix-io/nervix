@@ -27,12 +27,14 @@
     nervix_lint,
     nervix::host_services(
         dns,
+        executor,
         metrics,
         pool,
         tls_policy,
         reason = "the BigQuery table emitter resolves hosts through the node DNS resolver, \
-                  verifies and sends under the node outward TLS policy and client places, and \
-                  records prepared payloads, held buffers, and subdivisions"
+                  verifies and sends under the node outward TLS policy and client places, shows \
+                  through the node executor what its requests hold, and records prepared payloads \
+                  and subdivisions"
     )
 )]
 

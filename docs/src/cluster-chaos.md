@@ -213,6 +213,7 @@ digest:
 | AWS CLI | 2.17.65 | Multi-architecture index digest | The creation of that object store's bucket |
 | Apache Iceberg REST catalog fixture | 1.10.1 | Multi-architecture index digest | The same scenario's Iceberg REST catalog |
 | Fakesnow | 0.15.0 | Multi-architecture index digest | The [snowflake-appends](#snowflake-appends) scenario's Snowflake SQL API service, which keeps its tables in memory |
+| grpcurl | 1.9.3 | Multi-architecture index digest | The request that opens a table's default stream in the [BigQuery fixture](#bigquery-fixture) |
 | Ubuntu | 24.04 | Multi-architecture index digest | The privileged helper of the [storage stall](#storage-stalls), whose `mkfs.ext4`, `mount`, `fsfreeze` and `umount` prepare, freeze, thaw and release a node's staging filesystem |
 
 Preflight makes each tool image the scenario uses local. It does so before it resolves the Nervix
@@ -489,6 +490,7 @@ question, who asked it and the answer, is captured with the logs of the other se
 | `google-identity` | Python | The [bigquery-renewal](#bigquery-renewal) scenario's metadata server and IAM service, under Google's host names |
 | `google-bigquery` | nginx | The front of the same scenario's BigQuery service, under BigQuery's host names |
 | `bigquery-tables` | Python | Disposable requests to that service: readiness, the tables the run creates and the rows they hold |
+| `bigquery-streams` | grpcurl | Disposable requests to that service, each of which opens the default stream of one table |
 | `relay-subscriber` | Nervix | The [paused-subscriber](#paused-subscriber) scenario's client, which follows one relay through the node the run freezes |
 
 The shared `admin` and `probe` containers start with the broker and end in the run's labeled
@@ -517,12 +519,18 @@ the run network use `https://bigquery:9050` for REST and `https://bigquery:9060`
 The authority also signs `google.pem`, a certificate for Google's own host names, with which a
 [bigquery-renewal](#bigquery-renewal) run answers nodes that sign in to BigQuery.
 Host probes get the loopback ports from Compose and use `bigquery-tls/ca.pem` to verify the proxy.
-Only the proxy can reach the emulator on its private network.
+Only the proxy and the run's own clients can reach the emulator on its private network.
 
 The scenario provisions and removes its own datasets in `nervix-test`. Its setup checks an
 authenticated datasets read, `SELECT 1`, and `GetWriteStream` for the prepared table before appending
-to `_default`. The fixture self-test validates the rendered images, network and port bindings, and
-certificate names with `bash scripts/chaos/tests/bigquery-fixture-self-test.sh`.
+to `_default`. BigQuery always has that stream, but the emulator has it only after somebody asked for
+it. Until then it refuses every append to the table with `UNKNOWN`, and one such append keeps it from
+ever answering the request for the stream. The `bigquery-streams` service makes that request for a
+scenario, which names the stream on the service's standard input. `fixtures/bigquery-streams.proto`
+holds the fields of the call.
+
+The fixture self-test validates the rendered images, network and port bindings, and certificate names
+with `bash scripts/chaos/tests/bigquery-fixture-self-test.sh`.
 
 ### Elasticsearch Fixture
 
@@ -8770,7 +8778,8 @@ about the token of every request, and passes what it admits on to the local BigQ
 node trusts the run's authority through its `SSL_CERT_FILE`, as it would trust its machine's store.
 The access of the service account lives 240 seconds, and Nervix renews it once less than 225 seconds
 are left. The machine's own token lives 330 seconds, and a metadata server gives it out again while
-more than 300 are left, so a machine gets a new one about every thirty seconds.
+more than 300 are left, so a machine gets a new one about every thirty seconds. Before it installs
+the graph, the run creates both tables and opens their default streams.
 
 **The sequence.** Four senders post readings, each waiting for its answer before the next post.
 Meanwhile the run

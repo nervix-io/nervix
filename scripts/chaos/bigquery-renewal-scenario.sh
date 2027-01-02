@@ -58,6 +58,12 @@ bigquery_renewal_tables_client() {
     compose run --rm --no-deps -T bigquery-tables "$@" </dev/null
 }
 
+# Makes the local service take appends to the default stream of TABLE, and prints its answer.
+bigquery_renewal_open_stream() {
+    jq -cn --arg name "projects/nervix-test/datasets/chaos/tables/$1/streams/_default" '{name: $name}' \
+        | compose run --rm --no-deps -T bigquery-streams
+}
+
 bigquery_renewal_service_ready() {
     bigquery_renewal_tables_client ready >/dev/null 2>&1
 }
@@ -147,6 +153,11 @@ bigquery_renewal_start_services() {
         || recovery_fail controller "the services behind Google's names did not start"
     bigquery_renewal_tables_client provision "${bigquery_renewal_tables[@]}" \
         || recovery_fail controller 'the tables could not be created'
+    local table
+    for table in "${bigquery_renewal_tables[@]}"; do
+        bigquery_renewal_open_stream "${table}" >"${case_dir}/stream-${table}.txt" 2>&1 \
+            || recovery_fail controller "the local service did not open the default stream; see bigquery-renewal/stream-${table}.txt"
+    done
 }
 
 bigquery_renewal_install() {
