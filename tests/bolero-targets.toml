@@ -7932,10 +7932,10 @@ test_target = "test:metrics_report_properties"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/licensing-protocol/src/__fuzz__/representation_properties__bolero_protocol_json_roundtrip/corpus"
-domain_version = 8
+domain_version = 9
 features = []
 id = "licensing-protocol-json-roundtrip"
-invariant = "Every current notification, signed decision status, operation, stream ticket, trust document, proof of life, decision and trust-bundle response, quota and capability transition, ML-DSA-65 public key, condition and problem detail preserves the complete typed value and canonical payload bytes, including Unicode, optional fields and unknown external values."
+invariant = "Every current notification, signed decision status, operation, stream ticket, trust document, proof of life, decision and trust-bundle response, quota and capability transition (including audit.log and audit.log.streaming), ML-DSA-65 public key, condition and problem detail preserves the complete typed value and canonical payload bytes, including Unicode, optional fields and unknown external values."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-licensing-protocol"
@@ -7947,10 +7947,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/licensing-protocol/src/__fuzz__/policy_properties__bolero_conditions_resolution/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "licensing-conditions-resolution"
-invariant = "Complete valid plans and partial overrides resolve to the independent complete expected conditions, preserve every field, and have insertion-order-independent SHA-256 digests."
+invariant = "Complete valid plans and partial overrides (including audit.log and audit.log.streaming overrides and omissions) resolve to the independent complete expected conditions, preserve every field, and have insertion-order-independent SHA-256 digests."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-licensing-protocol"
@@ -8007,16 +8007,31 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/licensing-protocol/src/__fuzz__/policy_properties__bolero_impact_assessment/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "licensing-impact-assessment"
-invariant = "Decision changes and same-revision Tick/Release reductions grant exactly the newly affected amount with a deterministic identity and deadline, preserves complete transition records, and removes the allowance exactly at that deadline; under the same triggers, for every combination of the states the conditions in force and the target give storage.encryption and its four external key providers, exactly the ones the conditions in force enable and the target disables are removed, together in one transition that lists them in catalog order with the capability removal grace."
+invariant = "Decision changes and same-revision Tick/Release reductions grant exactly the newly affected amount with a deterministic identity and deadline, preserves complete transition records, and removes the allowance exactly at that deadline; under the same triggers, for every combination of the states the conditions in force and the target give storage.encryption, its four external key providers, audit.log and audit.log.streaming, exactly the ones the conditions in force enable and the target disables are removed, together in one transition that lists them in catalog order with the capability removal grace."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-licensing-protocol"
 random_iterations = 128
 source = "crates/licensing-protocol/src/policy_properties.rs"
 test = "policy_properties::bolero_impact_assessment"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/licensing-protocol/src/__fuzz__/policy_properties__bolero_capability_malformed/corpus"
+domain_version = 1
+features = []
+id = "licensing-capability-malformed"
+invariant = "Malformed extension values, misplaced quota entries, and duplicate transition entries for known catalog capabilities (including audit.log and audit.log.streaming) are always refused without a panic under both service and receiver validation."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-licensing-protocol"
+random_iterations = 128
+source = "crates/licensing-protocol/src/policy_properties.rs"
+test = "policy_properties::bolero_capability_malformed"
 test_target = "lib"
 
 [[target]]
@@ -8047,6 +8062,21 @@ package = "nervix-server"
 random_iterations = 128
 source = "src/licensing/policy.rs"
 test = "licensing::policy::tests::bolero_storage_encryption_verdict"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/licensing/__fuzz__/licensing__policy__tests__bolero_audit_log_verdict/corpus"
+domain_version = 1
+features = []
+id = "licensing-audit-log-verdict"
+invariant = "For every state audit.log and audit.log.streaming can be in (enabled, disabled or permitted until a grace deadline), AuditLogUse::Collection equals audit.log alone, AuditLogUse::Streaming requires both audit.log and audit.log.streaming and uses the earliest effective deadline, and each capability preserves its own listed state."
+manifest = "Cargo.toml"
+max_input_bytes = 32
+package = "nervix-server"
+random_iterations = 128
+source = "src/licensing/policy.rs"
+test = "licensing::policy::tests::bolero_audit_log_verdict"
 test_target = "lib"
 
 [[target]]

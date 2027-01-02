@@ -1011,3 +1011,184 @@ fn a_later_removal_starts_its_own_transition_and_never_removes_a_provider_alread
         "the later removal leaves the earlier deadline where it was"
     );
 }
+
+/// `audit.log` and `audit.log.streaming`, in catalog order.
+const AUDIT_CAPABILITIES: [&str; 2] = [AUDIT_LOG, AUDIT_LOG_STREAMING];
+
+#[test]
+fn the_catalog_declares_audit_log_and_streaming_as_independent_cluster_capabilities() {
+    for name in AUDIT_CAPABILITIES {
+        let definition =
+            Catalog::definition(name).assured("the catalog declares both audit capabilities");
+        assert_eq!(
+            definition.shape,
+            ConditionShape::Capability {
+                affects_existing: true
+            },
+            "removing {name} affects existing use"
+        );
+        assert_eq!(
+            definition.scope(),
+            Scope::Cluster,
+            "{name} is a cluster grant"
+        );
+        assert_eq!(
+            FREE_POLICY
+                .usage()
+                .capability(name)
+                .assured("the free policy lists every capability"),
+            Capability::Disabled,
+            "the free policy disables {name}"
+        );
+        let mut without = plan();
+        without.usage.capabilities.remove(name);
+        assert!(
+            Catalog::validate(&without, true, false, false).is_ok(),
+            "a plan that omits {name} stays complete"
+        );
+        assert_eq!(
+            without
+                .usage
+                .capability(name)
+                .assured("an omitted capability resolves"),
+            Capability::Disabled,
+            "omitting {name} disables it"
+        );
+        let mut misplaced = plan();
+        misplaced
+            .usage
+            .quotas
+            .insert(name.to_owned(), ConditionValue::Known(Quota::Unlimited));
+        assert!(
+            Catalog::validate(&misplaced, true, false, false).is_err(),
+            "{name} is never accepted as a quota"
+        );
+        let mut extension = plan();
+        extension.usage.capabilities.insert(
+            name.to_owned(),
+            ConditionValue::Extension(serde_json::json!({"state": "enabled"})),
+        );
+        assert!(
+            Catalog::validate(&extension, true, true, false).is_err(),
+            "a known audit capability never accepts an extension value"
+        );
+        assert!(extension.usage.capability(name).is_err());
+    }
+    let mut both = plan();
+    for name in AUDIT_CAPABILITIES {
+        both.usage
+            .capabilities
+            .insert(name.to_owned(), ConditionValue::Known(Capability::Enabled));
+    }
+    assert!(Catalog::validate(&both, true, false, false).is_ok());
+    assert!(removed(&AUDIT_CAPABILITIES).check_entries().is_ok());
+    assert!(
+        removed(&[AUDIT_LOG, AUDIT_LOG]).check_entries().is_err(),
+        "a transition names audit.log once"
+    );
+    assert!(
+        removed(&[AUDIT_LOG_STREAMING, AUDIT_LOG_STREAMING])
+            .check_entries()
+            .is_err(),
+        "a transition names audit.log.streaming once"
+    );
+}
+
+#[test]
+fn every_combination_of_audit_capability_states_removes_exactly_what_it_takes_away() {
+    let state = |mask: usize, index: usize| {
+        if (mask >> index) & 1 == 1 {
+            Capability::Enabled
+        } else {
+            Capability::Disabled
+        }
+    };
+    for before in 0..4 {
+        for after in 0..4 {
+            let mut previous = enabling(&[]);
+            let mut target = enabling(&[]);
+            let mut expected = Vec::new();
+            for (index, name) in AUDIT_CAPABILITIES.into_iter().enumerate() {
+                previous
+                    .capabilities
+                    .insert(name.to_owned(), ConditionValue::Known(state(before, index)));
+                target
+                    .capabilities
+                    .insert(name.to_owned(), ConditionValue::Known(state(after, index)));
+                if state(before, index) == Capability::Enabled
+                    && state(after, index) == Capability::Disabled
+                {
+                    expected.push(name);
+                }
+            }
+            let transitions = assess(&previous, &target, &[], &counts(0, 0), context(1, 2, 10));
+            if expected.is_empty() {
+                assert!(
+                    transitions.is_empty(),
+                    "{before:02b} to {after:02b} removes nothing"
+                );
+            } else {
+                let [transition] = transitions.as_slice() else {
+                    panic!("{before:02b} to {after:02b} starts one transition: {transitions:?}");
+                };
+                assert_eq!(
+                    transition.affected,
+                    removed(&expected),
+                    "{before:02b} to {after:02b}"
+                );
+                assert_eq!(transition.started_at, at(10));
+                assert_eq!(transition.deadline, at(60));
+                assert!(transition.affected.check_entries().is_ok());
+                round_trip(transition);
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_audit_streaming_then_collection_keeps_independent_deadlines() {
+    let both = enabling(&AUDIT_CAPABILITIES);
+    let collection_only = enabling(&[AUDIT_LOG]);
+    let neither = enabling(&[]);
+
+    let first = assess(
+        &both,
+        &collection_only,
+        &[],
+        &counts(0, 0),
+        context(1, 2, 10),
+    );
+    let [streaming_grace] = first.as_slice() else {
+        panic!("one transition keeps audit.log.streaming: {first:?}");
+    };
+    assert_eq!(streaming_grace.affected, removed(&[AUDIT_LOG_STREAMING]));
+    assert_eq!(streaming_grace.started_at, at(10));
+    assert_eq!(streaming_grace.deadline, at(60));
+
+    let second = assess(
+        &collection_only,
+        &neither,
+        std::slice::from_ref(streaming_grace),
+        &counts(0, 0),
+        context(2, 3, 30),
+    );
+    let [collection_grace] = second.as_slice() else {
+        panic!("one transition keeps audit.log: {second:?}");
+    };
+    assert_eq!(
+        collection_grace.affected,
+        removed(&[AUDIT_LOG]),
+        "audit.log.streaming is already disabled under its grace and is not removed again"
+    );
+    assert_eq!(collection_grace.started_at, at(30));
+    assert_eq!(collection_grace.deadline, at(80));
+    assert_ne!(
+        collection_grace.transition_id,
+        streaming_grace.transition_id
+    );
+    assert_eq!(
+        streaming_grace.deadline,
+        at(60),
+        "removing audit.log later leaves audit.log.streaming's deadline unchanged"
+    );
+}

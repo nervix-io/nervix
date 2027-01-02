@@ -442,9 +442,9 @@ fn typed_scope(world: &mut ScenarioWorld) {
         panic!("the completed licensing observation is a page");
     };
     assert_eq!(page.unit_count, 1);
-    // One summary row and one per catalog capability (licensing.dummy, storage.encryption and its
-    // four external key providers), no transition.
-    assert_eq!(page.counts.rows, 7);
+    // One summary row and one per catalog capability (licensing.dummy, storage.encryption, its
+    // four external key providers, audit.log and audit.log.streaming), no transition.
+    assert_eq!(page.counts.rows, 9);
     assert_eq!(page.counts.branches, 0);
     let section_names: Vec<&str> = page.units[0]
         .sections

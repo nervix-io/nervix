@@ -160,7 +160,7 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     assert license_inspection.rejection_detail is None and license_inspection.table is None
     license_counts = license_inspection.counts
     assert isinstance(license_counts, nx.InspectionCounts)
-    assert (license_counts.branches, license_counts.rows) == (0, 7) and license_counts.bytes > 0
+    assert (license_counts.branches, license_counts.rows) == (0, 9) and license_counts.bytes > 0
     assert license_counts.private_state_bytes is None
     assert license_counts.shared_state_input_bytes is None
     assert license_inspection.unit_count == 1
@@ -170,7 +170,7 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     assert license_unit.owner == license_unit.origin_node and license_unit.origin_incarnation > 0
     assert isinstance(license_unit.replicas, list) and len(license_unit.origin_fingerprint) == 32
     assert license_unit.origin_generation >= 0 and license_unit.origin_revision >= 0
-    assert license_unit.origin_stage == nx.InspectionStage.STORED and license_unit.counts.rows == 7
+    assert license_unit.origin_stage == nx.InspectionStage.STORED and license_unit.counts.rows == 9
     summary, _, transitions = license_unit.sections
     assert isinstance(summary, nx.InspectionSection)
     assert summary.name == "summary" and summary.omitted_rows == 0
