@@ -96,15 +96,19 @@ fn items(kind: &MessageDescriptor, values: &[i64]) -> ProtoValue {
     ProtoValue::Message(record)
 }
 
-fn rows(schema: &DescriptorProto) -> Vec<Vec<u8>> {
-    let pool = DescriptorPool::from_file_descriptor_set(FileDescriptorSet {
+fn pool(schema: &DescriptorProto) -> DescriptorPool {
+    DescriptorPool::from_file_descriptor_set(FileDescriptorSet {
         file: vec![FileDescriptorProto {
             name: Some("reading.proto".to_owned()),
             message_type: vec![schema.clone()],
             ..FileDescriptorProto::default()
         }],
     })
-    .assured("the local write fixture defines a self-contained protobuf descriptor");
+    .assured("the local write fixture defines a self-contained protobuf descriptor")
+}
+
+fn rows(schema: &DescriptorProto) -> Vec<Vec<u8>> {
+    let pool = pool(schema);
     let kind = pool
         .get_message_by_name("Reading")
         .assured("the descriptor defines Reading");
@@ -249,6 +253,40 @@ pub async fn default_stream(
         append_all(fixture, vec![first, second]).await?;
         verify_rows(reader, dataset, table).await?;
     }
+    Ok(())
+}
+
+/// One stream carries as much as its writer has. A proxy in front of the service must not count the
+/// appends of a stream against its limit for one request.
+pub async fn long_stream(
+    fixture: &Fixture,
+    setup: &RestClient,
+    reader: &RestClient,
+    dataset: &str,
+) -> io::Result<()> {
+    const TABLE: &str = "long_stream";
+    const ROW_BYTES: usize = 256 * 1024;
+    const APPENDS: usize = 5;
+
+    let schema = descriptor();
+    let kind = pool(&schema)
+        .get_message_by_name("Reading")
+        .assured("the descriptor defines Reading");
+    let mut row = DynamicMessage::new(kind);
+    row.set_field_by_name("label", ProtoValue::String("large".to_owned()));
+    row.set_field_by_name("octets", ProtoValue::Bytes(vec![7; ROW_BYTES].into()));
+    let encoded = vec![row.encode_to_vec(); 2];
+
+    create_table(setup, dataset, TABLE, columns()).await?;
+    let stream = fixture.prepare_default_stream(dataset, TABLE).await?;
+    let request = append(&stream.name, Some(schema), encoded);
+    append_all(fixture, vec![request; APPENDS]).await?;
+
+    let sql = format!(
+        "SELECT COUNT(*) FROM `{PROJECT}.{dataset}.{TABLE}` WHERE LENGTH(octets) = {ROW_BYTES}"
+    );
+    let stored = query(reader, &sql).await?["rows"][0]["f"][0]["v"].clone();
+    assert_eq!(stored, json!((2 * APPENDS).to_string()));
     Ok(())
 }
 

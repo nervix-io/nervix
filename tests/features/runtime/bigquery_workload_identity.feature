@@ -368,6 +368,39 @@ Feature: BigQuery sign-in with the machine's own Google identity
       """
     And only Google's local stand-ins were contacted, each with its own tokens alone
 
+  # An operator who looks into a failing sign-in can turn on the levels of the log that the server
+  # leaves off. The libraries of a sign-in then record what they send and what they read, and that
+  # log must hold no token either.
+  Scenario: No token is in the log of a server under the trace filter "trace"
+    Given Google lets every machine act as service account "{{writer}}"
+    And BigQuery lets service account "{{writer}}" write
+    And a 1 node nervix-server process cluster is started on Google Cloud with trace filter "trace"
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      {{intake}}
+      {{client}}
+      {{archive_readings}}
+      START;
+      """
+    When server process node "node-1" eventually acknowledges http payload with host "readings.example.com" path "/confirmed"
+      """
+      {"device_id":"therm-1","temperature":20.0}
+      """
+    # Google no longer accepts the token the server holds, so the next write signs in again.
+    And Google revokes every account token
+    And server process node "node-1" acknowledges one http payload with host "readings.example.com" path "/confirmed"
+      """
+      {"device_id":"therm-1","temperature":21.0}
+      """
+    Then Google has issued at least 2 account tokens and 1 machine tokens
+    And the log of server process node "node-1" holds lines of each of "reqsign_google, reqwest, hyper_util::client, rustls::client, h2, tonic::transport::channel"
+    And no token and no answer text of Google's is in a log, a metric or the output of these Plexus commands
+      """
+      DESCRIBE EMITTER archive_readings;
+      """
+    And only Google's local stand-ins were contacted, each with its own tokens alone
+
   # A writer signs in as the machine of the server it runs on. After a move that is another machine,
   # and Google decides about each machine on its own.
   Scenario: A BigQuery writer that moves signs in as the machine of its new server

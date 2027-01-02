@@ -69,6 +69,7 @@ async fn bigquery_fixture_publishes_its_verified_origins() {
                 rest::lookups_and_jobs(provision, observe, &dataset).await?;
                 rest::collection_shapes(observe).await?;
                 write::default_stream(fixture, provision, observe, &dataset).await?;
+                write::long_stream(fixture, provision, observe, &dataset).await?;
                 write::work_at_the_same_time(fixture, provision, observe, &dataset).await
             })
             .await?;

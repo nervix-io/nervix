@@ -3771,10 +3771,19 @@ how much of its life was left, and with which account and scopes it was asked fo
 `Then only Google's local stand-ins were contacted, each with its own tokens alone` ends such a
 scenario. It fails if a token reached another service, if a request differs from what Google
 documents, if anything called the decoy listener, or if a server process asked the DNS authority for
-a name that no stand-in has. A real call to Google would need such a lookup. Every token and every
-refusal carries a mark of its scenario, and
+a name that no stand-in has. A real call to Google would need such a lookup. Unit tests beside the
+stand-ins set off each of their alarms on purpose, so a scenario that raises none has shown that
+nothing of the kind happened.
+
+Every token and every refusal carries a mark of its scenario, and
 `Then no token and no answer text of Google's is in a log, a metric or the output of these Plexus
 commands` looks for the marks.
+
+A server leaves the detailed levels of its log off, so its usual log says nothing about what a
+library would write there. `… is started on Google Cloud with trace filter "trace"` turns every level
+on for one scenario, and `Then the log of server process node "node-1" holds lines of each of "…"`
+names the libraries of a sign-in whose lines have to be in the log before the search for a token
+proves anything about them.
 
 ### Elasticsearch
 

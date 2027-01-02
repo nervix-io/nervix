@@ -5024,7 +5024,7 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter and ingestor on every status their `ON RESPONSE` arms call `RETRY`, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and, on `429` and `503`, the PROMETHEUS QUERY ingestor and the BIGQUERY TABLE emitter, in its table check and in its client's sign-in |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter and ingestor on every status their `ON RESPONSE` arms call `RETRY`, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, the two Elasticsearch emitters on an answer that refuses the request or one of its documents for now, and, on `429` and `503`, the PROMETHEUS QUERY ingestor, the SNOWFLAKE TABLE emitter and the BIGQUERY TABLE emitter, in its table check and in its client's sign-in |
 | `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable, and the BIGQUERY TABLE emitter on a refused append |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 
@@ -5037,9 +5037,9 @@ does any other value (fractional seconds, a signed number, a date in a zone othe
 number beyond 64 bits, a date already past or after 2262, and a delay that would end after 2262.
 A wait of zero states no hint either. `BackoffHint::slow_down` reads the hint of an HTTP answer
 asking its client to slow down, a `429 Too Many Requests` or a `503 Service Unavailable`, and of no
-other status; the PROMETHEUS QUERY ingestor and the BIGQUERY TABLE emitter read their answers' hints
-so. An HTTP REQUEST entity reads the hint of every status its `ON RESPONSE` arms call `RETRY` with
-`BackoffHint::retry_after`. No connector parses `Retry-After` itself.
+other status; the PROMETHEUS QUERY ingestor and the SNOWFLAKE TABLE and BIGQUERY TABLE emitters read
+their answers' hints so. An HTTP REQUEST entity reads the hint of every status its `ON RESPONSE` arms
+call `RETRY` with `BackoffHint::retry_after`. No connector parses `Retry-After` itself.
 
 A connector attaches the hint to a transient failure report. The host applies it within the
 entity's own schedule.

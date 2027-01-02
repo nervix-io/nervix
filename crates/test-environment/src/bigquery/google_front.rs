@@ -23,6 +23,8 @@
 //! any other service is recorded as a violation, as is every request no client has a reason to
 //! send.
 
+#[cfg(test)]
+mod alarm_tests;
 mod answers;
 mod appends;
 mod record;
@@ -99,9 +101,20 @@ struct Forward {
     to: SocketAddr,
 }
 
-impl GoogleFront {
+/// The stand-ins on loopback ports that need no privilege. The forwarder passes the connections of
+/// their real addresses on to these.
+struct StandIns {
+    https: SocketAddr,
+    /// Where the metadata server of each machine listens, by the machine's name.
+    metadata: BTreeMap<String, SocketAddr>,
+    decoy: SocketAddr,
+    ca_pem: String,
+    state: Arc<FrontState>,
+    entries: Vec<AbortOnDropHandle<()>>,
+}
+
+impl StandIns {
     async fn start(
-        scope: String,
         machines: Vec<String>,
         rest: RestClient,
         writer: BigQueryWriteClient<Channel>,
@@ -138,12 +151,8 @@ impl GoogleFront {
             state.clone(),
         )))];
 
-        let address = fixture_address();
         let https = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let mut forwards = vec![Forward {
-            from: SocketAddr::from((address, HTTPS_PORT)),
-            to: https.local_addr()?,
-        }];
+        let https_address = https.local_addr()?;
         entries.push(AbortOnDropHandle::new(spawn(serve_https(
             https,
             trusted,
@@ -151,20 +160,55 @@ impl GoogleFront {
             state.clone(),
         ))));
 
-        let mut metadata_addresses = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
         for machine in machines {
             consume_budget().await;
-            let metadata_address = fixture_address();
             let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            forwards.push(Forward {
-                from: SocketAddr::from((metadata_address, HTTP_PORT)),
-                to: http.local_addr()?,
-            });
+            metadata.insert(machine.clone(), http.local_addr()?);
             entries.push(AbortOnDropHandle::new(spawn(serve_metadata(
                 http,
-                machine.clone(),
+                machine,
                 state.clone(),
             ))));
+        }
+        Ok(Self {
+            https: https_address,
+            metadata,
+            decoy: decoy_address,
+            ca_pem,
+            state,
+            entries,
+        })
+    }
+}
+
+impl GoogleFront {
+    async fn start(
+        scope: String,
+        machines: Vec<String>,
+        rest: RestClient,
+        writer: BigQueryWriteClient<Channel>,
+    ) -> io::Result<Self> {
+        let StandIns {
+            https,
+            metadata,
+            decoy,
+            ca_pem,
+            state,
+            entries,
+        } = StandIns::start(machines, rest, writer).await?;
+        let address = fixture_address();
+        let mut forwards = vec![Forward {
+            from: SocketAddr::from((address, HTTPS_PORT)),
+            to: https,
+        }];
+        let mut metadata_addresses = BTreeMap::new();
+        for (machine, listener) in metadata {
+            let metadata_address = fixture_address();
+            forwards.push(Forward {
+                from: SocketAddr::from((metadata_address, HTTP_PORT)),
+                to: listener,
+            });
             metadata_addresses.insert(machine, metadata_address);
         }
 
@@ -173,7 +217,7 @@ impl GoogleFront {
         Ok(Self {
             address,
             metadata_addresses,
-            decoy: decoy_address,
+            decoy,
             ca_pem,
             state,
             environment,
@@ -275,7 +319,7 @@ impl GoogleFront {
 
     /// What of a token or of an answer's text `text` repeats, by what it is rather than its value.
     #[must_use]
-    pub fn leaks_in(&self, text: &str) -> Vec<&'static str> {
+    pub fn leaks_in(text: &str) -> Vec<&'static str> {
         let mut leaks = Vec::new();
         if text.contains(SECRET_PREFIX) {
             leaks.push("a token");

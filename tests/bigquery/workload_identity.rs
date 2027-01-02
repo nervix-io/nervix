@@ -183,6 +183,13 @@ impl ScenarioWorld {
     fn google(&self) -> &GoogleFront {
         &self.google_cloud().front
     }
+
+    /// Starts the scenario's server processes, each on a machine of Google Cloud of its own.
+    async fn start_on_google_cloud(&mut self, node_count: usize, options: &[ServerProcessOption]) {
+        let machines = self.google_cloud().machines(node_count);
+        self.start_process_cluster_on(node_count, options, machines)
+            .await;
+    }
 }
 
 fn token_kind(name: &str) -> TokenKind {
@@ -224,12 +231,27 @@ async fn given_process_cluster_is_started_on_google_cloud(
     world: &mut ScenarioWorld,
     node_count: usize,
 ) {
-    let cloud = world.google_cloud();
-    let options = cloud.process_options();
-    let machines = cloud.machines(node_count);
-    world
-        .start_process_cluster_on(node_count, &options, machines)
-        .await;
+    let options = world.google_cloud().process_options();
+    world.start_on_google_cloud(node_count, &options).await;
+}
+
+/// The trace filter is the operator's `RUST_LOG`, which the fixture otherwise removes from the
+/// environment of every server process.
+#[given(
+    expr = "a {int} node nervix-server process cluster is started on Google Cloud with trace \
+            filter {string}"
+)]
+async fn given_process_cluster_is_started_on_google_cloud_with_trace_filter(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+    filter: String,
+) {
+    let mut options = world.google_cloud().process_options();
+    options.push(ServerProcessOption::Environment {
+        variable: "RUST_LOG".to_owned(),
+        value: filter,
+    });
+    world.start_on_google_cloud(node_count, &options).await;
 }
 
 #[given(expr = "Google issues machine tokens for {string} and account tokens for {string}")]
@@ -617,6 +639,23 @@ fn then_only_stand_ins_were_contacted(world: &mut ScenarioWorld) {
     }
 }
 
+/// A log without a line of a library proves nothing about what that library would write.
+#[then(expr = "the log of server process node {string} holds lines of each of {string}")]
+fn then_member_log_holds_lines_of(world: &mut ScenarioWorld, node_id: String, libraries: String) {
+    let log = world
+        .server_process_cluster
+        .as_ref()
+        .verified("a preceding step started a real-process cluster")
+        .log(&node_id)
+        .unwrap_or_else(|error| panic!("the log of {node_id} cannot be read: {error}"));
+    for library in libraries.split(", ") {
+        assert!(
+            log.contains(&format!(" {library}::")),
+            "the log of {node_id} holds no line of {library}"
+        );
+    }
+}
+
 /// Reads every place an operator looks at: the processes' logs, their metrics and the output of
 /// the commands in the docstring.
 #[then(
@@ -652,7 +691,7 @@ async fn then_nothing_of_googles_leaked(world: &mut ScenarioWorld, step: &Step) 
     }
     for (place, text) in read {
         assert!(!text.is_empty(), "{place} is empty, so it proves nothing");
-        let leaks = world.google().leaks_in(&text);
+        let leaks = GoogleFront::leaks_in(&text);
         assert!(leaks.is_empty(), "{place} holds {leaks:?}");
     }
 }

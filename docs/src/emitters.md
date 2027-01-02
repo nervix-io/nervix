@@ -4618,9 +4618,9 @@ Nervix reads neither `GOOGLE_APPLICATION_CREDENTIALS` nor the login of the `gclo
 sign-in request through a proxy, follows no redirect, and never tries another identity after a
 failure. It asks for the service account's token with two scopes only:
 `https://www.googleapis.com/auth/bigquery.insertdata` and
-`https://www.googleapis.com/auth/bigquery.readonly`. Tokens stay in the node's memory: no log, error,
-metric, inspection or [backup](backup-and-restore.md#protecting-secret-material-in-archives) holds
-one.
+`https://www.googleapis.com/auth/bigquery.readonly`. Tokens stay in the node's memory: no log, at any
+level, and no error, metric, inspection or
+[backup](backup-and-restore.md#protecting-secret-material-in-archives) holds one.
 
 **Changing the service account.** Name the new one in an `ALTER`. It pauses the domain until the
 writes under way have ended, and the next write signs in as the new account.
