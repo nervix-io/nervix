@@ -15,11 +15,14 @@ use std::collections::BTreeSet;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::{ConsensusError, DomainChange, DomainMutationLease, DomainPlanningInputs};
+use nervix_consensus::{
+    ConsensusConflict, ConsensusError, DomainChange, DomainMutationLease, DomainPlanningInputs,
+    DomainReadConflict, ScheduleTopologyInputs,
+};
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainPlacement, DomainStatus, Model, MoveConclusion, NodeRef,
-    NodeUnitRef, PlacementName, PlacementPolicy, QuiesceLevel, RelayName, Relocation,
-    RelocationPreferenceStrategy, ScheduledDomain, ScheduledNode,
+    ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainPlacement, DomainStatus, Model,
+    MoveConclusion, NodeRef, NodeUnitRef, PlacementName, PlacementPolicy, QuiesceLevel, RelayName,
+    Relocation, RelocationPreferenceStrategy, ScheduledDomain, ScheduledNode,
 };
 
 use super::{
@@ -33,7 +36,7 @@ use super::{
         MovePlan, MoveWriter, PlannedMoveCommit, PlannedOwnershipHandoff, command_origin,
         planned_move_change,
     },
-    schedule_planning::DomainSchedulePlanningSnapshot,
+    schedule_planning::{DomainSchedulePlanningSnapshot, SchedulePlanningStale},
     session_service::SessionServiceImpl,
 };
 use crate::registry::{
@@ -222,6 +225,29 @@ impl SessionServiceImpl {
             ));
         }
 
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(result) = self
+                .attempt_relocation_once(domain, &relocation, mutation)
+                .await
+            {
+                return result;
+            }
+        }
+    }
+
+    /// Runs one planning, handoff and commit attempt for `RELOCATE`.
+    ///
+    /// Returns `None` when a counted node's run, eligibility, membership, or unit record changed
+    /// between planning and commit so the caller plans again against the updated cluster state.
+    /// Ends the command whenever the new plan says the move is impossible, Models or domain
+    /// configuration changed, leadership was lost, or the move succeeded.
+    async fn attempt_relocation_once(
+        &self,
+        domain: &DomainName,
+        relocation: &Relocation,
+        mutation: Option<&DomainMutationLease>,
+    ) -> Option<CommandResult> {
         // A command a new leader resumes answers with the moves it already made, whichever leader
         // finished them, and plans again only when none of them switched: a move of its that has
         // not switched is continued by this run when it plans the same move.
@@ -234,9 +260,9 @@ impl SessionServiceImpl {
         // that has not switched is this run's to continue or end.
         self.wait_for_domain_moves_to_end(domain, command_origin(mutation))
             .await;
-        let plan = match self.plan_relocation(domain, &relocation).await {
+        let plan = match self.plan_relocation(domain, relocation).await {
             Ok(plan) => plan,
-            Err(error) => return command_error(format!("{error:#}")),
+            Err(error) => return Some(command_error(format!("{error:#}"))),
         };
         let total = plan.members.len();
         let switched = ended
@@ -245,19 +271,19 @@ impl SessionServiceImpl {
             .map(|ended| ended.units.len())
             .sum::<usize>();
         if switched > 0 {
-            return command_ok(format!(
+            return Some(command_ok(format!(
                 "relocated {switched} of {total} execution unit(s) onto node '{}'\n{}",
                 plan.destination,
                 plan.render()
-            ));
+            )));
         }
         let moved = plan.moved_count();
         let Some(mut planned_schedule) = plan.schedule.clone() else {
-            return command_ok(format!(
+            return Some(command_ok(format!(
                 "relocated 0 of {total} execution unit(s) onto node '{}'\n{}",
                 plan.destination,
                 plan.render()
-            ));
+            )));
         };
 
         #[cfg(feature = "testing")]
@@ -273,23 +299,8 @@ impl SessionServiceImpl {
         )
         .await;
         let change = planned_move_change(&plan.inputs, &planned_schedule);
-        if let Err(error) = self.validate_domain_reads(&change.reads) {
-            return command_error(format!(
-                "failed to commit the relocation onto node '{}' for domain '{}': {error}",
-                plan.destination,
-                domain.as_str()
-            ));
-        }
-        if let Err(error) = plan
-            .planning
-            .validate_eligibility(self, change.reads.counted_nodes())
-            .await
-        {
-            return command_error(format!(
-                "failed to commit the relocation onto node '{}' for domain '{}': {error}",
-                plan.destination,
-                domain.as_str()
-            ));
+        if let Some(result) = self.validate_relocation_plan(domain, &plan, &change).await {
+            return result;
         }
         let mut handoff = if moved > 0 {
             match self
@@ -306,21 +317,22 @@ impl SessionServiceImpl {
             {
                 Ok(handoff) => handoff,
                 Err(error) => {
-                    // A begin consensus refused answers as the commit it stands for would.
                     if let Some(refusal) = error.downcast_ref::<ConsensusError>() {
-                        return self
-                            .consensus_error_response(
-                                refusal,
-                                format!(
-                                    "failed to commit the relocation onto node '{}' for domain \
-                                     '{}'",
-                                    plan.destination,
-                                    domain.as_str()
-                                ),
-                            )
-                            .await;
+                        if Self::consensus_refusal_allows_replan(refusal) {
+                            tracing::debug!(
+                                domain = domain.as_str(),
+                                destination = %plan.destination,
+                                reason = %ConsensusError::report_message(&error),
+                                "re-planning relocation after move begin refusal"
+                            );
+                            return None;
+                        }
+                        return Some(
+                            self.refused_relocation_begin(&plan.destination, domain, &error)
+                                .await,
+                        );
                     }
-                    return command_error(format!("{error:#}"));
+                    return Some(command_error(format!("{error:#}")));
                 }
             }
         } else {
@@ -330,6 +342,8 @@ impl SessionServiceImpl {
             .commit_relocated_schedule(handoff.as_ref(), change, mutation)
             .await
         {
+            let skipped_node =
+                Self::skipped_lost_run_conflict(handoff.as_ref(), error.current_context()).cloned();
             if let Some(handoff) = handoff.take() {
                 self.abort_planned_ownership_handoff(
                     handoff,
@@ -338,11 +352,96 @@ impl SessionServiceImpl {
                 )
                 .await;
             }
-            return self
-                .refused_relocation_commit(&plan.destination, domain, &error)
-                .await;
+            if Self::consensus_refusal_allows_replan(error.current_context()) {
+                if let Some(skipped_node) = skipped_node
+                    && !self
+                        .wait_for_skipped_participant_change(&plan.inputs, &skipped_node)
+                        .await
+                {
+                    return Some(
+                        self.refused_relocation_commit(&plan.destination, domain, &error)
+                            .await,
+                    );
+                }
+                tracing::debug!(
+                    domain = domain.as_str(),
+                    destination = %plan.destination,
+                    reason = %ConsensusError::report_message(&error),
+                    "re-planning relocation after schedule commit refusal"
+                );
+                return None;
+            }
+            return Some(
+                self.refused_relocation_commit(&plan.destination, domain, &error)
+                    .await,
+            );
         }
 
+        Some(
+            self.finish_committed_relocation(domain, &plan, moved, total, handoff)
+                .await,
+        )
+    }
+
+    /// Re-checks committed reads and local run eligibility before beginning a planned move.
+    ///
+    /// Returns `None` when validation passed, `Some(None)` to trigger a fresh plan, or
+    /// `Some(Some(result))` to fail the command immediately.
+    async fn validate_relocation_plan(
+        &self,
+        domain: &DomainName,
+        plan: &RelocationPlan,
+        change: &DomainChange,
+    ) -> Option<Option<CommandResult>> {
+        if let Err(error) = self.validate_domain_reads(&change.reads) {
+            if Self::stale_planning_allows_replan(error.current_context()) {
+                tracing::debug!(
+                    domain = domain.as_str(),
+                    destination = %plan.destination,
+                    reason = %format_args!("{error:#}"),
+                    "re-planning relocation after pre-begin read check failed"
+                );
+                return Some(None);
+            }
+            return Some(Some(command_error(format!(
+                "failed to commit the relocation onto node '{}' for domain '{}': {error}",
+                plan.destination,
+                domain.as_str()
+            ))));
+        }
+        if let Err(error) = plan
+            .planning
+            .validate_eligibility(self, change.reads.counted_nodes())
+            .await
+        {
+            if Self::stale_planning_allows_replan(error.current_context()) {
+                tracing::debug!(
+                    domain = domain.as_str(),
+                    destination = %plan.destination,
+                    reason = %format_args!("{error:#}"),
+                    "re-planning relocation after pre-begin eligibility check failed"
+                );
+                return Some(None);
+            }
+            return Some(Some(command_error(format!(
+                "failed to commit the relocation onto node '{}' for domain '{}': {error}",
+                plan.destination,
+                domain.as_str()
+            ))));
+        }
+        None
+    }
+
+    /// Activates the committed relocation schedule, completes the ownership handoff, and renders
+    /// the command's final answer.
+    async fn finish_committed_relocation(
+        &self,
+        domain: &DomainName,
+        plan: &RelocationPlan,
+        moved: usize,
+        total: usize,
+        handoff: Option<PlannedOwnershipHandoff>,
+    ) -> CommandResult {
         let mut local_activation_error = self.apply_current_cluster_state().await.err();
         // The hold spans planning through release, which is what the operator waited for.
         let hold_duration = handoff.as_ref().map(|handoff| handoff.started_at.elapsed());
@@ -407,6 +506,146 @@ impl SessionServiceImpl {
             ));
         }
         command_ok(message)
+    }
+
+    /// Whether a pre-begin stale-planning check should cause `RELOCATE` to plan again instead of
+    /// failing immediately.
+    const fn stale_planning_allows_replan(stale: &SchedulePlanningStale) -> bool {
+        match stale {
+            SchedulePlanningStale::Read(conflict) => Self::read_conflict_allows_replan(conflict),
+            SchedulePlanningStale::Eligibility { .. } => true,
+        }
+    }
+
+    /// Whether a consensus refusal on a move begin or schedule switch should cause `RELOCATE` to
+    /// plan again instead of failing immediately.
+    const fn consensus_refusal_allows_replan(error: &ConsensusError) -> bool {
+        match error {
+            ConsensusError::Conflict(ConsensusConflict::DomainReads { cause }) => {
+                Self::read_conflict_allows_replan(cause)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a `DomainReadConflict` reflects cluster-node or unit-record churn that a fresh
+    /// relocation plan should re-evaluate, rather than a change to the domain's Models,
+    /// configuration, resources, parameters, or hostnames.
+    const fn read_conflict_allows_replan(conflict: &DomainReadConflict) -> bool {
+        match conflict {
+            DomainReadConflict::Run { .. }
+            | DomainReadConflict::Eligibility { .. }
+            | DomainReadConflict::Membership { .. }
+            | DomainReadConflict::Voters { .. }
+            | DomainReadConflict::Unit { .. } => true,
+            DomainReadConflict::Domain(_)
+            | DomainReadConflict::Resources(_)
+            | DomainReadConflict::Schedule(_)
+            | DomainReadConflict::Parameters(_)
+            | DomainReadConflict::Hostname { .. } => false,
+        }
+    }
+
+    /// If `error` refused the switch because a gate-only participant that the handoff skipped as
+    /// lost did not match consensus's run reading, returns that participant's node name.
+    fn skipped_lost_run_conflict<'a>(
+        handoff: Option<&PlannedOwnershipHandoff>,
+        error: &'a ConsensusError,
+    ) -> Option<&'a ClusterNodeName> {
+        let ConsensusError::Conflict(ConsensusConflict::DomainReads {
+            cause: DomainReadConflict::Run { node, .. },
+        }) = error
+        else {
+            return None;
+        };
+        let handoff = handoff?;
+        handoff
+            .skipped_lost_participants()
+            .contains(node)
+            .then_some(node)
+    }
+
+    /// Waits without a timer until consensus changes its topology reading for `skipped_node`,
+    /// this node loses leadership, or `skipped_node` reappears or restarts in live gossip.
+    ///
+    /// Returns `false` if this node is shutting down so the caller stops retrying.
+    async fn wait_for_skipped_participant_change(
+        &self,
+        inputs: &DomainPlanningInputs,
+        skipped_node: &ClusterNodeName,
+    ) -> bool {
+        let planned_state = node_topology_run_state(inputs.topology(), skipped_node);
+        let mut placement = self.inner.consensus.subscribe_placement_inputs();
+        let mut topology = self.inner.consensus.subscribe_topology();
+        let mut live_nodes = self.inner.cluster.subscribe_live_node_states().await;
+        let local_node = self.inner.consensus.local_node_id().clone();
+        let mut last_live_incarnation = self.inner.cluster.live_node_incarnation(skipped_node);
+
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            drop(placement.borrow_and_update());
+            topology.mark_seen();
+            drop(live_nodes.borrow_and_update());
+
+            if self.inner.drain_support_shutdown.is_cancelled() {
+                return false;
+            }
+            let current_topology = self.inner.consensus.schedule_topology();
+            if node_topology_run_state(&current_topology, skipped_node) != planned_state {
+                return true;
+            }
+            if topology
+                .leader_tenure()
+                .is_none_or(|tenure| tenure.leader_id() != &local_node)
+            {
+                return true;
+            }
+            let current_live = self.inner.cluster.live_node_incarnation(skipped_node);
+            if current_live != last_live_incarnation {
+                if current_live.is_some() {
+                    return true;
+                }
+                last_live_incarnation = None;
+            }
+
+            nervix_primitives::select! {
+                _ = self.inner.drain_support_shutdown.cancelled() => return false,
+                changed = placement.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                }
+                changed = topology.changed() => {
+                    if !changed {
+                        return false;
+                    }
+                }
+                changed = live_nodes.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Answers a relocation whose move begin consensus did not accept, keeping the consensus
+    /// refusal reason in the command's message.
+    async fn refused_relocation_begin<C: error_stack::Context>(
+        &self,
+        destination: &ClusterNodeName,
+        domain: &DomainName,
+        error: &Report<C>,
+    ) -> CommandResult {
+        let Some(refusal) = error.downcast_ref::<ConsensusError>() else {
+            return command_error(format!("{error:#}"));
+        };
+        let message = format!(
+            "failed to commit the relocation onto node '{destination}' for domain '{}': {}",
+            domain.as_str(),
+            ConsensusError::report_message(error)
+        );
+        self.consensus_error_response(refusal, message).await
     }
 
     /// Proposes the relocation's change under the domain mutation the command holds.
@@ -924,6 +1163,19 @@ fn relay_without_materialized_state(node: &ScheduledNode) -> bool {
     matches!(node.config.as_ref(), Model::Relay(relay) if relay.materialized_state.is_none())
 }
 
+fn node_topology_run_state(
+    topology: &ScheduleTopologyInputs,
+    node: &ClusterNodeName,
+) -> (bool, bool, Option<ClusterNodeIncarnation>) {
+    let member = topology.members().contains(node);
+    let lost = topology.lost_runs().iter().any(|run| run.node_id() == node);
+    let incarnation = topology
+        .records()
+        .get(node)
+        .map(|record| record.record.identity().incarnation());
+    (member, lost, incarnation)
+}
+
 fn format_node_list(nodes: &[ClusterNodeName]) -> String {
     if nodes.is_empty() {
         "-".to_string()
@@ -1341,6 +1593,179 @@ mod tests {
             "failed to commit the relocation onto node 'node-2' for domain 'default': consensus \
              state changed: schedule changed"
         );
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).expect("remove the throwaway database");
+    }
+
+    #[test]
+    fn replan_classification_retries_node_and_unit_churn_but_not_model_or_config_changes() {
+        let domain = DomainName::parse("default").expect("valid domain");
+        let node = node_name("node-3");
+        let unit = NodeUnitRef::new(member("route"), Unit::SINGLE);
+        let vhost = nervix_models::VhostName::parse("api").expect("valid vhost");
+
+        for replannable in [
+            DomainReadConflict::Run {
+                domain: domain.clone(),
+                node: node.clone(),
+            },
+            DomainReadConflict::Eligibility {
+                domain: domain.clone(),
+                node: node.clone(),
+            },
+            DomainReadConflict::Membership {
+                domain: domain.clone(),
+                node: node.clone(),
+            },
+            DomainReadConflict::Voters {
+                domain: domain.clone(),
+                node: node.clone(),
+            },
+            DomainReadConflict::Unit {
+                domain: domain.clone(),
+                unit,
+            },
+        ] {
+            assert!(
+                SessionServiceImpl::read_conflict_allows_replan(&replannable),
+                "expected {replannable:?} to trigger re-planning"
+            );
+            assert!(SessionServiceImpl::stale_planning_allows_replan(
+                &SchedulePlanningStale::Read(replannable.clone())
+            ));
+            assert!(SessionServiceImpl::consensus_refusal_allows_replan(
+                &ConsensusError::Conflict(ConsensusConflict::DomainReads { cause: replannable })
+            ));
+        }
+
+        assert!(SessionServiceImpl::stale_planning_allows_replan(
+            &SchedulePlanningStale::Eligibility {
+                domain: domain.clone(),
+            }
+        ));
+
+        for terminal in [
+            DomainReadConflict::Domain(domain.clone()),
+            DomainReadConflict::Resources(domain.clone()),
+            DomainReadConflict::Schedule(domain.clone()),
+            DomainReadConflict::Parameters(domain.clone()),
+            DomainReadConflict::Hostname {
+                domain: domain.clone(),
+                vhost: vhost.clone(),
+                hostname: "example.test".to_string(),
+                owner_domain: domain.clone(),
+                owner_vhost: vhost,
+            },
+        ] {
+            assert!(
+                !SessionServiceImpl::read_conflict_allows_replan(&terminal),
+                "expected {terminal:?} to end the relocation immediately"
+            );
+            assert!(!SessionServiceImpl::stale_planning_allows_replan(
+                &SchedulePlanningStale::Read(terminal.clone())
+            ));
+            assert!(!SessionServiceImpl::consensus_refusal_allows_replan(
+                &ConsensusError::Conflict(ConsensusConflict::DomainReads { cause: terminal })
+            ));
+        }
+
+        assert!(!SessionServiceImpl::consensus_refusal_allows_replan(
+            &ConsensusError::RaftWrite
+        ));
+        assert!(!SessionServiceImpl::consensus_refusal_allows_replan(
+            &ConsensusError::LeadershipLost {
+                observed: nervix_consensus::LeadershipObservation::NoLeader,
+            }
+        ));
+    }
+
+    #[nervix_primitives::test]
+    async fn a_begin_refused_by_consensus_keeps_its_reason_and_redirects_on_leadership_loss() {
+        use nervix_consensus::LeadershipObservation;
+
+        use crate::application::{
+            command_result::{CommandDisposition, LeaderRedirect, NodeLocation},
+            test_fixtures::{TestService, build_test_service},
+        };
+
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(true).await;
+        let domain = DomainName::parse("default").expect("valid domain");
+        let destination = node_name("node-2");
+
+        let begin_conflict =
+            Report::new(ConsensusError::Conflict(ConsensusConflict::DomainReads {
+                cause: DomainReadConflict::Schedule(domain.clone()),
+            }))
+            .change_context(DomainAlterError::EntityGate {
+                domain: domain.clone(),
+                operation: "ownership handoff",
+                reason: "failed to record move begin".to_string(),
+            });
+        let answer = service
+            .refused_relocation_begin(&destination, &domain, &begin_conflict)
+            .await;
+        assert_eq!(answer.disposition, CommandDisposition::Failed);
+        assert_eq!(
+            answer.message,
+            "failed to commit the relocation onto node 'node-2' for domain 'default': consensus \
+             state changed: domain 'default' schedule changed"
+        );
+
+        let observed_leader = node_name("node-3");
+        let begin_leadership_lost = Report::new(ConsensusError::LeadershipLost {
+            observed: LeadershipObservation::Leader(observed_leader.clone()),
+        })
+        .change_context(DomainAlterError::EntityGate {
+            domain: domain.clone(),
+            operation: "ownership handoff",
+            reason: "failed to record move begin".to_string(),
+        });
+        let answer = service
+            .refused_relocation_begin(&destination, &domain, &begin_leadership_lost)
+            .await;
+        assert_eq!(
+            answer.disposition,
+            CommandDisposition::NotLeader(LeaderRedirect::Leader(NodeLocation {
+                node: observed_leader,
+                grpc_url: None,
+                web_console_url: None,
+            }))
+        );
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).expect("remove the throwaway database");
+    }
+
+    #[nervix_primitives::test]
+    async fn wait_for_skipped_participant_change_stops_on_shutdown() {
+        use crate::application::test_fixtures::{TestService, build_test_service};
+
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(true).await;
+        let domain = DomainName::parse("default").expect("valid domain");
+        let inputs = service
+            .inner
+            .consensus
+            .domain_planning_inputs(&domain)
+            .await;
+        let skipped = node_name("node-3");
+        service.inner.drain_support_shutdown.cancel();
+
+        assert!(
+            !service
+                .wait_for_skipped_participant_change(&inputs, &skipped)
+                .await
+        );
+
         drop(service);
         drop(registry);
         std::fs::remove_dir_all(path).expect("remove the throwaway database");

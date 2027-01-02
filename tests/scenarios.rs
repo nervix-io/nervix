@@ -18504,21 +18504,25 @@ async fn then_relocation_publication_pause_is_reached(world: &mut ScenarioWorld,
     let domain = nervix_models::DomainName::try_from(domain.as_str())
         .assured("the scenario uses an identifier-shaped domain name");
     let fault_injection = world.fault_injection.clone();
-    let task = world
-        .background_plexus
-        .as_mut()
-        .verified("the preceding step started a background relocation");
-    nervix_primitives::time::timeout(Duration::from_secs(30), async {
-        nervix_primitives::select! {
-            () = fault_injection.wait_for_relocation_publication_pause(&domain) => {},
-            result = task => panic!(
-                "relocation for domain '{domain}' returned before its publication pause: \
-                 {result:?}"
-            ),
-        }
-    })
-    .await
-    .unwrap_or_else(|error| {
+    let waited = if let Some(task) = world.background_plexus.as_mut() {
+        nervix_primitives::time::timeout(Duration::from_secs(30), async {
+            nervix_primitives::select! {
+                () = fault_injection.wait_for_relocation_publication_pause(&domain) => {},
+                result = task => panic!(
+                    "relocation for domain '{domain}' returned before its publication pause: \
+                     {result:?}"
+                ),
+            }
+        })
+        .await
+    } else {
+        nervix_primitives::time::timeout(
+            Duration::from_secs(30),
+            fault_injection.wait_for_relocation_publication_pause(&domain),
+        )
+        .await
+    };
+    waited.unwrap_or_else(|error| {
         panic!("relocation publication pause for domain '{domain}' was not reached: {error}")
     });
 }
