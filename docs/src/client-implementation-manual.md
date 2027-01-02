@@ -1758,6 +1758,10 @@ ordered names and a JSON projection of the full verified envelope.
 
 ## Reading Cluster Users
 
+See [Cluster Users](cluster-users.md) for the operator walkthrough and
+[Cluster User Management](cluster-user-management.md) for account identity and session cutoff
+rules.
+
 Clients MUST preserve the typed `CommandOutcome.user_inspection` independently of the command's
 display message, including on a `Failed` outcome carrying `UserInspectionRefused`
 (`InvalidLimit`, `UserNotFound`, or `ReplyTooLarge`). Clients MUST NOT parse displayed text to
@@ -1899,13 +1903,15 @@ bytes and counts are full-width unsigned integers.
 
 ## Reading Typed Materialized State
 
-Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [State
-Inspection](./state-inspection.md) describes what each read means. Clients MUST retain
+Every `SHOW ... STATE` statement, `DESCRIBE LICENSE` and `SHOW OPERATIONS` return this envelope;
+[State Tables](./state-inspection.md) describes what each read means. Clients MUST retain
 `CommandOutcome.state` independently of the command message and preserve its
-`Page`-or-`Table`-or-`Rejected` distinction: for `StateTablePage`, the table name, scoped flat
+`Page`-or-`Table`-or-`Rejected` distinction: for `StateTablePage` (every `SHOW ... STATE <table>`
+statement, including `SHOW WASM PROCESSOR ... STATE <table>`), the table name, scoped flat
 columns (`Partition`, `Branch`, `State`, `OrderingKey`, `CorrelationKey`), unparametrized row
-frames, returned row count and continuation. A column's scope, not its name, tells its meaning: an
-`OrderingKey` or `CorrelationKey` column may share its name with a `State` column; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`, WASM), complete
+frames, returned row count, continuation and optional `branch_failures`. A column's scope, not its
+name, tells its meaning: an `OrderingKey` or `CorrelationKey` column may share its name with a
+`State` column; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`), complete
 counts, unit identities, owners/replicas, captured origins, section schemas, watermark positions,
 row frames and continuation; for `Rejected`, the typed reason and optional detail. A refused
 inspection has an unsuccessful command disposition while retaining its typed reason and detail.

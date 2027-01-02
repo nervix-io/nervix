@@ -824,6 +824,7 @@ checks = [
   "runtime::swap_stops::emptying::shuttle_tests::shuttle_a_processor_is_empty_once_the_branch_whose_guest_it_waits_for_has_ended",
   "runtime::swap_stops::emptying::shuttle_tests::shuttle_a_processor_is_empty_only_once_it_is_done_with_what_was_queued",
   "runtime::swap_stops::emptying::shuttle_tests::shuttle_a_processor_is_empty_only_once_its_guest_flushed_after_its_last_batch",
+  "runtime::swap_stops::emptying::shuttle_tests::shuttle_a_swap_can_keep_unread_input_once_the_branch_gives_it_back",
   "runtime::task_status::tests::shuttle_status_observers_read_coherent_error_and_retry",
   "runtime::unit_sync::copies::shuttle_tests::shuttle_a_followed_copy_misses_no_round_and_no_replacement",
   "runtime::unit_sync::owner::shuttle_tests::shuttle_a_sync_goes_on_with_the_loop_its_units_branches_are_handed_to",

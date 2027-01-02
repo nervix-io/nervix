@@ -236,7 +236,7 @@ created, with the field named:
 | `VALUES` of Elasticsearch emitters | Refused, alone and as a list element |
 | OTEL fields and attributes, header writes, and the envelope expressions and properties of an emitter | Refused: each takes its own exact type, and none takes a `DECIMAL` |
 | Inferencer tensors | Refused: a tensor takes `F32` values |
-| A state read's branch selection, `FOR BRANCH KEY { … }` | Refused, as a `DATETIME` key field is |
+| State-table `WHERE` conditions on `DECIMAL` `branch.<field>` or `state.<column>` columns | Exact decimal comparisons via `PARSE::<DECIMAL<p, s>>(...)` or integer `CAST`; leading branch-key equality and range seeks work ([Filtering with WHERE and seeks](state-inspection.md#filtering-with-where-and-seeks)) |
 
 ## Wire Schemas
 

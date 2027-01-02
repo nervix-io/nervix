@@ -47,6 +47,8 @@ use nervix_primitives::sync::futures::Notified;
 use super::*;
 use crate::runtime::{
     domain_drain::{DomainQuestion, DrainReach, FlushDemand},
+    partition_claims::UnitPartitionTransition,
+    relay_inputs::UnitInputs,
     relay_transit::RelayStanding,
 };
 
@@ -63,6 +65,8 @@ struct LeavingUnit {
     owner: NodeUnitRef,
     counters: Arc<NodeQuiesceCounters>,
     tenure: watch::Sender<UnitTenure>,
+    /// This swap will reuse the input registrations, including on rollback.
+    keeps_waiting_input: bool,
     /// What becomes of the unit, where it had to know that before it flushes.
     _told: Option<ProvisionalCourse>,
 }
@@ -71,7 +75,7 @@ impl LeavingUnits {
     fn backlogs(&self) -> Vec<UnitBacklog> {
         let mut backlogs = Vec::with_capacity(self.units.len());
         for leaving in &self.units {
-            backlogs.push(UnitBacklog::of(&leaving.counters));
+            backlogs.push(UnitBacklog::of(leaving));
         }
         backlogs
     }
@@ -80,7 +84,7 @@ impl LeavingUnits {
     fn first_that_holds(&self) -> Option<&NodeUnitRef> {
         self.units
             .iter()
-            .find(|leaving| !UnitBacklog::of(&leaving.counters).is_empty())
+            .find(|leaving| !UnitBacklog::of(leaving).is_empty())
             .map(|leaving| &leaving.owner)
     }
 }
@@ -105,9 +109,15 @@ struct UnitBacklog {
 impl UnitBacklog {
     /// A unit counts a batch among its work before it takes it from the queue, so reading the two
     /// in this order misses none.
-    fn of(counters: &NodeQuiesceCounters) -> Self {
-        let queued = counters.queued();
-        let work = counters.outstanding_work_for(EntityGatePurpose::OwnershipHandoff);
+    fn of(unit: &LeavingUnit) -> Self {
+        let queued = if unit.keeps_waiting_input {
+            unit.counters.queued_for_handoff()
+        } else {
+            unit.counters.queued()
+        };
+        let work = unit
+            .counters
+            .outstanding_work_for(EntityGatePurpose::OwnershipHandoff);
         Self { queued, work }
     }
 
@@ -398,9 +408,15 @@ impl Runtime {
                 let Some(task) = execution.node_tasks.get(&owner) else {
                     continue;
                 };
-                UnitTenure::leave(&task.tenure);
                 let course =
                     change.course_of(&owner, &execution.revision, revision, stops.local_node_id);
+                let keeps_waiting_input = course == UnitCourse::Replaced
+                    && stops.lets_claim_input_wait(&owner, &execution.revision, revision);
+                if keeps_waiting_input {
+                    UnitTenure::leave_waiting_input(&task.tenure);
+                } else {
+                    UnitTenure::leave(&task.tenure);
+                }
                 let told = if course == UnitCourse::Replaced {
                     None
                 } else {
@@ -410,6 +426,7 @@ impl Runtime {
                     owner,
                     counters,
                     tenure: task.tenure.clone(),
+                    keeps_waiting_input,
                     _told: told,
                 });
             }
@@ -577,6 +594,66 @@ impl Runtime {
             }
         }
         RelaysFurtherDown { relays }
+    }
+}
+
+impl SwapStops<'_> {
+    /// A claimant's next task can take the same input once this swap has given a lost holder to
+    /// another node. Keep input with no branch reader in the retained queues, provided the
+    /// processor and its partition transition continue with the same configuration.
+    fn lets_claim_input_wait(
+        self,
+        unit: &NodeUnitRef,
+        installed: &ExecutionRevision,
+        desired: &ExecutionRevision,
+    ) -> bool {
+        if self.forced_recovery.relays.is_empty() {
+            return false;
+        }
+        let (Some(before), Some(after)) = (
+            installed.nodes.get(&unit.node),
+            desired.nodes.get(&unit.node),
+        ) else {
+            return false;
+        };
+        let Some(transition) = UnitPartitionTransition::of(before, unit.unit) else {
+            return false;
+        };
+        if before.partition_transition != after.partition_transition
+            || installed
+                .processors
+                .processor(unit.node.kind, &unit.node.identifier)
+                != desired
+                    .processors
+                    .processor(unit.node.kind, &unit.node.identifier)
+            || UnitInputs::of(installed, unit, self.local_node_id)
+                != UnitInputs::of(desired, unit, self.local_node_id)
+        {
+            return false;
+        }
+        let peers = transition.units();
+        self.change.reassignments.iter().any(|reassigned| {
+            if reassigned.node != unit.node || !peers.contains(&reassigned.unit) {
+                return false;
+            }
+            let (Some(previous), Some(next)) = (
+                before.units.get(&reassigned.unit),
+                after.units.get(&reassigned.unit),
+            ) else {
+                return false;
+            };
+            previous.execution_node() != next.execution_node()
+                && next
+                    .ownership_transition
+                    .as_ref()
+                    .is_some_and(|transition| {
+                        matches!(
+                            transition.state_recovery,
+                            OwnershipStateRecoveryOutcome::Unverified
+                                | OwnershipStateRecoveryOutcome::Reset
+                        )
+                    })
+        })
     }
 }
 
@@ -767,6 +844,7 @@ mod tests {
                 ),
                 counters: Arc::new(NodeQuiesceCounters::default()),
                 tenure,
+                keeps_waiting_input: false,
                 _told: Some(told),
             }],
         };

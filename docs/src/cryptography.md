@@ -280,7 +280,10 @@ AWS-LC. [AWS-LC random generator contract](https://aws.github.io/aws-lc/rand.h.h
 ## Password Credentials
 
 Password credentials carry a 128-bit salt and a 64-byte digest as fixed byte arrays, with a typed
-algorithm and validated iteration count. No text password-hash format is stored.
+algorithm and validated iteration count. No text password-hash format is stored. See
+[Cluster User Management](./cluster-user-management.md) for the account directory, session
+cutoff, and redaction architecture, and [Cluster Users](./cluster-users.md) for the operator
+walkthrough.
 
 ### The Password Profile
 
@@ -496,7 +499,7 @@ the identity; public backup archives carry only its source UUID as display metad
 The boundary's symmetric operations serve storage encryption and the sealing of state inspection
 continuations. The node's local key provider, `nervix-storage-keys`, was their first consumer.
 [Storage Keys](storage-keys.md) owns the operator's key document, the replacement rules, the
-derivation input and the metadata authority, and [State Inspection](state-inspection.md#sealing)
+derivation input and the metadata authority, and [State Tables](state-inspection.md#sealing)
 owns the continuation's fixed input, associated data and layout; this section owns how the
 boundary's operations behave.
 

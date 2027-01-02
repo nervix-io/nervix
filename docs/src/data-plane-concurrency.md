@@ -1412,7 +1412,9 @@ nothing in the loop and run there.
 
 Each branch reads its own part of every input relay on its own task, so a full or busy branch holds
 back only its own senders and never stops the unit's loop from answering commands or looking after
-other branches.
+other branches. The owner test `a_full_branch_leaves_its_unit_answering_lifecycle_commands` holds
+one branch's input full while a batch waits for room in it and checks that the unit answers a
+partition-move release for another branch meanwhile.
 
 A processor branch's task answers its commands beside the event it runs: a batch, a tick, a retry of
 messages parked on materialized state, a force flush, or a checkpoint's own work. It takes its
@@ -1420,7 +1422,7 @@ processor out for the event, drives the event as a future and takes its commands
 waits, as the unit's loop does beside an attempt; the event runs alone while it makes progress.
 
 - An inspection of a reorderer or a correlator is answered at once, from the ready copy of what the
-  branch held as the event began ([State Inspection](./state-inspection.md#concurrency)). It never
+  branch held as the event began ([State Tables](./state-inspection.md#concurrency)). It never
   waits for the event's wait for a worker or for memory, and never sees part of the event.
 - A checkpoint that publishes nothing from the live state is answered at once: a junction's, and the
   backup cut of a reorderer or a correlator, whose held rows a backup leaves out, of an inferencer,
@@ -3001,7 +3003,7 @@ succeeds the task asks the guest to save its computation state, publishes the re
 branch's newest save, and releases the acknowledgements the callback held back. The branch runs its
 next callback at once: the replicas and the disk receive the newest save afterwards, as
 [Periodically snapshotted branch state](#periodically-snapshotted-branch-state) describes. A
-recreated instance, a write, a guest-state description and a backup retain the published buffer
+recreated instance, a write, a guest state-table scan and a backup retain the published buffer
 rather than copying it. Input buffered by the guest host and ACK tokens remain
 execution state and are never included in a guest save. See
 [WASM State And Recovery](./wasm-state.md#the-save) for the stages of a save.
@@ -7121,9 +7123,9 @@ every batch that leaves gives the owners of the stage the time of an entity gate
 (`ENTITY_GATE_DEADLINE`) again. So does every part of a batch that goes in parts, since such a batch
 as a whole can take longer. When nothing leaves them for that long, because their readers take
 nothing or do not answer for the parts that are out, the owners go back to serving with what they
-hold, the swap fails, and reconciliation applies the change again. A reader that takes nothing while
-a fan-out waits for it under a permit keeps the fence itself from completing, and the swap fails in
-the same way.
+hold, the swap fails, and reconciliation applies the change again. A sender waiting for room keeps
+its place in the branch's admission order without keeping a dispatch permit. The fence waits for
+the hand-ons that already took permits to publish.
 
 **A batch another node routed here.** An owner on another node goes on routing batches here until
 its node applies the change too. A part that stops in a stage takes none of them any more, and its
@@ -7156,7 +7158,18 @@ but the swap installs the next partitions only after its stages. So from its sta
 waits for the word of an owner it replaces ([Settling an installed
 claim](#settling-an-installed-claim)).
 
-The swap has each of these units flush, and waits until none of them holds anything. It reads the
+When recovery takes a lost holder's partition over during a partition count change, a surviving
+unit can be replaced on the same server while keeping its state and relay readers. The old task
+leaves batches that have yet to reach a branch task in those readers' queues. In particular, the
+swap no longer waits for a moved key whose claim needs the recovered holder. The swap still waits
+for the batches that branch tasks can read and the work they already took in. Its journal keeps
+the waiting queue and its acknowledgement shares for the replacement. If the swap fails, the
+previous unit resumes reading or is restored with the same queue. A planned move of the holder
+can release the key even while the holder is frozen, so the claim can take the state before the
+holder's next task starts. The final forget can wait for that task after the claimant has stored
+the state ([A Planned Move Of A Holder Keeps Its Released Keys](#a-planned-move-of-a-holder-keeps-its-released-keys)).
+
+The swap has each of these units flush and waits for its work to empty. It reads the
 batches a unit has yet to take from its queues before the work the unit has in hand. A unit counts a
 batch as its work before the batch leaves the queue, so reading in this order misses none. A WASM
 guest that took a batch in counts as work until it has flushed after that batch or its branch has
@@ -9772,7 +9785,7 @@ memory-ordering or delivery guarantee.
 
 ## State Table Reads
 
-[State Inspection](./state-inspection.md) describes the statements that read state and what they
+[State Tables](./state-inspection.md) describes the statements that read and change state and what they
 guarantee. This section owns how a node reads the state of a unit beside the work that changes it:
 page by page for `SHOW ... STATE`, and as counts for `DESCRIBE`.
 
