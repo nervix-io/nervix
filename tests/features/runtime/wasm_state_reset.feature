@@ -501,7 +501,8 @@ Feature: Coordinated WASM processor state reset
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 1
+    When http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
