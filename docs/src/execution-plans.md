@@ -61,10 +61,10 @@ ingestor emits one `Instance` unit per resolved intake index; other nodes emit o
 Processor specifications share the logical node's compiled VM, inference and WASM artifacts.
 Published task plans are keyed by `NodeUnitRef` and carry that unit's WASM generations and reset.
 A changed unit lifetime replaces its publication while retaining reusable compiled artifacts.
-A cluster node prepares these artifacts once for each definition of a processor. While a change
-replaces the processor's units one at a time, the cluster node has plans of two definitions. Each
-unit takes the artifacts of the first plan, in the order of the units, that has the unit's own
-definition.
+A cluster node prepares these artifacts once for each definition of a processor. A unit that has a
+plan of the same definition keeps its artifacts. While a change replaces the processor's units one
+at a time, the cluster node has plans of two definitions. A unit without a plan of its new
+definition takes the artifacts of the first plan, in the order of the units, that has it.
 Processor, generator and placement-task ownership is unit-qualified, so an assignment delta ends
 only lost units and preserves unchanged sibling supervisors, checkpoint writers and replica polls.
 

@@ -2667,3 +2667,31 @@ async fn a_unit_takes_the_programs_of_a_unit_its_processor_no_longer_has() {
 
     assert!(share_programs(&arrived, &held));
 }
+
+/// When a change of the partition count ends, its units get new plans, and the definition is still
+/// the same. Each unit keeps the programs it has, whatever plans the node has for other units.
+#[nervix_primitives::test]
+async fn a_unit_keeps_its_programs_when_a_change_of_the_count_ends() {
+    let node = WindowNode::new();
+    let changing = changed_epoch(direct(4), direct(8));
+    let mut changed = changing.clone();
+    changed.transition = None;
+    let changing = node.revision(&changing);
+    let first = Unit::partition(0);
+    let unit = Unit::partition(1);
+
+    let of_first = node.bind(&changing, first, &HashMap::default()).await;
+    let during = node.bind(&changing, unit, &HashMap::default()).await;
+    assert!(during.template.partition_transition.is_some());
+    assert!(!share_programs(&during, &of_first));
+
+    let plans = BTreeMap::from([
+        (window_unit(first), of_first),
+        (window_unit(unit), during.clone()),
+    ]);
+    let table = table_beginning_at(&window_unit(first), &plans);
+    let after = node.bind(&node.revision(&changed), unit, &table).await;
+
+    assert!(after.template.partition_transition.is_none());
+    assert!(share_programs(&after, &during));
+}

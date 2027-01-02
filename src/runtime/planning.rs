@@ -1343,14 +1343,13 @@ pub(in crate::runtime) struct ProcessorPlanBindingContext<'a> {
     pub previous: &'a HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
 }
 
-/// The plans a node has published for some of its processors, those of each processor in the order
-/// of its units.
+/// The plans a node has published for some of its processors.
 ///
 /// A change replaces the units of a processor one at a time. Until it has replaced the last one,
 /// the node has plans of the new definition beside plans of the one that ends. The table they come
 /// from has another order in every process, and that order must not decide what the node prepares.
 struct EarlierPlans<'a> {
-    by_processor: HashMap<NodeRef, BTreeMap<Unit, &'a StdArc<PublishedProcessorPlan>>>,
+    by_processor: HashMap<NodeRef, Vec<&'a StdArc<PublishedProcessorPlan>>>,
 }
 
 impl<'a> EarlierPlans<'a> {
@@ -1362,26 +1361,27 @@ impl<'a> EarlierPlans<'a> {
         let mut by_processor = HashMap::with_capacity(specs.len());
         for spec in specs {
             let processor = NodeRef::new(spec.spec.kind, spec.spec.processor.clone());
-            by_processor.insert(processor, BTreeMap::new());
+            by_processor.insert(processor, Vec::new());
         }
         for (owner, plan) in published {
             if let Some(plans) = by_processor.get_mut(&owner.node) {
-                plans.insert(owner.unit, plan);
+                plans.push(plan);
             }
         }
         Self { by_processor }
     }
 
-    /// The first plan of `processor` that was prepared for the definition `spec`. Its unit may be
-    /// one that the processor no longer has.
+    /// The first plan of `processor`, in the order of the units, that was prepared for the
+    /// definition `spec`. Its unit may be one that the processor no longer has.
     fn prepared_for(
-        &self,
+        &mut self,
         processor: &NodeRef,
         spec: &ParametrizedProcessorNodeSpec,
     ) -> Option<&'a StdArc<PublishedProcessorPlan>> {
-        let plans = self.by_processor.get(processor)?;
+        let plans = self.by_processor.get_mut(processor)?;
+        plans.sort_unstable_by_key(|plan| plan.template.owner.unit);
         plans
-            .values()
+            .iter()
             .copied()
             .find(|plan| spec.reuses_prepared_revision(Some(&plan.source)))
     }
@@ -1430,8 +1430,13 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
             let unit_revision = ProcessorUnitRevision::of(node, unit)?;
             let partition_transition = partition_claims::UnitPartitionTransition::of(node, unit);
             let branch_share = processor_unit_branch_share(spec, node, unit);
-            if let Some(published) = previous.get(&owner)
-                && spec.reuses_prepared_revision(Some(&published.source))
+            let own = match previous.get(&owner) {
+                Some(published) if spec.reuses_prepared_revision(Some(&published.source)) => {
+                    Some(published)
+                }
+                _ => None,
+            };
+            if let Some(published) = own
                 && published.unit_revision == unit_revision
                 && published.template.partition_transition == partition_transition
                 && published.template.branch_max_branches == branch_share
@@ -1440,8 +1445,14 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
                 continue;
             }
             if prepared.is_none() {
-                let earlier = earlier.get_or_insert_with(|| EarlierPlans::of(specs, previous));
-                prepared = earlier.prepared_for(&identity, spec).cloned();
+                prepared = match own {
+                    Some(published) => Some(published.clone()),
+                    None => {
+                        let earlier =
+                            earlier.get_or_insert_with(|| EarlierPlans::of(specs, previous));
+                        earlier.prepared_for(&identity, spec).cloned()
+                    }
+                };
             }
             let template = if let Some(programs) = &prepared {
                 let mut template = programs.template.as_ref().clone();
